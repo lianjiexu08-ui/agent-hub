@@ -21,10 +21,20 @@ export function isTransientError(e: unknown): boolean {
 export const backoffMs = (n: number) => [5, 15, 30, 60, 120][n] ?? 180;
 
 /**
- * CLI 运行遇到网络抖动时，同一个模型就地重试几次（5s、10s、20s）再说别的。
- * 网关偶尔连不上是常态，为此换模型甚至把模型判成不可用，代价比等 20 秒大得多。
+ * CLI 运行遇到网络抖动时，同一个模型就地重试，退避 5s、10s、20s、30s、1min…（约 13 分钟）。
+ * 网关偶尔连不上是常态，为此换模型（甚至换到一个本机没配好的模型上）代价远大于多等一会儿。
+ * 整个梯子走完还不通，才认为真的不可用、去换模型。
  */
-export const CLI_RETRY_MS = [5_000, 10_000, 20_000];
+export const CLI_RETRY_MS = [5_000, 10_000, 20_000, 30_000, 60_000, 60_000, 120_000, 120_000, 180_000, 180_000];
+
+/** 并发超限：不是连不上，是这家现在忙。等它不如直接换一个有空位的模型 */
+export const concurrencyLimited = (e: string | null | undefined) => /concurren(?:t|cy) (?:request )?limit/i.test(e ?? "");
+
+/**
+ * 这个错误该不该「原地等一会儿再用同一个模型试」：
+ * 连不上、服务端 5xx、限流这类等一等就好；额度用完、并发超限换模型更快，任务本身的问题重试也没用。
+ */
+export const retryInPlace = (e: string | null | undefined) => isTransientError(e) && !quotaReset(e) && !concurrencyLimited(e);
 
 /** 可被中止的等待 */
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {

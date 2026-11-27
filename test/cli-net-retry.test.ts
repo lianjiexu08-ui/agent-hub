@@ -52,15 +52,15 @@ test("抖一下就好：按 5s、10s 重试同一个模型，不换模型、不�
   assert.deepEqual(runtime.downList(), [], "没有把模型判成不可用");
 });
 
-test("一直不通：重试三次后才换模型，并记下不可用", async () => {
-  const { runtime, used, waits, restore } = setup((n) => (n < 4 ? NET : null));
+test("一直不通：整条退避梯子走完才换模型，并记下不可用", async () => {
+  const { runtime, used, waits, restore } = setup((n) => (n <= CLI_RETRY_MS.length ? NET : null));
   const task = runtime.submit("dev", "干活");
   await done(runtime, task.id);
   restore();
   assert.equal(runtime["store"].getTask(task.id)!.status, "completed");
-  assert.deepEqual(waits, CLI_RETRY_MS, "5s、10s、20s 各试一次");
-  assert.deepEqual(used.slice(0, 4), Array(4).fill("pi|gw/m1"));
-  assert.equal(used.at(-1), "claude-code|", "四次都不行才换兜底模型");
+  assert.deepEqual(waits, CLI_RETRY_MS, "按整条梯子退避重试");
+  assert.deepEqual(used.slice(0, CLI_RETRY_MS.length + 1), Array(CLI_RETRY_MS.length + 1).fill("pi|gw/m1"), "一直用自己的模型");
+  assert.equal(used.at(-1), "claude-code|", "梯子走完才换兜底模型");
   assert.deepEqual(runtime.downList().map((d) => d.key), ["pi|gw/m1"]);
 });
 
@@ -70,5 +70,15 @@ test("不是网络问题（额度用完）：不做就地重试，直接换模�
   await done(runtime, task.id);
   restore();
   assert.deepEqual(waits, [], "没有就地重试");
+  assert.equal(used.at(-1), "claude-code|");
+});
+
+test("并发超限：这家在忙不是连不上，直接换有空位的模型，不原地干等", async () => {
+  const busy = `403: {"message":"You've reached your concurrent request limit.","type":"access_terminated_error"}`;
+  const { runtime, used, waits, restore } = setup((n) => (n < 1 ? busy : null));
+  const task = runtime.submit("dev", "干活");
+  await done(runtime, task.id);
+  restore();
+  assert.deepEqual(waits, [], "没有原地重试");
   assert.equal(used.at(-1), "claude-code|");
 });

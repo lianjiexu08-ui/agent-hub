@@ -17,7 +17,7 @@ import { costOf } from "./pricing.ts";
 import { priorityRank } from "./priority.ts";
 import { PrioritySlots } from "./slots.ts";
 import { builtinReceipt, recordReceipt } from "./receipt.ts";
-import { backoffMs, CLI_RETRY_MS, downKind, downUntil, isTransientError, providerDown, quotaReset, sleep } from "./transient.ts";
+import { backoffMs, CLI_RETRY_MS, downKind, downUntil, isTransientError, providerDown, quotaReset, retryInPlace, sleep } from "./transient.ts";
 
 /** 非内置运行底座（Claude Code 等 CLI）的执行器 */
 export interface CliExecutor {
@@ -443,7 +443,7 @@ export class Runtime {
             const msg = describeError(err);
             if (controller.signal.aborted || !providerDown(msg)) throw err;
             // 网络抖动：先就地重试同一个模型（5s、10s、20s），别急着换模型、更别把它判成不可用
-            if (isTransientError(msg) && !quotaReset(msg) && netRetry < CLI_RETRY_MS.length) {
+            if (retryInPlace(msg) && netRetry < CLI_RETRY_MS.length) {
               const wait = CLI_RETRY_MS[netRetry++];
               this.hooks.retrying?.(this.store.getTask(id)!, `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`, netRetry, msg, wait);
               try { await sleep(wait, controller.signal); } catch { return; }
