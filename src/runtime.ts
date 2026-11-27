@@ -17,7 +17,7 @@ import { costOf } from "./pricing.ts";
 import { priorityRank } from "./priority.ts";
 import { PrioritySlots } from "./slots.ts";
 import { builtinReceipt, recordReceipt } from "./receipt.ts";
-import { backoffMs, downKind, downUntil, isTransientError, providerDown, sleep } from "./transient.ts";
+import { backoffMs, CLI_RETRY_MS, downKind, downUntil, isTransientError, providerDown, quotaReset, sleep } from "./transient.ts";
 
 /** 非内置运行底座（Claude Code 等 CLI）的执行器 */
 export interface CliExecutor {
@@ -46,6 +46,8 @@ export interface RuntimeHooks {
   modelDown?(key: string, reason: string, until: number): void;
   /** CLI 底座兜底换了模型（from → to），reason 是原来那个的报错 */
   fallback?(task: Task, from: string, to: string, reason: string): void;
+  /** 网络抖动，等一会儿用同一个模型重试（第 n 次，等 waitMs 毫秒） */
+  retrying?(task: Task, model: string, n: number, reason: string, waitMs: number): void;
 }
 
 /** 可替换的模型调用接口，方便测试时注入假模型 */
@@ -419,6 +421,8 @@ export class Runtime {
         };
         let out: Awaited<ReturnType<CliExecutor["run"]>>;
         const failures: string[] = [];
+        /** 这次运行已经因为网络抖动就地重试了几次 */
+        let netRetry = 0;
         // 用量边跑边写进任务：失败、取消、换模型前花掉的都算上（base = 之前几次尝试的合计）
         const base = { cost: 0, inputTokens: 0, outputTokens: 0 };
         let last = { ...base };
@@ -438,6 +442,14 @@ export class Runtime {
             base.cost += last.cost; base.inputTokens += last.inputTokens; base.outputTokens += last.outputTokens;
             const msg = describeError(err);
             if (controller.signal.aborted || !providerDown(msg)) throw err;
+            // 网络抖动：先就地重试同一个模型（5s、10s、20s），别急着换模型、更别把它判成不可用
+            if (isTransientError(msg) && !quotaReset(msg) && netRetry < CLI_RETRY_MS.length) {
+              const wait = CLI_RETRY_MS[netRetry++];
+              this.hooks.retrying?.(this.store.getTask(id)!, `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`, netRetry, msg, wait);
+              try { await sleep(wait, controller.signal); } catch { return; }
+              if (controller.signal.aborted) return;
+              continue;
+            }
             this.markDown(`${eff.runtime}|${eff.cliModel}`, msg);
             failures.push(`${eff.runtime}${eff.cliModel ? ` · ${eff.cliModel}` : "（默认模型）"}：${downKind(msg)}（${msg.slice(0, 120)}）`);
             const next = this.routeCli(agent, tried);
@@ -447,6 +459,7 @@ export class Runtime {
             const from = `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`;
             eff = next;
             this.hooks.fallback?.(this.store.getTask(id)!, from, `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`, msg);
+            netRetry = 0;
             releaseCli = await this.cli.acquire?.(eff.runtime, 1, controller.signal, eff.cliModel) ?? null;
             if (controller.signal.aborted) return;
           }

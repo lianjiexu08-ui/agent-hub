@@ -20,6 +20,12 @@ export function isTransientError(e: unknown): boolean {
 /** 第 n 次重试前等多久：5s、15s、30s、60s、120s、180s…（封顶 3 分钟） */
 export const backoffMs = (n: number) => [5, 15, 30, 60, 120][n] ?? 180;
 
+/**
+ * CLI 运行遇到网络抖动时，同一个模型就地重试几次（5s、10s、20s）再说别的。
+ * 网关偶尔连不上是常态，为此换模型甚至把模型判成不可用，代价比等 20 秒大得多。
+ */
+export const CLI_RETRY_MS = [5_000, 10_000, 20_000];
+
 /** 可被中止的等待 */
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((res, rej) => {
@@ -68,8 +74,9 @@ export function downUntil(error: string | null | undefined, now = new Date(), st
   const q = quotaReset(error, now);
   if (q) return +q;
   if (/concurren(?:t|cy) (?:request )?limit/i.test(error ?? "")) return +now + 2 * 60_000;
-  // 临时故障先避开 3 分钟；一小时内反复出现（第 3 次起）说明不是偶发，避开 1 小时
-  if (isTransientError(error)) return +now + (strikes >= 3 ? 60 : 3) * 60_000;
+  // 临时故障先避开 3 分钟；一小时内反复出现（第 3 次起）再多避一会儿。
+  // 上限只到 5 分钟：网关偶尔连不上是常态，避开太久会让所有用这个模型的智能体一起停工
+  if (isTransientError(error)) return +now + (strikes >= 3 ? 5 : 3) * 60_000;
   // 未配置、未登录、模型不存在、Key 无效：人不处理就不会好，24 小时内不再拿它兜底（可在设置里手动恢复）
   return +now + 24 * 3600_000;
 }

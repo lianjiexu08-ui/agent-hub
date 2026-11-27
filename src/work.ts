@@ -255,6 +255,11 @@ export class Work {
         const [rt, model] = key.split("|");
         this.notify.push("budget", `模型 ${model || rt} 无法使用，需要你处理`, `${rt}${model ? ` ${model}` : ""} 报错：${reason.slice(0, 200)}。看起来是密钥失效、未登录或余额不足，请重新配置。在 ${new Date(until).toLocaleTimeString()} 之前，用到它的智能体会自动改用兜底链里的其他模型。`, null);
       },
+      retrying: (task, model, n, reason, waitMs) => {
+        const root = task.parentId ? this.store.getTask(task.rootId) ?? task : task;
+        const i = root.issueId != null ? this.getIssue(root.issueId) : null;
+        if (i) this.addComment(i.id, "system", "system", `↻ ${model} 网络不通（${reason.slice(0, 120)}），${Math.round(waitMs / 1000)} 秒后用同一个模型重试（第 ${n} 次）`, root.id);
+      },
       fallback: (task, from, to, reason) => {
         const root = task.parentId ? this.store.getTask(task.rootId) ?? task : task;
         const i = root.issueId != null ? this.getIssue(root.issueId) : null;

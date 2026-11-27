@@ -40,5 +40,5 @@ test("不可用模型的避开时长与原因分类", async () => {
   const net = "502: Upstream service temporarily unavailable";
   assert.equal(downKind(net), "网络或服务端故障");
   assert.equal(downUntil(net, now, 1) - +now, 3 * 60_000, "临时故障先避开 3 分钟");
-  assert.equal(downUntil(net, now, 3) - +now, 60 * 60_000, "一小时内第 3 次起避开 1 小时");
+  assert.equal(downUntil(net, now, 3) - +now, 5 * 60_000, "反复抖动也最多避开 5 分钟，不能让所有智能体停工一小时");
 });
