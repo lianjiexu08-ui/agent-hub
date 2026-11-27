@@ -359,8 +359,12 @@ export class Work {
       quality: q,
     };
   }
+  /** 每个根任务的花销合计（含委派出去的子任务）。看板一次要算几百个，按任务逐个查会拖垮状态接口 */
+  private costCache: { v: number; map: Map<string, number> } | null = null;
   private runCost(t: Task): number {
-    return t.cost + this.store.listTasks({ rootId: t.id, limit: 500 }).filter((x) => x.id !== t.id).reduce((s, x) => s + x.cost, 0);
+    // 按写入次数失效，不按时间：刚跑完的运行要立刻看到花销
+    if (this.costCache?.v !== this.store.taskVersion) this.costCache = { v: this.store.taskVersion, map: this.store.costByRoot() };
+    return this.costCache.map.get(t.id) ?? t.cost;
   }
 
   // ======================= 项目 =======================

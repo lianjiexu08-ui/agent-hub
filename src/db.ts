@@ -186,6 +186,7 @@ export class Store {
 
   // ---------- tasks ----------
   insertTask(t: Omit<Task, "createdAt" | "updatedAt" | "turns" | "inputTokens" | "outputTokens" | "cost">): Task {
+    this.taskVersion++;
     const ts = now();
     this.db
       .prepare(
@@ -200,6 +201,7 @@ export class Store {
     id: string,
     patch: Partial<Pick<Task, "status" | "result" | "error" | "turns" | "inputTokens" | "outputTokens" | "cost">>,
   ): Task {
+    this.taskVersion++;
     const cols: Record<string, string> = {
       status: "status",
       result: "result",
@@ -225,13 +227,20 @@ export class Store {
     this.db.prepare(`UPDATE tasks SET messages = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(messages), now(), id);
   }
 
+  /** 任务表写过几次：调用方据此判断自己的缓存还新不新（按时间过期会读到旧花销） */
+  taskVersion = 0;
+  /** 每个根任务（含它的子任务）的花销合计：一次聚合查询，代替按任务逐个查 */
+  costByRoot(): Map<string, number> {
+    const rows = this.db.prepare(`SELECT root_id, SUM(cost) AS c FROM tasks GROUP BY root_id`).all() as { root_id: string; c: number }[];
+    return new Map(rows.map((r) => [r.root_id, r.c ?? 0]));
+  }
   getMessages(id: string): BetaMessageParam[] {
     const row = this.db.prepare(`SELECT messages FROM tasks WHERE id = ?`).get(id) as { messages: string } | undefined;
     return row ? JSON.parse(row.messages) : [];
   }
 
   getTask(id: string): Task | undefined {
-    const row = this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(id);
+    const row = this.db.prepare(`SELECT ${TASK_COLS} FROM tasks WHERE id = ?`).get(id);
     return row ? rowToTask(row) : undefined;
   }
 
@@ -246,7 +255,7 @@ export class Store {
     if (filter.rootId) (where.push("root_id = ?"), vals.push(filter.rootId));
     if (filter.parentId) (where.push("parent_id = ?"), vals.push(filter.parentId));
     vals.push(filter.limit ?? 100);
-    const sql = `SELECT * FROM tasks ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT ?`;
+    const sql = `SELECT ${TASK_COLS} FROM tasks ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT ?`;
     return this.db.prepare(sql).all(...vals).map(rowToTask);
   }
 
@@ -433,6 +442,9 @@ export class Store {
       .all() as { topic: string; count: number; lastId: number }[];
   }
 }
+
+/** 任务表里除 messages 之外的列。messages 动辄几十 MB，而 Task 里没有这个字段，SELECT * 等于白读一遍 */
+const TASK_COLS = "id, agent, input, status, result, error, parent_id, root_id, depth, hops, source, priority, turns, input_tokens, output_tokens, cost, issue_id, created_at, updated_at";
 
 function rowToTask(r: any): Task {
   return {
