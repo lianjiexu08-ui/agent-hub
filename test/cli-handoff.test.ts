@@ -52,14 +52,17 @@ out({ type: "result", result: "做完了", total_cost_usd: 99, usage: { input_to
   const out = await next.run(task, agent, ctx(seen));
   assert.equal(out.result, "做完了");
   assert.equal(oldDone, false, "旧进程交接后不再收尾");
-  // m1 只算最后一次（50 输出），m2 100 输出；Sonnet 5.5 每百万 2 / 10 美元，读缓存 0.1 倍、写缓存 1.25 倍
+  // 交接前的 m1 已经由上一个进程记过账，这次只算接回之后的 m2（100 输出）——重复记账会让花销翻倍。
+  // Sonnet 5.5 每百万 2 / 10 美元，读缓存 0.1 倍、写缓存 1.25 倍
   const one = (o: number) => (10 * 2 + 100_000 * 0.2 + 1000 * 2.5 + o * 10) / 1e6;
-  assert.ok(Math.abs((out.cost ?? 0) - (one(50) + one(100))) < 1e-9, `花销按逐条消息累计，不用 total_cost_usd：${out.cost}`);
-  assert.equal(out.outputTokens, 150);
+  assert.ok(Math.abs((out.cost ?? 0) - one(100)) < 1e-9, `只算接回之后的用量，不用 total_cost_usd：${out.cost}`);
+  assert.equal(out.outputTokens, 100);
   assert.ok(seen.length > 0, "边跑边报用量");
   const texts = JSON.stringify(out.transcript);
-  assert.match(texts, /开始/, "新进程从头读输出，交接前的对话也在");
-  assert.match(texts, /做完了/);
+  assert.match(texts, /做完了/, "接回后继续记录");
+  // 交接前读到哪就从哪接着读：重读几十万行会把事件循环堵死（整个 Hub 失去响应）
+  assert.ok(list[0].offset! > 0, "交接记录里带着读到的位置");
+
 });
 
 test("没有交接的运行：退出码非 0 仍按失败处理，已花的用量照报", async () => {
@@ -75,4 +78,36 @@ test("没有交接的运行：退出码非 0 仍按失败处理，已花的用�
   const r = new CliRunner(settings, { tmpDir: tmp, hubUrl: () => "http://127.0.0.1:1", cwdFor: () => tmp });
   await assert.rejects(r.run(task, agent, { system: "", signal: new AbortController().signal, heartbeat: () => {}, usage: (u) => seen.push(u.cost) }), /退出码 3：boom/);
   assert.ok(seen.at(-1)! > 0, "失败前花掉的也报上来了");
+});
+
+test("接回时不重读已经读过的输出：从交接时的位置接着读", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hub-handoff-"));
+  const fake = join(tmp, "slow.mjs");
+  writeFileSync(fake, `
+const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+for (let i = 0; i < 200; i++) out({ type: "assistant", message: { id: "m" + i, model: "claude-sonnet-5-5", content: [{ type: "text", text: "第 " + i + " 步" }], usage: { input_tokens: 1, output_tokens: 1 } } });
+await sleep(1200);
+out({ type: "result", result: "收工" });
+`);
+  const settings = new Settings(new Store(":memory:"));
+  const rts = settings.get().runtimes;
+  settings.patch({ runtimes: { ...rts, "claude-code": { ...rts["claude-code"], template: `${process.execPath} ${fake} {prompt}` } } } as never);
+  const agent = AgentSchema.parse({ name: "dev", description: "d", runtime: "claude-code", cliModel: "claude-sonnet-5-5" });
+  const task = { id: "task-3", agent: "dev", input: "干活", parentId: null, rootId: "task-3", depth: 0, hops: 0, source: "api", issueId: null, priority: 0 } as unknown as Task;
+  const ctx = { system: "", signal: new AbortController().signal, heartbeat: () => {} };
+
+  const old = new CliRunner(settings, { tmpDir: tmp, hubUrl: () => "http://127.0.0.1:1", cwdFor: () => tmp });
+  void old.run(task, agent, ctx);
+  await new Promise((r) => setTimeout(r, 700));
+  old.handoff();
+  const list = CliRunner.readHandoff(tmp);
+  assert.ok(list[0].offset! > 1000, "交接时已经读了一大段");
+
+  const next = new CliRunner(settings, { tmpDir: tmp, hubUrl: () => "http://127.0.0.1:1", cwdFor: () => tmp });
+  next.adopt(list);
+  const out = await next.run(task, agent, ctx);
+  assert.equal(out.result, "收工");
+  // 只记交接之后的那几条，前面 200 条不重放（重放会把事件循环堵死）
+  assert.ok((out.transcript?.length ?? 0) < 200, `接回后只处理新增部分，实际 ${out.transcript?.length}`);
 });

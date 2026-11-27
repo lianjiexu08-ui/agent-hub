@@ -423,8 +423,10 @@ export class Runtime {
         const failures: string[] = [];
         /** 这次运行已经因为网络抖动就地重试了几次 */
         let netRetry = 0;
-        // 用量边跑边写进任务：失败、取消、换模型前花掉的都算上（base = 之前几次尝试的合计）
-        const base = { cost: 0, inputTokens: 0, outputTokens: 0 };
+        // 用量边跑边写进任务：失败、取消、换模型前花掉的都算上（base = 之前几次尝试的合计）。
+        // 接回来的运行：上一个进程已经记过的那部分要带上，否则这次只写增量会把之前的花销抹掉
+        const prev = adopt ? this.store.getTask(id) : null;
+        const base = { cost: prev?.cost ?? 0, inputTokens: prev?.inputTokens ?? 0, outputTokens: prev?.outputTokens ?? 0 };
         let last = { ...base };
         const usage = (u: { cost: number; inputTokens: number; outputTokens: number }) => {
           last = u;

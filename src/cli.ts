@@ -78,7 +78,7 @@ function restorer(file: string, before: string | null): Restore {
  * 一个正在跑的 CLI 运行。Hub 重启时不杀它：把这些信息写给新进程，新进程接着读它的输出文件、等它结束，
  * 智能体自己完全不知道 Hub 重启过（它的输出写在文件里，不经过 Hub 的管道）。
  */
-export interface Handoff { taskId: string; pid: number; bin: string; runtime: string; model: string; cwd: string; out: string; err: string; restore: { file: string; before: string | null }[]; skills: boolean; started: string }
+export interface Handoff { taskId: string; pid: number; bin: string; runtime: string; model: string; cwd: string; out: string; err: string; restore: { file: string; before: string | null }[]; skills: boolean; started: string; /** 输出文件已经读到哪个字节：新进程从这里接着读，不重读前面的几十万行 */ offset?: number }
 
 /**
  * Claude Code 的自动压缩窗口。模型有 1M 上下文时它要到快满才压缩，长任务的上下文会涨到 300~500k，
@@ -158,7 +158,7 @@ export class CliRunner implements CliExecutor {
   /** 运行中的 CLI 子进程（独立进程组，Hub 退出时不会被系统自动带走） */
   private children = new Map<number, { child: ChildProcess; bin: string }>();
   /** 正在跑的 CLI 运行（任务 → 交接信息 + 停止读取输出的函数） */
-  private runs = new Map<string, Handoff & { stop: () => void }>();
+  private runs = new Map<string, Handoff & { stop: () => void; at: () => number }>();
   /** 上一个 Hub 进程交接过来、等着接回的运行 */
   private adoptable = new Map<string, Handoff>();
   /** 已交接给新进程的任务：这边不再收尾（不删临时目录、不还原文件） */
@@ -195,7 +195,7 @@ export class CliRunner implements CliExecutor {
     for (const r of list) { r.stop(); this.handedOff.add(r.taskId); }
     try {
       mkdirSync(this.tmp, { recursive: true });
-      writeFileSync(this.handoffFile, JSON.stringify(list.map(({ stop: _s, ...h }) => h)), { mode: 0o600 });
+      writeFileSync(this.handoffFile, JSON.stringify(list.map(({ stop: _s, at, ...h }) => ({ ...h, offset: at() }))), { mode: 0o600 });
     } catch { /* 写不了就退回原来的做法：被当成中断，按会话续跑 */ }
     const handed = new Set(list.map((r) => r.pid));
     // 交接出去的不再算这个进程的子进程；其余（不该有）照旧结束
@@ -335,7 +335,9 @@ export class CliRunner implements CliExecutor {
     if (agent.runtime === "pi" && !args.some((a) => a === "-a" || a === "--approve")) args.splice(1, 0, "-a");
     const [cmd, ...rest] = args;
 
-    const transcript: BetaMessageParam[] = [{ role: "user", content: task.input }];
+    // 接回来的运行：之前的对话已经存过了，直接拿回来接着往后记，不从输出文件重放
+    const saved = adopted ? this.store?.getMessages(task.id) : null;
+    const transcript: BetaMessageParam[] = saved?.length ? [...saved] : [{ role: "user", content: task.input }];
     let result = "", cost: number | undefined, inTok = 0, outTok = 0, lastText = "", raw = "", stderr = "";
     /** pi 最近一次模型请求的错误；后续有成功的回复就清掉 */
     let piError: string | null = null;
@@ -457,7 +459,9 @@ export class CliRunner implements CliExecutor {
         err ? rej(err) : res();
       };
       // 跟读输出文件：每 300ms 读新增的部分，按行交给解析
-      let offset = 0, buf = "", errSize = 0;
+      // 接回来的运行从上次读到的位置接着读：重读几十万行会把事件循环堵死（整个 Hub 失去响应）。
+      // 老格式的交接记录没带位置，就从文件当前末尾开始——之前的对话本来就已经存在任务里了
+      let offset = adopted ? adopted.offset ?? (existsSync(outFile) ? statSync(outFile).size : 0) : 0, buf = "", errSize = 0;
       const outFd = openSync(outFile, "r");
       const drain = () => {
         const size = fstatSync(outFd).size;
@@ -497,6 +501,7 @@ export class CliRunner implements CliExecutor {
       this.runs.set(task.id, {
         taskId: task.id, pid, bin: adopted?.bin ?? cmd, runtime: agent.runtime, model: agent.cliModel, cwd, out: outFile, err: errFile,
         restore: restoreFiles.map((r) => ({ file: r.file, before: r.before })), skills: !!skillsDir, started: adopted?.started ?? new Date().toISOString(),
+        at: () => offset,
         // 交接给新进程：这边不再读、不再收尾，Promise 永远不结束（进程马上退出）
         stop: () => { settled = true; clearInterval(poll); },
       });
