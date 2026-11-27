@@ -26,6 +26,8 @@ export interface QARun {
   /** false = 只做代码层验收（不开浏览器）；true = 页面验收。缺省按环境自动判断 */
   web?: boolean;
 }
+/** 一次验收的结论。onlyUnverified = 没有一条是「验过不符合预期」，只是有几条没验完 */
+export interface QAResult { passed: boolean; note: string; cases: number; onlyUnverified: boolean; unverified: string[] }
 type IssueLike = { key: string; title: string; description: string; labels: string[]; projectId: string; pr: { number: number } | null; priority: number; quality: { criteria: string[] } };
 
 const WEB = /页面|首页|导航|按钮|登录|博客|表单|移动端|样式|展示|定价|seo|前端|UI/i;
@@ -49,7 +51,7 @@ export class QA implements QAPort {
   previews: Previews | null = null;
   /** 工作项的 worktree 目录（由 index 注入） */
   worktreeFor: ((issueKey: string) => string | null) | null = null;
-  private waiters = new Map<string, ((r: { passed: boolean; note: string; cases: number }) => void)[]>();
+  private waiters = new Map<string, ((r: QAResult) => void)[]>();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private browsers: { id: string; status: "idle" | "busy"; runId: string | null }[] = [];
   private ticker: ReturnType<typeof setInterval>;
@@ -164,7 +166,7 @@ export class QA implements QAPort {
     this.finish(r, "cancelled");
   }
   wait(id: string, signal?: AbortSignal) {
-    return new Promise<{ passed: boolean; note: string; cases: number }>((resolve, reject) => {
+    return new Promise<QAResult>((resolve, reject) => {
       const r = this.run(id);
       if (r && !["queued", "running"].includes(r.status)) return resolve(this.result(r));
       const list = this.waiters.get(id) ?? [];
@@ -195,7 +197,7 @@ export class QA implements QAPort {
     return lines.join("\n");
   }
 
-  private result(r: QARun) {
+  private result(r: QARun): QAResult {
     const ok = r.cases.filter((c) => c.status === "passed").length;
     const bad = r.cases.find((c) => c.status === "failed");
     const unver = r.cases.filter((c) => c.status === "unverified");

@@ -1574,10 +1574,12 @@ export class Work {
       return null;
     }
     if (i.waitingDeps) { i.waitingDeps = false; this.save(i); }
-    const why = this.settings.budgetBlocked(i.projectId, this.runsOf(i.id).reduce((s, r) => s + this.runCost(r), 0), this.costs());
+    const why = this.budgetBlockedFor(i);
     if (why) {
       if (!i.budgetHold) {
         i.budgetHold = true;
+        // 停在哪就等在哪：记下当前阶段，预算恢复后从这里接着做，不从「需求理解」重来
+        i.resumeFrom ??= (opts.resume ? i.phase : null) ?? i.phases.findLast((r) => r.result === "active" || r.result === "blocked")?.phase ?? i.phase ?? null;
         this.save(i);
         this.addComment(i.id, "system", "system", `⛔ 预算熔断：${why}，暂不执行`);
         this.notify.push("budget", `${this.key(i)} 因预算熔断暂停`, `${i.title}：${why}。调整预算后可继续。`, this.key(i));
@@ -1762,7 +1764,8 @@ export class Work {
       if (fixes < MAX_FIXES) {
         const report = this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note;
         const earlier = this.testFailures(cur).filter((x) => x.run !== t.qaRun);
-        this.addComment(cur.id, "system", "system", `✕ 测试未通过，回到「执行」修复（本轮第 ${fixes} 次返工）\n\n${report}`, task.id);
+        // 活动里只留结论（完整报告、复现步骤和截图在「测试」板块的这次验收里，不往这边抄一遍）
+        this.addComment(cur.id, "system", "system", `✕ 测试未通过，回到「执行」修复（本轮第 ${fixes} 次返工）：${res.note}\n完整记录与截图见「测试」板块的 ${t.qaRun}`, task.id);
         this.enterPhase(cur, "do");
         this.save(cur);
         this.emit("phase", { key, result: "fail", phase: "test" });
@@ -2531,9 +2534,15 @@ export class Work {
     }
     this.emit("sentinel");
   }
+  /** 这个工作项现在是不是被预算挡着（单项上限、项目或当天总额度） */
+  budgetBlockedFor(i: Issue): string | null {
+    return this.settings.budgetBlocked(i.projectId, this.runsOf(i.id).reduce((s, r) => s + this.runCost(r), 0), this.costs());
+  }
   async retryFailed(ref: string) {
     const i = this.find(ref);
     if (i.status !== "todo" || !i.assignee || this.activeRun(i.id)) return false;
+    // 预算挡着：停在原地等恢复，不反复宣布「自动重试」（重试也起不来，只会刷屏）
+    if (this.budgetBlockedFor(i)) return false;
     const last = this.runsOf(i.id).at(-1);
     this.addComment(i.id, "sentinel", "system", last?.status === "completed" ? "🛡 哨兵：上次运行没有走完生命周期就结束了，自动重试"
       : last?.status === "cancelled" ? `🛡 哨兵：上次运行被中断（服务重启等），从「${PHASE_LABEL[i.resumeFrom ?? ""] ?? "中断处"}」继续`
