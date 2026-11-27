@@ -60,7 +60,7 @@ export function quotaReset(error: string | null | undefined, failedAt: Date = ne
  */
 export function providerDown(error: string | null | undefined): boolean {
   const e = error ?? "";
-  return !!quotaReset(e) || isTransientError(e) || /\b(401|403)\b|unauthori[sz]ed|forbidden|access_terminated|authentication|invalid.{0,20}api.?key|api.?key.{0,20}invalid|not logged in|please run .{0,20}login|credit balance/i.test(e);
+  return !!quotaReset(e) || isTransientError(e) || /\b(401|403)\b|unauthori[sz]ed|forbidden|access_terminated|authentication|invalid.{0,20}api.?key|api.?key.{0,20}invalid|not logged in|please run .{0,20}login|use \/login|log into a provider|no api key|credit balance/i.test(e);
 }
 
 /** 用不了的模型多久内不再派活：额度按预计恢复时间，其他情况先避开几分钟 */

@@ -21,7 +21,7 @@ import { Assistant } from "./assistant.ts";
 import { Automation } from "./automation.ts";
 import { simulatedLLM } from "./simulate.ts";
 import { buildApi } from "./api.ts";
-import { detectRuntimes, resetRuntimeCaches } from "./runtimes.ts";
+import { detectRuntimeModels, detectRuntimes, resetRuntimeCaches } from "./runtimes.ts";
 import { restartSpec, spawnReplacement } from "./restart.ts";
 import { Uploads } from "./uploads.ts";
 import { taskToken, type Security } from "./auth.ts";
@@ -155,6 +155,8 @@ runtime.cli = cliRunner;
 const reaped = cliRunner.reapOrphans();
 if (reaped) console.warn(`结束了上次遗留的 ${reaped} 个 CLI 进程`);
 work.shotDir = resolvePath(dataDir, "tmp", "screenshots");
+// 预先检测 pi 能用的模型：兜底换模型时据此跳过本机没配的供应商
+void detectRuntimeModels("pi").catch(() => {});
 // 中断后续跑：CLI 底座按会话恢复，内置底座装回之前的对话
 cliRunner.sessionFor = (task) => work.sessionFor(task);
 cliRunner.onSessionStarted = (task, id) => work.sessionStarted(task, id);

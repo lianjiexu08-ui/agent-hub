@@ -355,6 +355,14 @@ export function resetRuntimeCaches() {
   verifyCache.clear();
 }
 
+/**
+ * 最近一次检测到的某个底座的模型标识（同步读缓存，没检测过返回 null = 不知道）。
+ * 兜底换模型时用它排除本机根本没配的模型，免得换过去就报「未登录供应商」。
+ */
+export function knownRuntimeModels(id: string): string[] | null {
+  const hit = modelCache.get(id);
+  return hit && hit.data.models.length ? hit.data.models.map((m) => m.id) : null;
+}
 export async function detectRuntimeModels(id: string, opts: { force?: boolean } = {}): Promise<RuntimeModels> {
   const hit = modelCache.get(id);
   if (!opts.force && hit && Date.now() - hit.at < 5 * 60_000) return hit.data;

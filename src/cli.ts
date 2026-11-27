@@ -17,6 +17,7 @@ import { splitArgs } from "./qa.ts";
 import { cliReceipt, recordReceipt } from "./receipt.ts";
 import type { Store } from "./db.ts";
 import { PrioritySlots } from "./slots.ts";
+import { knownRuntimeModels } from "./runtimes.ts";
 
 const BRIDGE = resolve(fileURLToPath(new URL("./mcp-task.ts", import.meta.url)));
 /** Hub 工具（report_phase 等测试、需求确认等人）可能阻塞很久：CLI 侧的 MCP 工具超时放到 24 小时 */
@@ -182,7 +183,12 @@ export class CliRunner implements CliExecutor {
   fallbacks(agent: Agent): { runtime: string; model: string }[] {
     const s = this.settings.get();
     if (!s.fallback?.on) return [];
-    return s.fallback.chain.filter((c) => s.runtimes[c.runtime]?.template && !(c.runtime === agent.runtime && c.model === agent.cliModel));
+    return s.fallback.chain.filter((c) => {
+      if (!s.runtimes[c.runtime]?.template || (c.runtime === agent.runtime && c.model === agent.cliModel)) return false;
+      // 本机这个底座检测过模型、而这个模型不在里面（比如别的机器上配的供应商）：跳过，不去试
+      const known = c.model ? knownRuntimeModels(c.runtime) : null;
+      return !known || known.includes(c.model);
+    });
   }
   async run(task: Task, agent: Agent, ctx: { system: string; signal: AbortSignal; heartbeat: () => void; progress?: (transcript: BetaMessageParam[]) => void; fresh?: boolean }) {
     const cfg = this.settings.get().runtimes[agent.runtime];
