@@ -12,7 +12,7 @@ import type { QA } from "./qa.ts";
 import type { Automation } from "./automation.ts";
 import type { Assistant } from "./assistant.ts";
 import { AgentSchema, BUILTIN_TOOL_META, McpServerSchema, ToolSchema } from "./types.ts";
-import { detectRuntimes } from "./runtimes.ts";
+import { detectRuntimes, knownRuntimeModels } from "./runtimes.ts";
 import { PRESETS } from "./providers.ts";
 
 import type { Uploads } from "./uploads.ts";
@@ -38,6 +38,11 @@ export function buildApi(s: Services) {
     auto: automation.snapshot(),
     notifications: notifier.list(),
     knowledge: store.docList("knowledge"),
+    /** 智能体配置的模型在本机不可用（检测到的模型清单里没有）：界面上标出来，运行时会直接走兜底 */
+    modelProblems: store.listAgents().filter((a) => a.runtime && a.runtime !== "builtin" && a.cliModel).flatMap((a) => {
+      const known = knownRuntimeModels(a.runtime!);
+      return known && !known.includes(a.cliModel) ? [{ agent: a.name, runtime: a.runtime, model: a.cliModel }] : [];
+    }),
     costs: work.costs(),
     attention: work.attention(),
     health: work.health(),

@@ -179,16 +179,20 @@ export class CliRunner implements CliExecutor {
     const full = (key: string, limit: number) => { const x = this.slots.get(key); return !!x && (x.running >= Math.max(1, limit) || x.waiting > 0); };
     return full(rt, s?.max || 1) || (!!provider && !!s?.providers?.[provider] && full(`${rt}:${provider}`, s.providers[provider]));
   }
+  /**
+   * 这个底座在本机能不能用这个模型：底座检测过模型清单、而这个模型不在里面 = 不能用（比如别的机器上配的供应商）。
+   * 没检测过、或没指定模型（用底座默认）时视为能用。
+   */
+  available(runtime: string, model: string): boolean {
+    if (!model) return true;
+    const known = knownRuntimeModels(runtime);
+    return !known || known.includes(model);
+  }
   /** 兜底顺序：智能体自己的模型之后，依次可换的底座和模型（底座要已配置启动命令） */
   fallbacks(agent: Agent): { runtime: string; model: string }[] {
     const s = this.settings.get();
     if (!s.fallback?.on) return [];
-    return s.fallback.chain.filter((c) => {
-      if (!s.runtimes[c.runtime]?.template || (c.runtime === agent.runtime && c.model === agent.cliModel)) return false;
-      // 本机这个底座检测过模型、而这个模型不在里面（比如别的机器上配的供应商）：跳过，不去试
-      const known = c.model ? knownRuntimeModels(c.runtime) : null;
-      return !known || known.includes(c.model);
-    });
+    return s.fallback.chain.filter((c) => !!s.runtimes[c.runtime]?.template && !(c.runtime === agent.runtime && c.model === agent.cliModel) && this.available(c.runtime, c.model));
   }
   async run(task: Task, agent: Agent, ctx: { system: string; signal: AbortSignal; heartbeat: () => void; progress?: (transcript: BetaMessageParam[]) => void; fresh?: boolean }) {
     const cfg = this.settings.get().runtimes[agent.runtime];

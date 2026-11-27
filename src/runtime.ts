@@ -25,6 +25,8 @@ export interface CliExecutor {
   acquire?(runtime: string, priority: number, signal: AbortSignal, model?: string): Promise<() => void>;
   /** 这个底座 + 模型现在是否已经满载（再来的任务要排队） */
   busy?(runtime: string, model: string): boolean;
+  /** 本机这个底座能不能用这个模型（检测过的模型清单里没有 = 不能用） */
+  available?(runtime: string, model: string): boolean;
   /** 这个底座 + 模型前面还有几个在排队；超过 overflow 时溢出到有空位的兜底模型 */
   queued?(runtime: string, model: string): number;
   overflow?(): number;
@@ -208,7 +210,8 @@ export class Runtime {
   /** 这个智能体这次该用哪个底座和模型：自己的不可用时，取兜底链里第一个可用的 */
   private routeCli(agent: Agent, tried: Set<string> = new Set()): Agent | null {
     const cands = [{ runtime: agent.runtime, model: agent.cliModel }, ...(this.cli?.fallbacks?.(agent) ?? [])];
-    const usable = cands.filter((c) => !tried.has(`${c.runtime}|${c.model}`) && !this.isDown(c.runtime, c.model));
+    // 本机不可用的模型（包括智能体自己配的）直接跳过：去撞只会得到「未登录供应商」
+    const usable = cands.filter((c) => !tried.has(`${c.runtime}|${c.model}`) && !this.isDown(c.runtime, c.model) && (this.cli?.available?.(c.runtime, c.model) ?? true));
     // 自己的模型能用就用（满了就排队）；已经在兜底时，优先挑现在有空位的，都满了才排第一个的队
     let own = usable[0] && usable[0].runtime === agent.runtime && usable[0].model === agent.cliModel ? usable[0] : null;
     // 自己的模型排队太长（例如并发很小的订阅），而兜底链里有空位：溢出过去，别让一串任务干等
@@ -337,7 +340,14 @@ export class Runtime {
     // 兜底：自己的模型最近用不了（额度、并发、鉴权）时，直接换成兜底链里能用的，不再先失败一次
     const tried = new Set<string>();
     let eff: Agent = agent;
-    if (viaCli) eff = this.routeCli(agent) ?? agent;
+    if (viaCli) {
+      const routed = this.routeCli(agent);
+      // 自己的模型本机不可用、兜底里也没有能用的：直接说清楚，不去撞一个注定失败的运行
+      if (!routed && !(this.cli?.available?.(agent.runtime, agent.cliModel) ?? true)) {
+        return this.finish(id, { status: "failed", error: `${agent.name} 配置的模型 ${agent.runtime} · ${agent.cliModel} 在本机不可用（底座里没有这个模型），兜底顺序里也没有能用的模型。请在「智能体与工具」里改它的模型，或在设置里配置兜底` });
+      }
+      eff = routed ?? agent;
+    }
     // CLI 底座：先排队拿进程槽位，排队期间保持 pending（哨兵不会把它当成卡住）
     let releaseCli: (() => void) | null = null;
     if (viaCli && this.cli?.acquire) {

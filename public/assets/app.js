@@ -1252,7 +1252,8 @@ function renderStudioSide() {
       h("button", { onclick: () => openBuilder(null), title: "通过与 AI 对话创建" }, "✦ 新建")),
     studio.agents().map((a) => h("div", { class: "side-item" + (sel("agent", a.name) ? " sel" : ""), onclick: () => selectStudio("agent", a.name) },
       avatar(a.name),
-      h("div", { class: "meta" }, h("div", { class: "t" }, a.name, h("span", { class: "model-chip" }, (a.runtime ?? "builtin") === "builtin" ? modelShort(a.model) : rtDef(a.runtime).short)),
+      h("div", { class: "meta" }, h("div", { class: "t" }, a.name, h("span", { class: "model-chip" }, (a.runtime ?? "builtin") === "builtin" ? modelShort(a.model) : rtDef(a.runtime).short),
+        (S.modelProblems ?? []).some((x) => x.agent === a.name) ? h("span", { class: "lstate fail", title: "配置的模型在本机不可用，运行时会直接用兜底模型" }, "模型不可用") : null),
         h("div", { class: "s" }, a.description || "—")))),
     h("div", { class: "side-head" }, h("span", {}, `技能 ${studio.skills().length}`),
       h("button", { onclick: () => selectStudio("skill", null), title: "从空白开始写" }, "+ 新建"),
@@ -3887,7 +3888,11 @@ function cliModelField(d) {
   const r = rtDef(d.runtime);
   const el = h("input", { placeholder: r.modelHint, oninput: (e) => { d.cliModel = e.target.value; touch(); } });
   el.value = d.cliModel ?? "";
-  return field("模型", h("div", {}, el, modelChips(d, d.runtime, (id) => { el.value = id; })),
+  const prob = (S.modelProblems ?? []).find((x) => x.agent === d.name && x.model === d.cliModel);
+  return field("模型", h("div", {}, el,
+      prob ? h("div", { class: "callout warn", style: "margin-top:6px" }, h("div", {}, h("b", {}, `本机的 ${rtDef(d.runtime).short} 没有 ${d.cliModel} 这个模型。`),
+        h("div", { class: "muted", style: "font-size:12.5px;margin-top:2px" }, "运行时会直接跳到兜底模型；从下面检测到的模型里点一个即可修正。"))) : null,
+      modelChips(d, d.runtime, (id) => { el.value = id; })),
     `由 ${r.name} 调用，${r.auth}。留空用该 CLI 的默认模型；也可以直接填模型名。`);
 }
 
