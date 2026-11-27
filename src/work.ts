@@ -59,6 +59,8 @@ export interface Issue {
   /** 项目负责人正在代为确认需求（此时还不需要人处理） */ leadDeciding?: boolean;
   /** 项目负责人已确定的部分需求，人回答剩余问题时合并进去 */ leadDraft?: string | null;
   blocked: string[] | null; reqConfirmed?: boolean; budgetHold?: boolean; lifecycleDone?: boolean;
+  /** 同时进行中的工作项已达上限，在等名额 */
+  waitingSlot?: boolean;
   /** 合并后的页面验收因「没验完」补验了几次（没发现缺陷时不退回开发） */
   pageQaRetries?: number;
   /** 交付前的测试因「没验完」补验了几次 */
@@ -1400,6 +1402,21 @@ export class Work {
   activeIssueRuns(): number {
     return this.finishing + ["pending", "running"].reduce((n, status) => n + this.store.listTasks({ status, limit: 1000 }).length, 0);
   }
+  /** 此刻真正在干活的工作项（有运行在跑的） */
+  activeIssues(): Issue[] { return this.issues().filter((i) => this.activeRun(i.id)); }
+  /** 名额空出来了：放行排队中的工作项，按优先级先来后到 */
+  async startQueued(): Promise<number> {
+    const limit = this.settings.get().concurrency.issues;
+    if (limit <= 0) return 0;
+    let free = limit - this.activeIssues().length;
+    if (free <= 0) return 0;
+    let n = 0;
+    for (const i of this.issues().filter((x) => x.waitingSlot && x.status === "todo" && x.assignee).sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority))) {
+      if (free <= 0) break;
+      if (await this.startRun(i, "名额空出")) { n++; free--; }
+    }
+    return n;
+  }
   /** 正在处理运行结束后的收尾（交付、审核、合并）的数量 */
   private finishing = 0;
   /** 重启后（或取消重启时）放行被挂起的工作项 */
@@ -1466,6 +1483,7 @@ export class Work {
     const waiting = deps.filter((d) => !d.met);
     if (waiting.length && ["todo", "backlog"].includes(i.status)) return { text: "等依赖", tone: "wait", title: `等 ${waiting.map((d) => d.key).join("、")} 完成` };
     if (this.pauseStarts && i.assignee && i.status === "todo") return { text: "重启后开始", tone: "wait" };
+    if (i.waitingSlot && i.status === "todo") return { text: "等名额", tone: "wait", title: `同时进行中的工作项已满（${this.settings.get().concurrency.issues} 个），有单结束就自动开始` };
     const last = runs.at(-1);
     const quota = i.status === "todo" && last?.status === "failed" ? quotaReset(last.error, new Date(last.updatedAt)) : null;
     if (quota && +quota > Date.now()) return { text: `等额度 ${quota.toTimeString().slice(0, 5)}`, tone: "wait", title: `模型额度用完，预计 ${quota.toLocaleString()} 恢复后自动继续` };
@@ -1585,6 +1603,19 @@ export class Work {
       return null;
     }
     if (i.waitingDeps) { i.waitingDeps = false; this.save(i); }
+    // 同时进行中的工作项上限：每张单都要起开发服务、跑测试，开太多会把机器拖到换页、全都变慢。
+    // 续跑（重启恢复、网络重试、哨兵）不占新名额，否则做到一半的单会被卡在外面
+    const limit = this.settings.get().concurrency.issues;
+    if (!opts.resume && limit > 0 && this.activeIssues().length >= limit && !this.activeRun(i.id)) {
+      if (!i.waitingSlot) {
+        i.waitingSlot = true;
+        this.save(i);
+        this.addComment(i.id, "system", "system", `⏸ 同时进行中的工作项已满（${limit} 个），排队等名额，有单结束就自动开始`);
+        this.emit("issue");
+      }
+      return null;
+    }
+    if (i.waitingSlot) { i.waitingSlot = false; this.save(i); }
     const why = this.budgetBlockedFor(i);
     if (why) {
       if (!i.budgetHold) {

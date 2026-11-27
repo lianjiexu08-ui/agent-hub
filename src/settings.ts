@@ -68,7 +68,7 @@ export interface GlobalSettings {
   /** max：这个底座同时运行的进程数；providers：按模型厂商（模型名「/」前的部分，如 kimi-coding）单独限制并发 */
   runtimes: Record<string, { template: string; max: number; providers?: Record<string, number> }>;
   /** 内置运行底座同时在途的模型请求数 */
-  concurrency: { model: number };
+  concurrency: { model: number; /** 同时进行中的工作项上限：每张单都会拉起开发服务与测试，开太多会把机器拖垮 */ issues: number };
   /**
    * CLI 底座的兜底：智能体配置的模型用不了（额度用完、并发超限、鉴权失败、厂商故障）时，按顺序换成下一个能用的底座和模型重跑这一步。
    * model 为空表示用该 CLI 的默认模型。
@@ -92,7 +92,7 @@ const defaults = (): GlobalSettings => ({
   assistantModel: "",
   defaultEffort: "medium",
   runtimes: Object.fromEntries(Object.entries(RUNTIME_TEMPLATES).map(([k, v]) => [k, { template: v, max: 4 }])),
-  concurrency: { model: Number(process.env.HUB_MAX_CONCURRENCY) || 8 },
+  concurrency: { model: Number(process.env.HUB_MAX_CONCURRENCY) || 8, issues: Number(process.env.HUB_MAX_ISSUES) || 10 },
   // 默认只兜底到 Claude Code（用它自己的默认模型）；pi 的供应商因机器而异，不写死，在设置里按本机检测到的模型添加
   fallback: { on: true, chain: [{ runtime: "claude-code", model: "" }] },
   budget: { daily: 50, perIssue: 10, perProject: {} },

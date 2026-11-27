@@ -200,6 +200,9 @@ export class Automation {
     // 因预算熔断暂停的工作项：跨天额度重置、或预算被调高后自动继续
     const resumed = await this.work.resumeBudgetHeld().catch(() => 0);
     if (resumed) { this.addLog("retry", `${resumed} 个因预算暂停的工作项已恢复执行`); acted++; }
+    // 名额空出来了：放行排队等名额的工作项
+    const started = await (this.work.startQueued?.() ?? Promise.resolve(0)).catch(() => 0);
+    if (started) { this.addLog("retry", `${started} 个排队等名额的工作项开始执行`); acted++; }
     // 每小时清扫一次已结束工作项残留的 worktree
     if (Date.now() - this.lastSweep > 3600_000) {
       this.lastSweep = Date.now();
