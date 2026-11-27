@@ -505,6 +505,9 @@ button.hotfix:hover { background: color-mix(in srgb, var(--failed) 8%, var(--pan
 .case.failed > summary .cst, .step.failed .cst { color: var(--failed); }
 .case.running > summary .cst { color: var(--running); animation: pulse 1.4s infinite; }
 .case.failed { border-color: color-mix(in srgb, var(--failed) 40%, var(--border)); }
+/* 没验完：不是缺陷，用等待色而不是失败色 */
+.case.unverified > summary .cst { color: var(--waiting, var(--muted)); }
+.case.unverified { border-color: color-mix(in srgb, var(--waiting, var(--muted)) 40%, var(--border)); }
 .steps-list { border-top: 1px solid var(--border); padding: 6px 12px 10px; }
 .step { padding: 6px 0; border-bottom: 1px dashed var(--border); font-size: 13px; }
 .step:last-child { border-bottom: none; }

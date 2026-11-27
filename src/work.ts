@@ -59,6 +59,10 @@ export interface Issue {
   /** 项目负责人正在代为确认需求（此时还不需要人处理） */ leadDeciding?: boolean;
   /** 项目负责人已确定的部分需求，人回答剩余问题时合并进去 */ leadDraft?: string | null;
   blocked: string[] | null; reqConfirmed?: boolean; budgetHold?: boolean; lifecycleDone?: boolean;
+  /** 合并后的页面验收因「没验完」补验了几次（没发现缺陷时不退回开发） */
+  pageQaRetries?: number;
+  /** 交付前的测试因「没验完」补验了几次 */
+  testRetries?: number;
   /** 依赖的工作项 id：全部完成（或 PR 已合并）后才会开始执行 */
   dependsOn?: number[];
   /** 因基础设施原因（重启、运行失败、提前收工）中断时所在的阶段：下次运行从这里继续，不新开一轮 */
@@ -200,7 +204,7 @@ const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lea
 
 export interface QAPort {
   enqueue(issue: ReturnType<Work["view"]>, trigger: string, opts?: { web?: boolean }): string;
-  wait(runId: string, signal?: AbortSignal): Promise<{ passed: boolean; note: string; cases: number }>;
+  wait(runId: string, signal?: AbortSignal): Promise<{ passed: boolean; note: string; cases: number; /** 没有一条是「验过不符合预期」，只是有几条没验完 */ onlyUnverified?: boolean; unverified?: string[] }>;
   runsFor(key: string): { id: string; status: string; cases: { status: string | null }[] }[];
   /** 一次验收的完整失败报告（返工上下文） */
   failureReport?(id: string, shotDir?: string): string;
@@ -1740,6 +1744,20 @@ export class Work {
       trec.note = res.note;
       if (cur.pr) { cur.pr.checks = res.passed ? "passing" : "failing"; cur.pr.tests = res.note.match(/\d+\/\d+/)?.[0] ?? null; }
       if (res.passed) { this.enterPhase(cur, "review"); this.save(cur); this.emit("issue"); return `${prMsg}测试通过：${res.note}。\n已进入「评审」阶段。${PHASE_HINT.review}`; }
+      // 没发现缺陷、只是有几条没验完：补验一次（最多两次），不算返工——没东西可改，重跑一轮开发是白花钱
+      if (res.onlyUnverified && (cur.testRetries ?? 0) < 2) {
+        cur.testRetries = (cur.testRetries ?? 0) + 1;
+        trec.result = "active";
+        trec.endedAt = null;
+        trec.note = `${res.note}（补验第 ${cur.testRetries} 次）`;
+        const again = this.qa!.enqueue(this.view(cur), "lifecycle", deliveryOf(this.proj(cur.projectId)!).mode === "local" ? { web: false } : {});
+        trec.qaRun = again;
+        this.save(cur);
+        this.addComment(cur.id, "system", "system", `◌ 测试没发现缺陷，但有 ${res.unverified?.length ?? 0} 条没验完：${res.note}\n不退回开发，重新验收这几条（第 ${cur.testRetries} 次补验）`, task.id);
+        this.emit("issue");
+        return this.awaitTest(task, issueId, again, prMsg, key, signal);
+      }
+      cur.testRetries = 0;
       const fixes = cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "test" && r.result === "fail").length;
       if (fixes < MAX_FIXES) {
         const report = this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note;
@@ -2343,6 +2361,8 @@ export class Work {
       if (!cur) return;
       const key = this.key(cur);
       if (res.passed) {
+        cur.pageQaRetries = 0;
+        this.save(cur);
         this.addComment(cur.id, "system", "system", `✓ 页面验收通过：${res.note}。截图在「测试」里这次验收的记录中。等人工提测：提测通过在 Linear 上改为 Done 即完成；不通过在 Linear 上打回并写明问题，会自动退回修复`);
         this.notify.push("review", `${key} 已合并本地 dev，页面验收通过，可以提测`, cur.title, key);
         void this.linearHandoff(cur.id, "deliver");
@@ -2350,6 +2370,25 @@ export class Work {
         return;
       }
       if (/已取消/.test(res.note)) return;
+      // 没发现缺陷、只是有几条没验完：补验一次就行，不必让开发白跑一轮（它没东西可改）
+      if (res.onlyUnverified) {
+        const tries = (cur.pageQaRetries ?? 0) + 1;
+        cur.pageQaRetries = tries;
+        this.save(cur);
+        if (tries <= 2) {
+          this.addComment(cur.id, "system", "system", `◌ 页面验收没发现缺陷，但有 ${res.unverified?.length ?? 0} 条没验完：${res.note}
+代码仍在本地 dev 上，不退回开发；重新验收这几条（第 ${tries} 次补验）`);
+          this.emit("issue");
+          setTimeout(() => this.postMergeQa(id), 3000);
+          return;
+        }
+        this.addComment(cur.id, "lead", "lead", `◌ 页面验收补验 ${tries - 1} 次后仍有没验完的用例，没有发现缺陷：${res.note}
+代码已在本地 dev 上，停在待审核等人看截图决定是否提测。`);
+        this.notify.push("review", `${key} 有 ${res.unverified?.length ?? 0} 条没验完，需要你看一眼`, cur.title, key);
+        void this.linearHandoff(cur.id, "deliver");
+        this.emit("issue");
+        return;
+      }
       // 退回修复：分支已经合过一次，修好的新提交会再合进来，所以把合并状态放回「未合并」
       if (cur.pr) { cur.pr.state = "open"; cur.pr.mergedAt = undefined; }
       cur.status = "todo";
@@ -2360,6 +2399,25 @@ export class Work {
       this.emit("issue");
       if (cur.assignee) void this.startRun(this.getIssue(cur.id)!, "页面验收");
     }).catch(() => {});
+  }
+  /**
+   * 页面验收被误判退回（代码其实已在本地 dev 上）：撤销退回，回到「已合并、待审核」，重新做一次页面验收。
+   * 不再让开发智能体重做一遍。
+   */
+  recheckPage(ref: string | number) {
+    const i = this.find(ref);
+    if (!i.pr?.local) throw new WorkError("只适用于本地交付、已合并过的工作项");
+    if (this.activeRun(i.id)) throw new WorkError("还有运行在进行，先停掉再重新验收");
+    i.pr.state = "merged";
+    i.pr.mergedAt ??= now();
+    i.status = "in_review";
+    i.lifecycleDone = true;
+    i.resumeFrom = undefined;
+    i.budgetHold = false;
+    this.save(i);
+    this.addComment(i.id, "system", "system", "↺ 上次页面验收是误判（截图没认上），撤销退回，代码仍在本地 dev 上；重新做页面验收");
+    this.postMergeQa(i.id);
+    return this.view(i);
   }
   async mergePR(ref: string | number, force = false) {
     const i = this.find(ref);

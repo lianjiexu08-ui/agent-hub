@@ -15,7 +15,7 @@ import { priorityRank } from "./priority.ts";
 import type { Previews } from "./preview.ts";
 
 interface Step { desc: string; cmd: string; status: "passed" | "failed" | "skipped" | null; ms?: number; error?: string | null; found?: string; at?: string; locate?: boolean; assert?: boolean; /** 截图文件名（在截图目录下），作为这一步的证据 */ shot?: string }
-interface Case { id: string; criterion: number | null; kind: "browser" | "unit" | "check" | "health"; title: string; mutates: string[]; status: "passed" | "failed" | "running" | "skipped" | null; steps: Step[]; note?: string }
+interface Case { id: string; criterion: number | null; kind: "browser" | "unit" | "check" | "health"; title: string; mutates: string[]; status: "passed" | "failed" | "running" | "skipped" | "unverified" | null; steps: Step[]; note?: string }
 export interface QARun {
   id: string; issueKey: string; title: string; projectId: string; pr: number | null; hotfix: boolean; priority: number;
   status: "queued" | "running" | "passed" | "failed" | "cancelled"; trigger: string; browser: string | null; env: string; account: string | null;
@@ -185,7 +185,7 @@ export class QA implements QAPort {
       `环境：${r.env}${r.browser ? `，浏览器 ${r.browser}` : ""}${r.account ? `，测试账号 ${r.account}` : ""}${r.previewError ? `\n预览环境问题：${r.previewError.slice(0, 500)}` : ""}`];
     for (const c of r.cases) {
       if (c.status === "passed") { lines.push(`- ✓ ${c.id} ${c.title}`); continue; }
-      lines.push("", `#### ✕ ${c.id} ${c.title}（${c.status ?? "未执行"}）`);
+      lines.push("", `#### ${c.status === "unverified" ? "◌" : "✕"} ${c.id} ${c.title}（${c.status === "unverified" ? "没验完，不是发现缺陷" : c.status ?? "未执行"}）`);
       if (c.note) lines.push(`tester 的结论与复现：\n${c.note.slice(0, 2500)}`);
       const bad = c.steps.filter((st) => st.status === "failed");
       if (bad.length) lines.push("失败的步骤：", ...bad.slice(0, 6).map((st) => `- \`${st.cmd.slice(0, 200)}\`${st.error ? `\n  报错：${st.error.slice(0, 600)}` : ""}`));
@@ -198,8 +198,16 @@ export class QA implements QAPort {
   private result(r: QARun) {
     const ok = r.cases.filter((c) => c.status === "passed").length;
     const bad = r.cases.find((c) => c.status === "failed");
+    const unver = r.cases.filter((c) => c.status === "unverified");
     const err = bad?.note ?? bad?.steps.find((s) => s.status === "failed")?.error ?? r.status;
-    return { passed: r.status === "passed", cases: r.cases.length, note: r.status === "passed" ? `验收 ${ok}/${r.cases.length} 通过${r.browser ? `（${r.browser === "local" ? "远程 Chrome" : "浏览器 " + r.browser}）` : r.env === "CI" ? "（CI）" : ""}` : r.status === "cancelled" ? "验收已取消" : `验收 ${ok}/${r.cases.length} 通过；「${bad?.title ?? "?"}」未通过：${err}` };
+    const env = r.browser ? `（${r.browser === "local" ? "远程 Chrome" : "浏览器 " + r.browser}）` : r.env === "CI" ? "（CI）" : "";
+    // 没有一条是「验过不符合预期」，只是有几条没验完：产品没发现问题，缺的是验证本身
+    const onlyUnverified = !bad && unver.length > 0;
+    const note = r.status === "passed" ? `验收 ${ok}/${r.cases.length} 通过${env}`
+      : r.status === "cancelled" ? "验收已取消"
+      : onlyUnverified ? `验收 ${ok}/${r.cases.length} 通过，${unver.length} 条没验完（没发现缺陷）：${unver.map((c) => `「${c.title}」${c.note ?? ""}`).join("；").slice(0, 600)}`
+      : `验收 ${ok}/${r.cases.length} 通过；「${bad?.title ?? "?"}」未通过：${err}`;
+    return { passed: r.status === "passed", cases: r.cases.length, note, onlyUnverified, unverified: unver.map((c) => c.id) };
   }
 
   // ---------- 调度 ----------
@@ -312,7 +320,8 @@ export class QA implements QAPort {
     if (r.previewError) parts.push(`⚠ 本分支的预览环境没有启动成功：${r.previewError}\n请先判断原因：如果是这个分支的代码问题（构建失败、启动报错），把相关浏览器用例判为失败并写清原因；如果是环境问题，在结论里说明，并尽量用检查型方式（读代码、跑测试）验证。`);
     parts.push(`用例（逐条执行，每条完成后调用 report_case 汇报）：\n${r.cases.map((c) => `- ${c.id}：${c.title}`).join("\n")}`);
     if (this.browserOn && (r.browserId || (r.env !== "CI" && r.env !== "preview")))
-      parts.push(`用 browser 工具操作浏览器（已为你准备好一个独立的无头浏览器）：先 navigate goto <测试环境地址>，再 snapshot --interactive-only 拿到元素编号（e1、e2…），用 click --uid eN / type --uid eN "文本" --enter / select --uid eN "选项" / wait --text "文字" 操作与断言；点击、输入后会直接返回新的元素快照，编号以最新一次为准。console --level error 看控制台报错，network --status 5xx 看失败的接口，screenshot 截图。每条浏览器用例都要真的在页面上操作，并把看到的结果写进汇报。\n**每条浏览器用例在汇报 passed 之前，必须对验证点所在的页面 screenshot 至少一张**（停在能看到被验证内容的位置；需要整页时加 --full）。没有截图的浏览器用例只能报 failed 并说明原因。截图会作为验收证据展示给人看。`);
+      parts.push(`用 browser 工具操作浏览器（已为你准备好一个独立的无头浏览器）：先 navigate goto <测试环境地址>，再 snapshot --interactive-only 拿到元素编号（e1、e2…），用 click --uid eN / type --uid eN "文本" --enter / select --uid eN "选项" / wait --text "文字" 操作与断言；点击、输入后会直接返回新的元素快照，编号以最新一次为准。console --level error 看控制台报错，network --status 5xx 看失败的接口，screenshot 截图。每条浏览器用例都要真的在页面上操作，并把看到的结果写进汇报。\n**每条浏览器用例在汇报 passed 之前，必须对验证点所在的页面 screenshot 至少一张**（停在能看到被验证内容的位置；需要整页时加 --full）。没有截图的浏览器用例报 unverified 并说明原因（没截到图属于没验完，不是产品有缺陷）。截图会作为验收证据展示给人看。
+同一个页面能同时证明几条标准时，截一张图、在每条的说明里写上这张截图的文件名即可，不必反复截。`);
     else parts.push("当前没有可用的浏览器，请根据交付内容和代码做检查型验收。");
     parts.push("当前工作目录就是这个工作项的代码（开发分支）。可以阅读代码、安装依赖、运行测试和构建命令来验证；**不要修改、新增或提交任何文件**，发现问题如实汇报即可，修复由开发智能体负责。\n全部用例汇报完后，用一句话给出总体结论。");
     return parts.join("\n\n");
@@ -349,7 +358,7 @@ export class QA implements QAPort {
     clearTimeout(this.timers.get(r.id));
     this.timers.delete(r.id);
     this.previews?.stop(r.id);
-    r.status = status ?? (r.cases.some((c) => c.status === "failed") ? "failed" : "passed");
+    r.status = status ?? (r.cases.some((c) => c.status === "failed" || c.status === "unverified") ? "failed" : "passed");
     r.endedAt = now();
     r.cursor = null;
     const b = this.browsers.find((x) => x.runId === r.id);
@@ -367,20 +376,21 @@ export class QA implements QAPort {
     const runOf = (task: Task) => this.runs().find((r) => r.taskId === (task.parentId ? task.rootId : task.id) && r.status === "running");
     this.runtime.addTool({
       name: "report_case",
-      description: "汇报一条验收用例的结果。",
-      input_schema: { type: "object", properties: { case_id: { type: "string" }, status: { type: "string", enum: ["passed", "failed"] }, note: { type: "string", description: "结论；失败时写明现象与复现步骤" } }, required: ["case_id", "status", "note"], additionalProperties: false },
+      description: "汇报一条验收用例的结果。status：passed = 验过且符合预期；failed = 验过，发现不符合预期（写清现象与复现）；unverified = 没能验（环境起不来、缺数据、没权限、浏览器工具不配合等），不是发现缺陷。拿不准时用 unverified，不要用 failed——failed 会让开发去改代码，unverified 只会把这条补验一次。",
+      input_schema: { type: "object", properties: { case_id: { type: "string" }, status: { type: "string", enum: ["passed", "failed", "unverified"] }, note: { type: "string", description: "结论；failed 写明现象与复现步骤；unverified 写明还差什么才能验" } }, required: ["case_id", "status", "note"], additionalProperties: false },
     }, async (raw, { task }) => {
-      const p = z.object({ case_id: z.string(), status: z.enum(["passed", "failed"]), note: z.string() }).safeParse(raw);
+      const p = z.object({ case_id: z.string(), status: z.enum(["passed", "failed", "unverified"]), note: z.string() }).safeParse(raw);
       if (!p.success) return { content: `参数不合法：${p.error.message}`, isError: true };
       const r = runOf(task);
       if (!r) return { content: "当前不在验收任务中", isError: true };
       const c = r.cases.find((x) => x.id === p.data.case_id);
       if (!c) return { content: `用例 ${p.data.case_id} 不存在，可用：${r.cases.map((x) => x.id).join("、")}`, isError: true };
+      if (c.kind === "browser" && p.data.status === "passed" && !c.steps.some((s) => s.shot)) claimShots(r, c, p.data.note);
       if (c.kind === "browser" && p.data.status === "passed" && !c.steps.some((s) => s.shot))
         return { content: `${c.id} 是浏览器用例，报 passed 前先用 browser screenshot 在验证点截一张图作为证据，然后再汇报。`, isError: true };
       c.status = p.data.status;
       c.note = p.data.note;
-      if (!c.steps.some((s) => s.status)) c.steps = [{ desc: p.data.note, cmd: "report_case", status: p.data.status, error: p.data.status === "failed" ? p.data.note : null, at: now() }];
+      if (!c.steps.some((s) => s.status)) c.steps = [{ desc: p.data.note, cmd: "report_case", status: p.data.status === "passed" ? "passed" : "failed", error: p.data.status === "passed" ? null : p.data.note, at: now() }];
       const next = r.cases.findIndex((x) => !x.status || x.status === "running");
       r.cursor = next >= 0 ? { c: next, s: 0 } : null;
       if (next >= 0) r.cases[next].status = "running";
@@ -420,6 +430,27 @@ export class QA implements QAPort {
       return { content: out.text || (out.ok ? "OK" : "命令失败"), isError: !out.ok };
     }, (task) => this.browserOn && !!runOf(task));
   }
+}
+
+/**
+ * 截图是按「当前光标所在的用例」记的，tester 不按顺序验时，给后面用例截的图会挂到光标那条上，
+ * 轮到汇报那条时就被判「没截图」。汇报 passed 时认领两类截图：
+ * 1. 光标所在、还没汇报的用例里截的图（就是刚为这条截的）；
+ * 2. 说明里点名的本次验收截图（同一个页面验证多条标准时复用一张）。
+ */
+export function claimShots(r: QARun, c: QARun["cases"][number], note: string) {
+  const cur = r.cursor ? r.cases[r.cursor.c] : null;
+  if (cur && cur !== c && !cur.status?.match(/passed|failed/)) {
+    const moved = cur.steps.filter((s) => s.cmd.startsWith("browser "));
+    if (moved.some((s) => s.shot)) {
+      cur.steps = cur.steps.filter((s) => !moved.includes(s));
+      c.steps = [...c.steps.filter((s) => s.at), ...moved];
+      return;
+    }
+  }
+  const all = new Set(r.cases.flatMap((x) => x.steps.map((s) => s.shot).filter(Boolean) as string[]));
+  const named = [...new Set(note.match(/[\w.-]+\.png/g) ?? [])].filter((f) => all.has(f));
+  for (const f of named) c.steps.push({ desc: "引用本次验收的截图", cmd: "browser screenshot（引用）", status: "passed", at: now(), shot: f });
 }
 
 export function splitArgs(s: string): string[] {

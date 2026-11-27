@@ -3576,6 +3576,7 @@ function renderRun() {
   runSig = sig;
   const keepScroll = $("#qaDrawer").scrollTop;
   const bad = r.cases.filter((c) => c.status === "failed").length;
+  const unver = r.cases.filter((c) => c.status === "unverified").length;
   fill($("#qaDrawer"),
     h("div", { class: "dr-head" }, h("a", { onclick: () => { closeRun(); location.hash = "#issue=" + r.issueKey; } }, r.issueKey), h("span", {}, "/ 验收"), runBadge2(r.status),
       h("span", { style: "margin-left:auto" }),
@@ -3587,12 +3588,14 @@ function renderRun() {
       "环境", h("code", {}, r.env ?? "—"), "测试账号", r.account ?? "—", "会修改", r.mutates.join("、") || "无",
       "用时", `${runDur(r.startedAt, r.endedAt)}${r.queuedAt && r.startedAt ? `（排队 ${runDur(r.queuedAt, r.startedAt)}）` : ""}`,
       "结果", ["passed", "failed"].includes(r.status) ? `用例 ${caseCount(r)} 通过${bad ? `，${bad} 个未通过` : ""}` : r.wait ?? "执行中…"]),
-    r.status === "failed" ? h("div", { class: "callout warn", style: "margin-top:12px" }, "未通过的用例和复现步骤已写回工作项，智能体会回到「执行」阶段修复后重新验收。") : null,
+    r.status === "failed" ? h("div", { class: "callout warn", style: "margin-top:12px" }, bad
+      ? "未通过的用例和复现步骤已写回工作项，智能体会回到「执行」阶段修复后重新验收。"
+      : `${unver} 条没验完（没发现缺陷）：不退回开发，会把这几条重新验一次；补验两次仍验不了就停下等人看。`) : null,
     h("div", { class: "section-title" }, "用例"),
     r.cases.map((c, n) => h("details", { class: "case " + (c.status ?? "pending"),
       open: (runOpen.has(`${r.id}/${c.id}`) ? runOpen.get(`${r.id}/${c.id}`) : c.status === "failed" || (r.cursor && r.cursor.c === n)) || null,
       ontoggle: (e) => runOpen.set(`${r.id}/${c.id}`, e.currentTarget.open) },
-      h("summary", {}, h("span", { class: "cst" }, { passed: "✓", failed: "✕", running: "●", skipped: "–" }[c.status] ?? "○"),
+      h("summary", {}, h("span", { class: "cst" }, { passed: "✓", failed: "✕", running: "●", skipped: "–", unverified: "◌" }[c.status] ?? "○"),
         h("span", { class: "ctitle" }, c.title), h("span", { class: "tag" }, { browser: "浏览器验收", unit: "自动化测试", check: "检查清单", health: "健康检查" }[c.kind]),
         c.criterion != null ? h("span", { class: "muted", style: "font-size:11.5px" }, `标准 ${c.criterion + 1}`) : null),
       h("div", { class: "steps-list" }, c.steps.map((s, k) => h("div", { class: "step " + (s.status ?? "pending") },
