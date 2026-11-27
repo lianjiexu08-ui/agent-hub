@@ -1416,6 +1416,8 @@ export class Work {
    */
   async resumeBudgetHeld(): Promise<number> {
     let n = 0;
+    // 已经不在等开工了（比如已交付、在评审）：标记留着只会让界面一直显示熔断
+    for (const i of this.issues().filter((x) => x.budgetHold && x.status !== "todo")) { i.budgetHold = false; this.save(i); }
     for (const i of this.issues().filter((x) => x.budgetHold && x.status === "todo" && x.assignee && !this.activeRun(x.id))) {
       if (await this.startRun(i, "预算恢复")) n++;
     }
@@ -1453,7 +1455,7 @@ export class Work {
       return { text: i.phase ? `${PHASE_LABEL[i.phase]}中` : "执行中", tone: "run" };
     }
     if (qa) return qa.status === "running" ? { text: "验收中", tone: "run" } : { text: "验收排队", tone: "wait", title: "共用测试环境，一次只跑一个" };
-    if (i.budgetHold) return { text: "预算熔断", tone: "need", title: "预算已用完，暂不执行；在「设置 → 预算与安全」调整后自动继续" };
+    if (i.budgetHold && i.status === "todo") return { text: "预算熔断", tone: "need", title: "预算已用完，暂不执行；在「设置 → 预算与安全」调整后自动继续" };
     if (i.blocked && i.leadDeciding) return { text: "负责人确认需求", tone: "run" };
     if (i.blocked) return { text: "等你确认需求", tone: "need" };
     if ((i.netRetries ?? 0) > 0 && i.status === "in_progress") return { text: "网络重试中", tone: "wait", title: "网络异常，稍后从中断的阶段继续" };
