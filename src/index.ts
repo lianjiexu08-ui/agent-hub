@@ -1,5 +1,5 @@
 import { resolve as resolvePath } from "node:path";
-import { readFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { serve } from "@hono/node-server";
@@ -62,7 +62,9 @@ if (process.env.HUB_RESTART === "1" && !(await portFree(port, hostname, 60_000))
 }
 
 const store = new Store(env("HUB_DB", join(dataDir, "agent-hub.db")));
-const interrupted = store.failInterrupted();
+// 上一个进程重启前交接的 CLI 运行：不标失败，稍后接回来接着跟（智能体并没有停）
+const handoffs = CliRunner.readHandoff(join(dataDir, "tmp")).filter((h) => ["pending", "running"].includes(store.getTask(h.taskId)?.status ?? ""));
+const interrupted = store.failInterrupted(handoffs.map((h) => h.taskId));
 if (interrupted) console.warn(`标记了 ${interrupted} 个因重启中断的任务为 failed`);
 
 // 从种子文件导入智能体、工具和 MCP 服务器：首次启动全部导入；之后只补种子里新增的角色（删掉的不会回来）
@@ -88,8 +90,15 @@ setPriceResolver((id) => { const m = settings.modelEntry(id); return m?.inputPri
 const llm: LLM = {
   create: (params, opts) => (simulate ? sim.create(params, opts) : router.create(params, opts)),
 };
-// 进程级密钥：给 CLI 任务桥签发任务级令牌。重启即更换；重启时运行中的任务本来就会被标记失败
-const internalSecret = randomBytes(32).toString("hex");
+// 进程级密钥：给 CLI 任务桥签发任务级令牌。保存在数据目录里，重启后不变——
+// 交接过来的 CLI 运行手里的令牌要继续有效，否则它调 Hub 工具（report_phase 等）会被拒
+const internalSecret = (() => {
+  const f = join(dataDir, ".internal-secret");
+  try { const v = readFileSync(f, "utf8").trim(); if (v.length >= 32) return v; } catch { /* 首次启动 */ }
+  const v = randomBytes(32).toString("hex");
+  try { writeFileSync(f, v, { mode: 0o600 }); } catch { /* 写不了就每次换 */ }
+  return v;
+})();
 const runtime = new Runtime(store, llm, {
   maxConcurrency: settings.get().concurrency.model,
   maxDepth: Number(env("HUB_MAX_DEPTH", "4")),
@@ -151,9 +160,12 @@ const cliRunner = new CliRunner(settings, {
   },
 });
 runtime.cli = cliRunner;
+cliRunner.adopt(handoffs);
 // 上一个 Hub 进程被强杀 / 崩溃时留下的 CLI：先清掉，免得它和即将重试的新运行同时改一个 worktree
 const reaped = cliRunner.reapOrphans();
 if (reaped) console.warn(`结束了上次遗留的 ${reaped} 个 CLI 进程`);
+for (const h of handoffs) runtime.resume(h.taskId);
+if (handoffs.length) console.log(`[系统] 接回了上一个进程交接的 ${handoffs.length} 个 CLI 运行，智能体继续干活`);
 work.shotDir = resolvePath(dataDir, "tmp", "screenshots");
 // 预先检测 pi 能用的模型：兜底换模型时据此跳过本机没配的供应商
 void detectRuntimeModels("pi").catch(() => {});
@@ -241,7 +253,10 @@ const restartNow = () => {
   setTimeout(() => {
     try { spawnReplacement(spec); } catch (e) { console.error("[系统] 拉起新进程失败", e); return; }
     assistant.closeLive();
-    runtime.shuttingDown = true; cliRunner.killAll();
+    // 运行中的 CLI 不杀：交给新进程接着跟（它们的输出写在文件里，不受这边退出影响）
+    runtime.shuttingDown = true;
+    const handed = cliRunner.handoff();
+    if (handed) console.log(`[系统] ${handed} 个 CLI 运行交给新进程接着跟`);
     // 收尾最多等 5 秒：某个预览 / MCP 连接卡住时也要退出，否则新进程一直拿不到端口
     setTimeout(() => process.exit(0), 5000).unref();
     void Promise.all([previews.stopAll(), runtime.mcp.closeAll()]).finally(() => process.exit(0));

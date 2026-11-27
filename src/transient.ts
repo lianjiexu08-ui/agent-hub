@@ -60,16 +60,29 @@ export function quotaReset(error: string | null | undefined, failedAt: Date = ne
  */
 export function providerDown(error: string | null | undefined): boolean {
   const e = error ?? "";
-  return !!quotaReset(e) || isTransientError(e) || /\b(401|403)\b|unauthori[sz]ed|forbidden|access_terminated|authentication|invalid.{0,20}api.?key|api.?key.{0,20}invalid|not logged in|please run .{0,20}login|use \/login|log into a provider|no api key|credit balance/i.test(e);
+  return !!quotaReset(e) || isTransientError(e) || /\b(401|403)\b|unauthori[sz]ed|forbidden|access_terminated|authentication|invalid.{0,20}api.?key|api.?key.{0,20}invalid|not logged in|please run .{0,20}login|use \/login|log into a provider|no api key|credit balance|model.{0,20}not (?:found|exist|support)|model_not_found|unknown model|no such model|invalid model/i.test(e);
 }
 
 /** 用不了的模型多久内不再派活：额度按预计恢复时间，其他情况先避开几分钟 */
-export function downUntil(error: string | null | undefined, now = new Date()): number {
+export function downUntil(error: string | null | undefined, now = new Date(), strikes = 1): number {
   const q = quotaReset(error, now);
   if (q) return +q;
   if (/concurren(?:t|cy) (?:request )?limit/i.test(error ?? "")) return +now + 2 * 60_000;
-  if (isTransientError(error)) return +now + 3 * 60_000;
-  return +now + 30 * 60_000; // 鉴权类：要人处理，半小时内别再用
+  // 临时故障先避开 3 分钟；一小时内反复出现（第 3 次起）说明不是偶发，避开 1 小时
+  if (isTransientError(error)) return +now + (strikes >= 3 ? 60 : 3) * 60_000;
+  // 未配置、未登录、模型不存在、Key 无效：人不处理就不会好，24 小时内不再拿它兜底（可在设置里手动恢复）
+  return +now + 24 * 3600_000;
+}
+/** 不可用原因的简短分类，给界面看 */
+export function downKind(error: string | null | undefined): string {
+  const e = error ?? "";
+  if (quotaReset(e)) return "额度用完";
+  if (/concurren(?:t|cy) (?:request )?limit/i.test(e)) return "并发超限";
+  if (/use \/login|log into a provider|not logged in|please run .{0,20}login|no api key/i.test(e)) return "本机未配置该供应商";
+  if (/model.{0,20}not (?:found|exist|support)|model_not_found|unknown model|no such model|invalid model/i.test(e)) return "模型不存在";
+  if (/\b(401|403)\b|unauthori[sz]ed|forbidden|authentication|invalid.{0,20}api.?key|api.?key.{0,20}invalid|credit balance|access_terminated/i.test(e)) return "鉴权失败";
+  if (isTransientError(e)) return "网络或服务端故障";
+  return "不可用";
 }
 
 const DOW = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];

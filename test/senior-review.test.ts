@@ -48,8 +48,12 @@ async function scenario(verdict: string | null, files = ["backend/app/x.py"]) {
   store.docPut("issues", i.id, i);
   await work["afterDeliver"](work.find(v.key));
   const out = { work, merged, asked, i: work.find(v.key), log: work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n") };
+  // 收尾：不再开始新运行（比如「交回开发」会接着起一轮），并取消在跑的，否则模拟模型会一轮轮跑下去、进程退不出
+  work.pauseStarts = true;
   for (const t of store.listTasks({})) runtime.cancel(t.id);
+  setTimeout(() => { for (const t of store.listTasks({})) runtime.cancel(t.id); }, 50).unref();
   srv.close();
+  srv.closeAllConnections();
   return out;
 }
 

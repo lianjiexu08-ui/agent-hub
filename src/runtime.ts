@@ -17,7 +17,7 @@ import { costOf } from "./pricing.ts";
 import { priorityRank } from "./priority.ts";
 import { PrioritySlots } from "./slots.ts";
 import { builtinReceipt, recordReceipt } from "./receipt.ts";
-import { backoffMs, downUntil, isTransientError, providerDown, sleep } from "./transient.ts";
+import { backoffMs, downKind, downUntil, isTransientError, providerDown, sleep } from "./transient.ts";
 
 /** 非内置运行底座（Claude Code 等 CLI）的执行器 */
 export interface CliExecutor {
@@ -32,7 +32,9 @@ export interface CliExecutor {
   overflow?(): number;
   /** 兜底：智能体配置的模型用不了时，依次可换的底座和模型 */
   fallbacks?(agent: Agent): { runtime: string; model: string }[];
-  run(task: Task, agent: Agent, ctx: { system: string; signal: AbortSignal; heartbeat: () => void; /** 运行中的对话记录（增量，给界面实时看） */ progress?: (transcript: BetaMessageParam[]) => void; /** 不续原来的会话（兜底换了底座） */ fresh?: boolean }): Promise<{ result: string; cost?: number; inputTokens?: number; outputTokens?: number; transcript?: BetaMessageParam[] }>;
+  /** 上一个 Hub 进程交接过来、还在跑的运行：只能用它原来的底座和模型 */
+  adoptInfo?(taskId: string): { runtime: string; model: string } | null;
+  run(task: Task, agent: Agent, ctx: { system: string; signal: AbortSignal; heartbeat: () => void; /** 运行中的对话记录（增量，给界面实时看） */ progress?: (transcript: BetaMessageParam[]) => void; /** 不续原来的会话（兜底换了底座） */ fresh?: boolean; /** 到目前为止的用量（边跑边报，被打断也能记账） */ usage?: (u: { cost: number; inputTokens: number; outputTokens: number }) => void }): Promise<{ result: string; cost?: number; inputTokens?: number; outputTokens?: number; transcript?: BetaMessageParam[] }>;
 }
 
 export interface RuntimeHooks {
@@ -94,7 +96,8 @@ export class Runtime {
     this.mcp = mcp;
     this.modelLimit = opts.maxConcurrency;
     this.sem = new PrioritySlots(() => this.modelLimit);
-    for (const [k, t] of store.docGet<{ list: [string, number][] }>("meta", "modelsDown")?.list ?? []) if (t > Date.now()) this.down.set(k, t);
+    const saved = store.docGet<{ list: [string, number][]; info?: Record<string, { reason: string; kind: string; since: string; strikes: number }> }>("meta", "modelsDown");
+    for (const [k, t] of saved?.list ?? []) if (t > Date.now()) { this.down.set(k, t); if (saved?.info?.[k]) this.downInfo.set(k, saved.info[k]); }
     this.events.setMaxListeners(0);
   }
 
@@ -157,6 +160,16 @@ export class Runtime {
     this.finish(id, { status: "failed", error });
   }
 
+  /** 重新排队一个已有的任务（Hub 重启后接回上一个进程交接的 CLI 运行） */
+  resume(id: string): boolean {
+    const t = this.store.getTask(id);
+    if (!t || !["pending", "running"].includes(t.status)) return false;
+    const task = this.store.updateTask(id, { status: "pending" });
+    this.emitTask(task);
+    this.enqueueReady(task);
+    return true;
+  }
+
   /** 创建任务并异步开始执行，立即返回任务记录 */
   submit(
     agentName: string,
@@ -201,12 +214,24 @@ export class Runtime {
   private isDown(runtime: string, model: string) { const t = this.down.get(`${runtime}|${model}`); return !!t && t > Date.now(); }
   /** 记下暂时用不了的模型并持久化（重启后仍然避开，不必每个任务再先失败一次） */
   private markDown(key: string, reason: string) {
-    const until = downUntil(reason);
+    // 一小时内同一个模型第几次被判定不可用：临时故障反复出现要避开更久
+    const prev = this.downInfo.get(key);
+    const strikes = prev && Date.now() - Date.parse(prev.since) < 3600_000 ? prev.strikes + 1 : 1;
+    const until = downUntil(reason, new Date(), strikes);
     const known = this.down.get(key) ?? 0;
     this.down.set(key, until);
-    this.store.docPut("meta", "modelsDown", { id: "modelsDown", list: [...this.down].filter(([, t]) => t > Date.now()) });
+    this.downInfo.set(key, { reason: reason.slice(0, 300), kind: downKind(reason), since: prev && strikes > 1 ? prev.since : new Date().toISOString(), strikes });
+    this.saveDown();
     if (known <= Date.now()) this.hooks.modelDown?.(key, reason, until); // 只在新判定时通知一次
   }
+  /** 每个被避开模型的原因、首次判定时间、一小时内的次数 */
+  private downInfo = new Map<string, { reason: string; kind: string; since: string; strikes: number }>();
+  private saveDown() {
+    const live = [...this.down].filter(([, t]) => t > Date.now());
+    this.store.docPut("meta", "modelsDown", { id: "modelsDown", list: live, info: Object.fromEntries(live.map(([k]) => [k, this.downInfo.get(k)]).filter(([, v]) => v)) });
+  }
+  /** 人工恢复一个被避开的模型（比如刚配好了供应商） */
+  restoreModel(key: string) { this.down.delete(key); this.downInfo.delete(key); this.saveDown(); }
   /** 这个智能体这次该用哪个底座和模型：自己的不可用时，取兜底链里第一个可用的 */
   private routeCli(agent: Agent, tried: Set<string> = new Set()): Agent | null {
     const cands = [{ runtime: agent.runtime, model: agent.cliModel }, ...(this.cli?.fallbacks?.(agent) ?? [])];
@@ -221,7 +246,7 @@ export class Runtime {
     return ok ? { ...agent, runtime: ok.runtime, cliModel: ok.model } : null;
   }
   /** 查看暂时避开的模型（界面 / 调试用） */
-  downList() { return [...this.down].filter(([, t]) => t > Date.now()).map(([k, t]) => ({ key: k, until: new Date(t).toISOString() })); }
+  downList() { return [...this.down].filter(([, t]) => t > Date.now()).map(([k, t]) => ({ key: k, until: new Date(t).toISOString(), ...(this.downInfo.get(k) ?? {}) })); }
   private slotHandles = new Map<string, { release: () => void; reacquire: () => Promise<void> }>();
   /**
    * 阻塞等待别的工作（等测试、等委派的子任务、等人确认需求）期间让出 CLI 槽位，结束后再拿回。
@@ -340,7 +365,9 @@ export class Runtime {
     // 兜底：自己的模型最近用不了（额度、并发、鉴权）时，直接换成兜底链里能用的，不再先失败一次
     const tried = new Set<string>();
     let eff: Agent = agent;
-    if (viaCli) {
+    const adopt = viaCli ? this.cli?.adoptInfo?.(id) ?? null : null;
+    if (adopt) eff = { ...agent, runtime: adopt.runtime, cliModel: adopt.model };
+    else if (viaCli) {
       const routed = this.routeCli(agent);
       // 自己的模型本机不可用、兜底里也没有能用的：直接说清楚，不去撞一个注定失败的运行
       if (!routed && !(this.cli?.available?.(agent.runtime, agent.cliModel) ?? true)) {
@@ -351,7 +378,7 @@ export class Runtime {
     // CLI 底座：先排队拿进程槽位，排队期间保持 pending（哨兵不会把它当成卡住）
     let releaseCli: (() => void) | null = null;
     if (viaCli && this.cli?.acquire) {
-      try { releaseCli = await this.cli.acquire(eff.runtime, task.priority, controller.signal, eff.cliModel); }
+      try { releaseCli = await this.cli.acquire(eff.runtime, adopt ? 1 : task.priority, controller.signal, eff.cliModel); }
       catch { this.controllers.delete(id); return; } // 排队时被取消，cancel() 已写入状态
       if (controller.signal.aborted || this.store.getTask(id)?.status !== "pending") { releaseCli(); this.controllers.delete(id); return; }
       // 阻塞等待其它任务时可以让出槽位（见 waiting()）
@@ -391,17 +418,30 @@ export class Runtime {
           timer = setTimeout(flush, Math.max(0, 2000 - (Date.now() - lastSave)));
         };
         let out: Awaited<ReturnType<CliExecutor["run"]>>;
+        const failures: string[] = [];
+        // 用量边跑边写进任务：失败、取消、换模型前花掉的都算上（base = 之前几次尝试的合计）
+        const base = { cost: 0, inputTokens: 0, outputTokens: 0 };
+        let last = { ...base };
+        const usage = (u: { cost: number; inputTokens: number; outputTokens: number }) => {
+          last = u;
+          // 被取消的任务也照记：已经花掉的钱不会因为取消而退回
+          if (!this.store.getTask(id)) return;
+          this.store.updateTask(id, { cost: base.cost + u.cost, inputTokens: base.inputTokens + u.inputTokens, outputTokens: base.outputTokens + u.outputTokens });
+        };
         for (;;) {
           tried.add(`${eff.runtime}|${eff.cliModel}`);
           try {
-            out = await this.cli.run(task, eff, { system, signal: controller.signal, heartbeat: () => this.touch(id), progress, fresh: eff.runtime !== agent.runtime }).finally(() => { if (timer) clearTimeout(timer); });
+            last = { cost: 0, inputTokens: 0, outputTokens: 0 };
+            out = await this.cli.run(task, eff, { system, signal: controller.signal, heartbeat: () => this.touch(id), progress, fresh: eff.runtime !== agent.runtime, usage }).finally(() => { if (timer) clearTimeout(timer); });
             break;
           } catch (err) {
+            base.cost += last.cost; base.inputTokens += last.inputTokens; base.outputTokens += last.outputTokens;
             const msg = describeError(err);
             if (controller.signal.aborted || !providerDown(msg)) throw err;
             this.markDown(`${eff.runtime}|${eff.cliModel}`, msg);
+            failures.push(`${eff.runtime}${eff.cliModel ? ` · ${eff.cliModel}` : "（默认模型）"}：${downKind(msg)}（${msg.slice(0, 120)}）`);
             const next = this.routeCli(agent, tried);
-            if (!next) throw err;
+            if (!next) throw new Error(`${agent.name} 没有可用的模型，依次试过：\n${failures.map((f) => `- ${f}`).join("\n")}\n这些模型已记为不可用，其他智能体兜底时也会避开；配好后可在「设置 → 兜底换模型」里手动恢复。`);
             // 换模型：放掉原来的槽位，按新底座 / 厂商重新排队
             releaseCli?.(); releaseCli = null;
             const from = `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`;
@@ -413,7 +453,7 @@ export class Runtime {
         }
         if (controller.signal.aborted) return;
         if (out.transcript) this.store.saveMessages(id, out.transcript);
-        this.store.updateTask(id, { inputTokens: out.inputTokens ?? 0, outputTokens: out.outputTokens ?? 0, cost: out.cost ?? 0, turns: 1 });
+        this.store.updateTask(id, { inputTokens: base.inputTokens + (out.inputTokens ?? 0), outputTokens: base.outputTokens + (out.outputTokens ?? 0), cost: base.cost + (out.cost ?? 0), turns: 1 });
         return this.finish(id, { status: "completed", result: out.result });
       } catch (err) {
         if (controller.signal.aborted || this.shuttingDown) return;
@@ -448,7 +488,9 @@ export class Runtime {
         if (controller.signal.aborted) return;
 
         // 排队等模型槽位、以及长时间的模型调用期间每 30 秒更新心跳，避免被哨兵误判为卡住
+        // 心跳只是给哨兵看的，不该让进程因为它退不出（unref）
         const beat = setInterval(() => this.touch(id), 30_000);
+        beat.unref?.();
         // 网络抖动（连接超时、5xx、限流、过载）就地重试，不让整次运行失败——对话进度都在内存里，失败就白跑了
         const response = await this.sem.run(() => this.createWithRetry(id, () =>
           this.llm.create(

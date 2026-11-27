@@ -28,3 +28,17 @@ test("Claude Code 的额度提示：5 小时 / 每周额度，按给出的时区
   assert.equal(wk.toISOString(), "2026-11-30T01:00:00.000Z", "下周一上海 09:00");
   assert.ok(providerDown("You've hit your 5-hour limit · resets 3:50am (Asia/Shanghai)"));
 });
+
+test("不可用模型的避开时长与原因分类", async () => {
+  const { downUntil, downKind, providerDown } = await import("../src/transient.ts");
+  const now = new Date("2026-11-27T00:00:00Z");
+  const login = "Use /login to log into a provider via OAuth or API key.";
+  assert.ok(providerDown(login), "pi 未登录供应商算模型不可用");
+  assert.equal(downKind(login), "本机未配置该供应商");
+  assert.equal(downUntil(login, now) - +now, 24 * 3600_000, "未配置：24 小时内不再兜底");
+  assert.equal(downKind("400 model_not_found: kimi-k9"), "模型不存在");
+  const net = "502: Upstream service temporarily unavailable";
+  assert.equal(downKind(net), "网络或服务端故障");
+  assert.equal(downUntil(net, now, 1) - +now, 3 * 60_000, "临时故障先避开 3 分钟");
+  assert.equal(downUntil(net, now, 3) - +now, 60 * 60_000, "一小时内第 3 次起避开 1 小时");
+});

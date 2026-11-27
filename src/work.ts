@@ -204,6 +204,7 @@ export interface QAPort {
   runsFor(key: string): { id: string; status: string; cases: { status: string | null }[] }[];
   /** 一次验收的完整失败报告（返工上下文） */
   failureReport?(id: string, shotDir?: string): string;
+  run?(id: string): { status: string } | null | undefined;
 }
 
 export class Work {
@@ -1728,12 +1729,45 @@ export class Work {
     return skills.length ? `\n\n## 可用技能\n需要时用 load_skill 加载完整指令：\n${skills.map((s) => `- ${s.id}（${s.name}）：${s.description}`).join("\n")}` : "";
   }
 
+  /** 等测试结果并据此推进：通过进入评审，不通过带着完整失败记录退回执行 */
+  private async awaitTest(task: Task, issueId: number, qaRun: string, prMsg: string, key: string, signal: AbortSignal): Promise<string> {
+    const t = { qaRun };
+      const res = await this.runtime.waiting(task.id, () => this.qa!.wait(t.qaRun!, signal));
+      const cur = this.getIssue(issueId)!;
+      const trec = cur.phases.findLast((r) => r.phase === "test" && r.result === "active")!;
+      trec.result = res.passed ? "pass" : "fail";
+      trec.endedAt = now();
+      trec.note = res.note;
+      if (cur.pr) { cur.pr.checks = res.passed ? "passing" : "failing"; cur.pr.tests = res.note.match(/\d+\/\d+/)?.[0] ?? null; }
+      if (res.passed) { this.enterPhase(cur, "review"); this.save(cur); this.emit("issue"); return `${prMsg}测试通过：${res.note}。\n已进入「评审」阶段。${PHASE_HINT.review}`; }
+      const fixes = cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "test" && r.result === "fail").length;
+      if (fixes < MAX_FIXES) {
+        const report = this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note;
+        const earlier = this.testFailures(cur).filter((x) => x.run !== t.qaRun);
+        this.addComment(cur.id, "system", "system", `✕ 测试未通过，回到「执行」修复（本轮第 ${fixes} 次返工）\n\n${report}`, task.id);
+        this.enterPhase(cur, "do");
+        this.save(cur);
+        this.emit("phase", { key, result: "fail", phase: "test" });
+        return [
+          `测试未通过（本轮第 ${fixes} 次返工）。下面是这次验收的完整记录，先对照每条失败用例的复现步骤和报错找到原因，再改。截图是本地文件，可以直接打开看。`,
+          report,
+          earlier.length ? `\n## 之前几次也没通过（说明之前的修复没有解决这些，不要重复同样的改法）\n${earlier.map((x) => x.report).join("\n\n").slice(0, 8000)}` : "",
+          `\n修好后在本地把失败用例对应的场景自己跑一遍确认，再调用 report_phase(phase="do")。`,
+        ].filter(Boolean).join("\n\n");
+      }
+      return this.newRound(cur, task, `测试连续 ${fixes} 次未通过`);
+  }
+
   /** report_phase 的处理：校验顺序、门禁、测试、轮次 */
   private async reportPhase(task: Task, input: { phase: Phase; result: "pass" | "fail"; note: string }, signal: AbortSignal): Promise<string> {
     const i = this.getIssue(task.issueId!);
     if (!i) throw new WorkError("工作项不存在");
     const rec = i.phases.findLast((r) => r.result === "active");
     if (!rec || !i.phase) throw new WorkError("当前没有进行中的阶段");
+    // Hub 重启时智能体正挂在 report_phase(do) 上等测试：桥重连后会重发这次汇报，接着等原来那次测试，不重新排
+    if (input.phase === "do" && rec.phase === "test" && rec.qaRun && (this.qa?.run?.(rec.qaRun)?.status ?? "cancelled") !== "cancelled") {
+      return this.awaitTest(task, i.id, rec.qaRun, "", this.key(i), signal);
+    }
     if (input.phase !== rec.phase) throw new WorkError(`当前阶段是「${PHASE_LABEL[rec.phase]}」，请先完成它再汇报（phase="${rec.phase}"）`);
     if (input.result === "fail" && rec.phase !== "review") throw new WorkError("只有评审阶段可以报告不通过；其他阶段请完成后再汇报");
     const key = this.key(i);
@@ -1811,30 +1845,7 @@ export class Work {
       t.qaRun = this.qa.enqueue(this.view(i), i.labels.includes("hotfix") ? "hotfix" : "lifecycle", localDelivery ? { web: false } : {});
       this.save(i);
       this.emit("issue");
-      const res = await this.runtime.waiting(task.id, () => this.qa!.wait(t.qaRun!, signal));
-      const cur = this.getIssue(i.id)!;
-      const trec = cur.phases.findLast((r) => r.phase === "test" && r.result === "active")!;
-      trec.result = res.passed ? "pass" : "fail";
-      trec.endedAt = now();
-      trec.note = res.note;
-      if (cur.pr) { cur.pr.checks = res.passed ? "passing" : "failing"; cur.pr.tests = res.note.match(/\d+\/\d+/)?.[0] ?? null; }
-      if (res.passed) { this.enterPhase(cur, "review"); this.save(cur); this.emit("issue"); return `${prMsg ?? ""}测试通过：${res.note}。\n已进入「评审」阶段。${PHASE_HINT.review}`; }
-      const fixes = cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "test" && r.result === "fail").length;
-      if (fixes < MAX_FIXES) {
-        const report = this.qa.failureReport?.(t.qaRun!, this.shotDir) ?? res.note;
-        const earlier = this.testFailures(cur).filter((x) => x.run !== t.qaRun);
-        this.addComment(cur.id, "system", "system", `✕ 测试未通过，回到「执行」修复（本轮第 ${fixes} 次返工）\n\n${report}`, task.id);
-        this.enterPhase(cur, "do");
-        this.save(cur);
-        this.emit("phase", { key, result: "fail", phase: "test" });
-        return [
-          `测试未通过（本轮第 ${fixes} 次返工）。下面是这次验收的完整记录，先对照每条失败用例的复现步骤和报错找到原因，再改。截图是本地文件，可以直接打开看。`,
-          report,
-          earlier.length ? `\n## 之前几次也没通过（说明之前的修复没有解决这些，不要重复同样的改法）\n${earlier.map((x) => x.report).join("\n\n").slice(0, 8000)}` : "",
-          `\n修好后在本地把失败用例对应的场景自己跑一遍确认，再调用 report_phase(phase="do")。`,
-        ].filter(Boolean).join("\n\n");
-      }
-      return this.newRound(cur, task, `测试连续 ${fixes} 次未通过`);
+      return this.awaitTest(task, i.id, t.qaRun!, prMsg ?? "", key, signal);
     }
     if (rec.phase === "review") {
       if (input.result === "fail") {
@@ -2017,6 +2028,12 @@ export class Work {
     // 人已批准过合并、这次只是解决了冲突：改动大小 / 受保护路径人已看过，不再拦；测试或 CI 失败仍然拦
     const approved = i.mergeApproved && gv && !/测试未通过|CI /.test(gv) ? i.mergeApproved : null;
     if (approved) gv = null;
+    // 本地交付：合进的是本地开发分支，合并后还有页面验收和人工提测，出问题撤掉一个合并提交即可。
+    // 护栏的发现（改动大、涉及迁移 / 鉴权等路径）只做提醒，不拦合并；测试没过仍然拦
+    if (gv && i.pr?.local === "local" && !/测试未通过|CI /.test(gv)) {
+      lines.push(`⚠ 提醒：${gv}。本地交付不拦合并，合并后会做页面验收，提测时请留意这一点。`);
+      gv = null;
+    }
     // 资深评审代替人：只因改动大 / 涉及允许的受保护路径被拦时，交给资深评审看整个 PR
     const R = this.settings.guard().reviewer;
     if (gv && R?.agent && i.pr && !/测试未通过|CI /.test(gv)) {
@@ -2487,6 +2504,17 @@ export class Work {
     if (this.settings.guard().reviewer?.agent)
       for (const i of this.issues().filter((x) => x.status === "in_review" && x.pr?.state === "open" && x.pr.guard && !/测试未通过|CI /.test(x.pr.guard) && !x.seniorReviews && !this.activeRun(x.id)))
         setImmediate(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}));
+    // 本地交付的项目：护栏不再拦合并。之前被拦下（改动大 / 受保护路径）、测试没问题的，重新走一遍交付收尾，直接合并到本地
+    {
+      let n = 0;
+      for (const i of this.issues().filter((x) => x.status === "in_review" && x.pr?.local === "local" && x.pr.state === "open" && x.pr.guard && !/测试未通过|CI /.test(x.pr.guard) && !this.activeRun(x.id))) {
+        const cur = this.getIssue(i.id)!;
+        cur.pr!.guard = null;
+        this.save(cur);
+        // 一个一个来：都往同一个本地分支合，错开几秒，减少互相冲突
+        setTimeout(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}), 5000 + n++ * 15000);
+      }
+    }
     let resumed = 0;
     for (const i of this.issues().filter((x) => x.status === "in_progress")) {
       if (this.activeRun(i.id)) continue;

@@ -68,7 +68,9 @@ export class QA implements QAPort {
     this.simulate = simulate;
     // 重启后：生命周期里的验收（开发运行在等它的结果）随重启一起中断了，没人等结果，直接取消，
     // 工作项重新运行时会重新排队；人手动发起的验收重新排队执行
-    for (const r of this.runs().filter((r) => r.status === "running" || r.status === "queued")) {
+    // 测试任务被接回（Hub 重启时交接给新进程、还在跑）的不动，结果照常回来
+    const alive = (r: QARun) => r.status === "running" && !!r.taskId && ["pending", "running"].includes(store.getTask(r.taskId)?.status ?? "");
+    for (const r of this.runs().filter((r) => (r.status === "running" || r.status === "queued") && !alive(r))) {
       if (r.trigger === "manual") {
         if (r.status === "running") { r.status = "queued"; r.cases.forEach((c) => { c.status = null; c.steps.forEach((s) => (s.status = null)); }); }
       } else {

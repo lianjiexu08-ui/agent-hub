@@ -6,7 +6,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
@@ -18,6 +18,7 @@ import { cliReceipt, recordReceipt } from "./receipt.ts";
 import type { Store } from "./db.ts";
 import { PrioritySlots } from "./slots.ts";
 import { knownRuntimeModels } from "./runtimes.ts";
+import { costOf } from "./pricing.ts";
 
 const BRIDGE = resolve(fileURLToPath(new URL("./mcp-task.ts", import.meta.url)));
 /** Hub 工具（report_phase 等测试、需求确认等人）可能阻塞很久：CLI 侧的 MCP 工具超时放到 24 小时 */
@@ -56,17 +57,46 @@ export function skillMarkdown(skill: { id: string; name: string; description: st
  * 把含 Hub 任务令牌的配置写进工作目录（CLI 只从项目目录读它）。原来有同名文件就先备份，返回的函数负责还原。
  * 这些文件在提交时会被排除（workspace.ts 的 HUB_FILES），不会进 PR。
  */
-export function placeHubFile(cwd: string, rel: string, content: unknown): () => void {
+export function placeHubFile(cwd: string, rel: string, content: unknown): Restore {
   const file = join(cwd, rel);
   const before = existsSync(file) ? readFileSync(file, "utf8") : null;
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(content, null, 2), { mode: 0o600 });
-  return () => {
+  return restorer(file, before);
+}
+type Restore = (() => void) & { file: string; before: string | null };
+function restorer(file: string, before: string | null): Restore {
+  return Object.assign(() => {
     try {
       if (before === null) rmSync(file, { force: true });
       else writeFileSync(file, before);
     } catch { /* 工作目录已被回收 */ }
-  };
+  }, { file, before });
+}
+
+/**
+ * 一个正在跑的 CLI 运行。Hub 重启时不杀它：把这些信息写给新进程，新进程接着读它的输出文件、等它结束，
+ * 智能体自己完全不知道 Hub 重启过（它的输出写在文件里，不经过 Hub 的管道）。
+ */
+export interface Handoff { taskId: string; pid: number; bin: string; runtime: string; model: string; cwd: string; out: string; err: string; restore: { file: string; before: string | null }[]; skills: boolean; started: string }
+
+/**
+ * Claude Code 的自动压缩窗口。模型有 1M 上下文时它要到快满才压缩，长任务的上下文会涨到 300~500k，
+ * 而之后每一步都要把整段上下文重读一遍（读缓存）——实测这部分占了近一半花销。
+ * 按 200k 窗口压缩：每步重读的量封顶，老的过程被总结掉，对任务影响很小。可用 HUB_CLAUDE_COMPACT_WINDOW 覆盖，设 0 关闭。
+ */
+export function compactEnv(runtime: string): Record<string, string> {
+  if (runtime !== "claude-code") return {};
+  const w = process.env.HUB_CLAUDE_COMPACT_WINDOW ?? "200000";
+  return w === "0" ? {} : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: w };
+}
+
+/** 进程还在、而且确实是那个 CLI（防止进程号被复用后误认） */
+function cliAlive(pid: number, bin: string): boolean {
+  let cmd = "";
+  try { cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).trim(); } catch { return false; }
+  const name = bin.split("/").pop() ?? bin;
+  return !!cmd && cmd.split(/\s+/)[0].endsWith(name);
 }
 
 export class CliRunner implements CliExecutor {
@@ -127,6 +157,12 @@ export class CliRunner implements CliExecutor {
   // ---------- 子进程登记：Hub 退出 / 重启时一并结束，避免旧 CLI 继续改 worktree ----------
   /** 运行中的 CLI 子进程（独立进程组，Hub 退出时不会被系统自动带走） */
   private children = new Map<number, { child: ChildProcess; bin: string }>();
+  /** 正在跑的 CLI 运行（任务 → 交接信息 + 停止读取输出的函数） */
+  private runs = new Map<string, Handoff & { stop: () => void }>();
+  /** 上一个 Hub 进程交接过来、等着接回的运行 */
+  private adoptable = new Map<string, Handoff>();
+  /** 已交接给新进程的任务：这边不再收尾（不删临时目录、不还原文件） */
+  private handedOff = new Set<string>();
   private get pidFile() { return join(this.tmp, "cli-pids.json"); }
   private savePids() {
     try {
@@ -149,6 +185,42 @@ export class CliRunner implements CliExecutor {
     if (left.length) setTimeout(() => left.forEach(({ child }) => killProcessTree(child, "SIGKILL")), 5000).unref?.();
     return left.length;
   }
+  private get handoffFile() { return join(this.tmp, "cli-handoff.json"); }
+  /**
+   * Hub 重启前调用：运行中的 CLI 不杀，交给新进程接着跟。返回交接的个数。
+   * 这边立刻停止读取它们的输出，免得新旧两个进程同时给同一个任务写结果。
+   */
+  handoff(): number {
+    const list = [...this.runs.values()];
+    for (const r of list) { r.stop(); this.handedOff.add(r.taskId); }
+    try {
+      mkdirSync(this.tmp, { recursive: true });
+      writeFileSync(this.handoffFile, JSON.stringify(list.map(({ stop: _s, ...h }) => h)), { mode: 0o600 });
+    } catch { /* 写不了就退回原来的做法：被当成中断，按会话续跑 */ }
+    const handed = new Set(list.map((r) => r.pid));
+    // 交接出去的不再算这个进程的子进程；其余（不该有）照旧结束
+    for (const [pid, { child }] of this.children) if (!handed.has(pid)) killProcessTree(child, "SIGTERM");
+    this.children.clear();
+    this.savePids();
+    return list.length;
+  }
+  /**
+   * 新进程启动时读上一个进程交接的运行（读完即删）。进程已经结束的也接：它的完整输出都在文件里，读完就能收尾。
+   * 返回要接回的任务 ID。
+   */
+  static readHandoff(tmpDir: string): Handoff[] {
+    const file = join(resolve(tmpDir), "cli-handoff.json");
+    let list: Handoff[] = [];
+    try { list = JSON.parse(readFileSync(file, "utf8")); } catch { return []; }
+    try { rmSync(file, { force: true }); } catch { /* 无所谓 */ }
+    return list.filter((h) => h && h.taskId && existsSync(h.out));
+  }
+  adopt(list: Handoff[]) { for (const h of list) this.adoptable.set(h.taskId, h); }
+  /** 这个任务是接回来的：必须用原来的底座和模型（进程已经在跑了） */
+  adoptInfo(taskId: string): { runtime: string; model: string } | null {
+    const h = this.adoptable.get(taskId);
+    return h ? { runtime: h.runtime, model: h.model } : null;
+  }
   /**
    * 启动时清理上一个 Hub 进程留下的 CLI（Hub 被强杀、崩溃时 killAll 来不及执行）。
    * 只处理登记过、仍在运行、且命令确实是那个 CLI 的进程，避免误杀复用了同一进程号的无关进程。
@@ -157,11 +229,9 @@ export class CliRunner implements CliExecutor {
     let list: { pid: number; bin: string }[] = [];
     try { list = JSON.parse(readFileSync(this.pidFile, "utf8")); } catch { return 0; }
     let n = 0;
+    const adopted = new Set([...this.adoptable.values()].map((h) => h.pid));
     for (const { pid, bin } of list) {
-      let cmd = "";
-      try { cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).trim(); } catch { continue; } // 已退出
-      const name = bin.split("/").pop() ?? bin;
-      if (!cmd || !cmd.split(/\s+/)[0].endsWith(name)) continue;
+      if (adopted.has(pid) || !cliAlive(pid, bin)) continue;
       try { process.kill(-pid, "SIGTERM"); n++; } catch { try { process.kill(pid, "SIGTERM"); n++; } catch { /* 无权限或已退出 */ } }
     }
     try { rmSync(this.pidFile, { force: true }); } catch { /* 无所谓 */ }
@@ -194,26 +264,30 @@ export class CliRunner implements CliExecutor {
     if (!s.fallback?.on) return [];
     return s.fallback.chain.filter((c) => !!s.runtimes[c.runtime]?.template && !(c.runtime === agent.runtime && c.model === agent.cliModel) && this.available(c.runtime, c.model));
   }
-  async run(task: Task, agent: Agent, ctx: { system: string; signal: AbortSignal; heartbeat: () => void; progress?: (transcript: BetaMessageParam[]) => void; fresh?: boolean }) {
+  async run(task: Task, agent: Agent, ctx: { system: string; signal: AbortSignal; heartbeat: () => void; progress?: (transcript: BetaMessageParam[]) => void; fresh?: boolean; usage?: (u: { cost: number; inputTokens: number; outputTokens: number }) => void }) {
     const cfg = this.settings.get().runtimes[agent.runtime];
     if (!cfg?.template) throw new Error(`运行底座 ${agent.runtime} 没有配置启动命令`);
     try { return await this.exec(task, agent, cfg.template, ctx); }
-    finally { rmSync(join(this.tmp, task.id), { recursive: true, force: true }); } // 临时目录（MCP 配置等）用完即删
+    finally { if (!this.handedOff.has(task.id)) rmSync(join(this.tmp, task.id), { recursive: true, force: true }); } // 临时目录（MCP 配置、输出文件）用完即删；交接给新进程的留着
   }
 
-  private async exec(task: Task, agent: Agent, template: string, ctx: { system: string; signal: AbortSignal; heartbeat: () => void; progress?: (transcript: BetaMessageParam[]) => void; fresh?: boolean }) {
+  private async exec(task: Task, agent: Agent, template: string, ctx: { system: string; signal: AbortSignal; heartbeat: () => void; progress?: (transcript: BetaMessageParam[]) => void; fresh?: boolean; usage?: (u: { cost: number; inputTokens: number; outputTokens: number }) => void }) {
     const work = join(this.tmp, task.id);
     mkdirSync(work, { recursive: true });
-    const cwd = this.cwdFor(task) ?? work;
+    // 上一个 Hub 进程交接过来的运行：进程已经在跑，不再准备配置、不再启动，只接着读它的输出
+    const adopted = this.adoptable.get(task.id) ?? null;
+    if (adopted) this.adoptable.delete(task.id);
+    const cwd = adopted?.cwd ?? this.cwdFor(task) ?? work;
     // 优先用任务级令牌（只能访问本任务的 /internal 接口）；没有签发器时才退回全局 HUB_TOKEN
     const auth = this.taskToken ? { HUB_TASK_TOKEN: this.taskToken(task.id) } : process.env.HUB_TOKEN ? { HUB_TOKEN: process.env.HUB_TOKEN } : {};
     const bridgeEnv = { HUB_URL: this.hubUrl(), HUB_TASK_ID: task.id, ...auth };
     // timeout：Gemini CLI 的 MCP 工具调用默认 10 分钟超时（单位毫秒），而 report_phase 要等测试跑完、需求确认要等人回复
     const mcp = { mcpServers: { hub: { command: process.execPath, args: [BRIDGE], env: bridgeEnv, timeout: HUB_TOOL_TIMEOUT_MS } } };
     const mcpFile = join(work, "mcp.json");
+    const restoreFiles: Restore[] = adopted ? adopted.restore.map((r) => restorer(r.file, r.before)) : [];
+    if (!adopted) {
     writeFileSync(mcpFile, JSON.stringify(mcp, null, 2));
     // 没有 --mcp-config 参数的 CLI：把 Hub 的 MCP 桥写进工作目录里它会读的配置文件（运行结束还原，提交时排除，见 HUB_FILES）
-    const restoreFiles: (() => void)[] = [];
     if (agent.runtime === "gemini") restoreFiles.push(placeHubFile(cwd, ".gemini/settings.json", mcp));
     // pi：读项目里的 .pi/mcp.json，需要 -a（信任本次运行的项目文件）才会加载。
     // 注意 pi 的 timeout 单位是秒（默认 60 秒，report_phase 等测试会超时）；按毫秒填会让定时器溢出、连接立刻失败
@@ -226,15 +300,16 @@ export class CliRunner implements CliExecutor {
       const own = (() => { try { return JSON.parse(readFileSync(join(cwd, ".pi/settings.json"), "utf8")); } catch { return {}; } })();
       restoreFiles.push(placeHubFile(cwd, ".pi/settings.json", { ...own, retry: { ...(own.retry ?? {}), enabled: true, maxRetries: 8, baseDelayMs: 3000, provider: { ...(own.retry?.provider ?? {}), maxRetryDelayMs: 60_000 } } }));
     }
+    }
     // Claude Code 原生技能：写进工作目录的 .claude/skills，并从 git 排除，运行结束再清理
-    const skillsDir = agent.runtime === "claude-code" ? this.writeSkills(agent, cwd) : null;
+    const skillsDir = adopted ? (adopted.skills ? "adopted" : null) : agent.runtime === "claude-code" ? this.writeSkills(agent, cwd) : null;
 
     // pi 的 MCP 工具藏在 codemode 后面，告诉它去哪找 Hub 的工具
     const system = agent.runtime === "pi" ? `${ctx.system}\n\n## Hub 工具\nreport_phase、comment_issue、load_skill 等 Hub 工具由 MCP 服务器「hub」提供，工具名形如 mcp__hub__report_phase。生命周期每个阶段完成后必须调用它汇报。` : ctx.system;
     const finalPrompt = promptWithSystem(template, system, task.input);
     const vars: Record<string, string> = { prompt: finalPrompt, system, model: agent.cliModel, mcp_config: mcpFile };
     // 记录这次运行把哪些上下文交给了 CLI、以什么方式（只存元数据）
-    if (this.store) {
+    if (this.store && !adopted) {
       recordReceipt(this.store, cliReceipt({
         taskId: task.id, agent: agent.name, model: agent.cliModel || "（CLI 默认）", runtime: agent.runtime,
         system: ctx.system, input: task.input,
@@ -264,6 +339,15 @@ export class CliRunner implements CliExecutor {
     let result = "", cost: number | undefined, inTok = 0, outTok = 0, lastText = "", raw = "", stderr = "";
     /** pi 最近一次模型请求的错误；后续有成功的回复就清掉 */
     let piError: string | null = null;
+    // 花销边跑边算、边跑边报：运行被打断（重启、网络、取消）时已经花掉的也要记账。
+    // Claude Code 同一条消息会分几次输出（每个内容块一次），用量取这条消息最后一次给的
+    const msgUsage = new Map<string, { cost: number; inTok: number; outTok: number }>();
+    let usageCost = 0, lastReport = 0;
+    const report = (force = false) => {
+      if (!ctx.usage || (!force && Date.now() - lastReport < 5000)) return;
+      lastReport = Date.now();
+      ctx.usage({ cost: cost ?? usageCost, inputTokens: inTok, outputTokens: outTok });
+    };
     const onLine = (line: string) => {
       ctx.heartbeat();
       raw = (raw + line + "\n").slice(-20000);
@@ -278,6 +362,20 @@ export class CliRunner implements CliExecutor {
     };
     const handle = (ev: any) => {
       // Claude Code stream-json
+      if (ev.type === "assistant" && ev.message?.id && ev.message.usage) {
+        const u = ev.message.usage;
+        const prev = msgUsage.get(ev.message.id);
+        const next = {
+          cost: costOf(String(ev.message.model ?? agent.cliModel), { input_tokens: u.input_tokens ?? 0, output_tokens: u.output_tokens ?? 0, cache_read_input_tokens: u.cache_read_input_tokens ?? 0, cache_creation_input_tokens: u.cache_creation_input_tokens ?? 0 }),
+          inTok: (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
+          outTok: u.output_tokens ?? 0,
+        };
+        msgUsage.set(ev.message.id, next);
+        usageCost += next.cost - (prev?.cost ?? 0);
+        inTok += next.inTok - (prev?.inTok ?? 0);
+        outTok += next.outTok - (prev?.outTok ?? 0);
+        report();
+      }
       if (ev.type === "assistant" && ev.message?.content) {
         const blocks = (ev.message.content as any[]).filter((b) => ["text", "tool_use"].includes(b.type)).map((b) => (b.type === "text" ? { type: "text", text: String(b.text) } : { type: "tool_use", id: b.id, name: b.name, input: b.input }));
         if (blocks.length) transcript.push({ role: "assistant", content: blocks as never });
@@ -289,9 +387,12 @@ export class CliRunner implements CliExecutor {
       } else if (ev.type === "result") {
         if (ev.is_error) throw new Error(String(ev.result ?? "CLI 返回错误"));
         result = String(ev.result ?? "");
-        if (typeof ev.total_cost_usd === "number") cost = ev.total_cost_usd;
-        inTok = ev.usage?.input_tokens ?? inTok;
-        outTok = ev.usage?.output_tokens ?? outTok;
+        // 有逐条消息的用量就以它为准：续跑（--resume）时 Claude Code 的 total_cost_usd 会带上之前几次的累计，重复记账
+        if (!msgUsage.size) {
+          if (typeof ev.total_cost_usd === "number") cost = ev.total_cost_usd;
+          inTok = (ev.usage?.input_tokens ?? 0) + (ev.usage?.cache_read_input_tokens ?? 0) + (ev.usage?.cache_creation_input_tokens ?? 0) || inTok;
+          outTok = ev.usage?.output_tokens ?? outTok;
+        }
       } else if (ev.type === "message_end" && ev.message && (ev.message.role === "assistant" || ev.message.role === "toolResult")) {
         // pi --mode json：每条消息结束时给出完整内容与用量
         const m = ev.message;
@@ -305,6 +406,7 @@ export class CliRunner implements CliExecutor {
           inTok += (u.input ?? 0) + (u.cacheRead ?? 0);
           outTok += u.output ?? 0;
           if (typeof u.cost?.total === "number") cost = (cost ?? 0) + u.cost.total;
+          report();
           // pi 在一次模型请求失败后会自动重试（auto_retry_start / auto_retry_end，默认 3 次）。
           // 这里不能一看到失败就中止，否则会抢在 pi 自己的重试之前把进程杀掉：只记下来，等最终结果再判
           if (m.stopReason === "error" || m.errorMessage) piError = String(m.errorMessage ?? "pi 返回错误");
@@ -332,23 +434,83 @@ export class CliRunner implements CliExecutor {
       // 并行的工作项共用本机服务（数据库、端口……）：给出工作项编号，项目可据此隔离（如测试库 s2t_test_s2t_6）
       const issueKey = this.issueKeyFor(task);
       const hubEnv = { HUB_TASK_ID: task.id, ...(issueKey ? { HUB_ISSUE_KEY: issueKey, HUB_ISSUE_SLUG: issueKey.toLowerCase().replace(/[^a-z0-9]+/g, "_") } : {}) };
-      const child = spawn(cmd, rest, { cwd, env: { MCP_TOOL_TIMEOUT: String(HUB_TOOL_TIMEOUT_MS), ...process.env, ...this.settings.secretEnv(), ...hubEnv }, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
-      this.track(child, cmd);
-      let buf = "";
-      child.stdout.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) { try { onLine(l); } catch (e) { killProcessTree(child, "SIGKILL"); rej(e); } } } });
-      child.stderr.on("data", (d) => { stderr = (stderr + d).slice(-4000); ctx.heartbeat(); });
+      // 输出写进文件而不是管道：Hub 重启时 CLI 不会因为管道断了而退出，新进程接着读这个文件
+      const outFile = adopted?.out ?? join(work, "out.jsonl");
+      const errFile = adopted?.err ?? join(work, "err.log");
+      let child: ChildProcess | null = null;
+      let pid = adopted?.pid ?? 0;
+      if (!adopted) {
+        const o = openSync(outFile, "w"), e = openSync(errFile, "w");
+        try { child = spawn(cmd, rest, { cwd, env: { MCP_TOOL_TIMEOUT: String(HUB_TOOL_TIMEOUT_MS), ...compactEnv(agent.runtime), ...process.env, ...this.settings.secretEnv(), ...hubEnv }, stdio: ["ignore", o, e], detached: process.platform !== "win32" }); }
+        finally { closeSync(o); closeSync(e); }
+        this.track(child, cmd);
+        pid = child.pid ?? 0;
+      }
+      const target = child ?? { pid, kill: (sig?: NodeJS.Signals | number) => { try { process.kill(pid, sig); return true; } catch { return false; } } };
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        this.runs.delete(task.id);
+        try { report(true); } catch { /* 记账失败不影响结果 */ }
+        err ? rej(err) : res();
+      };
+      // 跟读输出文件：每 300ms 读新增的部分，按行交给解析
+      let offset = 0, buf = "", errSize = 0;
+      const outFd = openSync(outFile, "r");
+      const drain = () => {
+        const size = fstatSync(outFd).size;
+        while (offset < size) {
+          const chunk = Buffer.alloc(Math.min(size - offset, 1 << 20));
+          const n = readSync(outFd, chunk, 0, chunk.length, offset);
+          if (n <= 0) break;
+          offset += n;
+          buf += chunk.subarray(0, n).toString("utf8");
+          let i;
+          while ((i = buf.indexOf("\n")) >= 0) {
+            const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+            if (l) onLine(l);
+          }
+        }
+        try {
+          const es = statSync(errFile).size;
+          if (es !== errSize) { errSize = es; ctx.heartbeat(); }
+        } catch { /* 没有 stderr 文件 */ }
+      };
+      const errTail = () => { try { return readFileSync(errFile, "utf8").slice(-4000); } catch { return ""; } };
+      const finish = (code: number | null) => {
+        if (settled) return;
+        try { drain(); if (buf.trim()) onLine(buf.trim()); } catch (e) { return done(e as Error); }
+        finally { try { closeSync(outFd); } catch { /* 已关闭 */ } }
+        stderr = errTail();
+        // 接回来的进程拿不到退出码：输出里有最终结果就算正常结束
+        const ok = code === null ? !!result || !!lastText : code === 0;
+        done(ok ? undefined : new Error(code === null ? `${cmd} 已结束但没有给出结果（Hub 重启期间接管）：${stderr.trim().split("\n").slice(-3).join(" ") || "（无输出）"}` : `${cmd} 退出码 ${code}：${stderr.trim().split("\n").slice(-3).join(" ") || "（无输出）"}`));
+      };
+      const poll = setInterval(() => {
+        try { drain(); } catch (e) { killProcessTree(target, "SIGKILL"); done(e as Error); return; }
+        // 接回来的进程不是这个 Hub 的子进程，收不到 close 事件：看进程还在不在
+        if (!child && !cliAlive(pid, adopted!.bin)) finish(null);
+      }, 300);
+      poll.unref?.();
+      this.runs.set(task.id, {
+        taskId: task.id, pid, bin: adopted?.bin ?? cmd, runtime: agent.runtime, model: agent.cliModel, cwd, out: outFile, err: errFile,
+        restore: restoreFiles.map((r) => ({ file: r.file, before: r.before })), skills: !!skillsDir, started: adopted?.started ?? new Date().toISOString(),
+        // 交接给新进程：这边不再读、不再收尾，Promise 永远不结束（进程马上退出）
+        stop: () => { settled = true; clearInterval(poll); },
+      });
       let killTimer: ReturnType<typeof setTimeout> | null = null;
       const terminate = () => {
-        killProcessTree(child, "SIGTERM");
-        killTimer = setTimeout(() => killProcessTree(child, "SIGKILL"), 5000);
+        killProcessTree(target, "SIGTERM");
+        killTimer = setTimeout(() => killProcessTree(target, "SIGKILL"), 5000);
         killTimer.unref?.();
+        if (!child) setTimeout(() => finish(null), 5500).unref?.();
       };
-      child.on("error", (e) => rej(new Error(`无法启动 ${cmd}：${e.message}`)));
-      child.on("close", (code) => {
-        if (killTimer) clearTimeout(killTimer);
-        if (buf.trim()) { try { onLine(buf.trim()); } catch {} }
-        code === 0 ? res() : rej(new Error(`${cmd} 退出码 ${code}：${stderr.trim().split("\n").slice(-3).join(" ") || "（无输出）"}`));
-      });
+      if (child) {
+        child.on("error", (e) => done(new Error(`无法启动 ${cmd}：${e.message}`)));
+        child.on("close", (code) => { if (killTimer) clearTimeout(killTimer); finish(code); });
+      }
       ctx.signal.addEventListener("abort", terminate, { once: true });
       });
     } finally {
@@ -359,7 +521,8 @@ export class CliRunner implements CliExecutor {
     if (piError && !result) throw new Error(piError);
     const final = result || lastText || raw.trim().split("\n").slice(-20).join("\n");
     if (transcript.length === 1) transcript.push({ role: "assistant", content: [{ type: "text", text: final }] });
-    return { result: final, cost, inputTokens: inTok, outputTokens: outTok, transcript };
+    report(true);
+    return { result: final, cost: cost ?? (msgUsage.size ? usageCost : undefined), inputTokens: inTok, outputTokens: outTok, transcript };
   }
 
     /** 把挂载的技能写成 Claude Code 原生技能目录；返回创建的目录（失败时返回 null，不影响运行） */

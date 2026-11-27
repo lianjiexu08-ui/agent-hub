@@ -119,6 +119,7 @@ export function buildApi(s: Services) {
     "auto.toggle": (id, on) => automation.toggle(id, on),
     "auto.remove": (id) => automation.remove(id),
     "auto.setRule": (k, p) => automation.setRule(k, p),
+    "runtime.restoreModel": (key) => s.runtime.restoreModel(String(key ?? "")),
     "settings.patch": (p) => {
       settings.patch(p);
       s.runtime.setConcurrency(settings.get().concurrency.model);

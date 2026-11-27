@@ -21,7 +21,18 @@ const headers: Record<string, string> = {
  * 不设超时的 HTTP 请求。不用全局 fetch：它（undici）默认 5 分钟收不到响应头就断开，
  * 而 report_phase(do) 要等测试跑完、需求确认要等人回复，都可能远超 5 分钟。
  */
-export function call(method: "GET" | "POST", url: string, body?: unknown): Promise<unknown> {
+export async function call(method: "GET" | "POST", url: string, body?: unknown): Promise<unknown> {
+  // Hub 重启时（几秒到几十秒）连不上或连接被断开：等它回来再发，CLI 本身不受重启影响、接着干活
+  for (let n = 0; ; n++) {
+    try { return await once(method, url, body); }
+    catch (e) {
+      const code = (e as { code?: string }).code ?? "";
+      if (n >= 60 || !/ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|ENOTFOUND|EAI_AGAIN/.test(`${code} ${(e as Error).message}`)) throw e;
+      await new Promise((r) => setTimeout(r, Math.min(1000 * (n + 1), 5000)));
+    }
+  }
+}
+function once(method: "GET" | "POST", url: string, body?: unknown): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const data = body === undefined ? undefined : JSON.stringify(body);

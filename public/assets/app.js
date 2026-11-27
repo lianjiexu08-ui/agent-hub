@@ -3860,16 +3860,23 @@ function fallbackBlock() {
     }
     settings.patch(); toast("厂商并发上限已保存", "ok");
   };
-  const down = (S_STATE_DOWN() ?? []).map((d) => `${d.key.replace("|", " ")}（到 ${new Date(d.until).toLocaleTimeString()}）`);
+  const downRaw = S_STATE_DOWN() ?? [];
   return h("div", { style: "margin:16px 0 6px" },
     h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px" },
       h("b", { style: "font-size:13px" }, "兜底换模型"),
       h("span", { class: "muted", style: "font-size:12.5px" }, "智能体的模型用不了（额度用完、并发超限、鉴权失败、厂商故障）时，按下面的顺序换成下一个能用的继续这一步，并在工作项里留言")),
     h("div", { class: "checks" }, checkboxP(F.on, (on) => { F.on = on; settings.patch(); }, "开启兜底", "关闭后模型用不了就直接失败，等额度恢复后再续跑")),
-    field("兜底顺序", chain, "从上到下依次尝试，跳过智能体自己正在用的那个；用不了的模型会暂时避开（额度按恢复时间，并发超限 2 分钟，鉴权失败 30 分钟）"),
+    field("兜底顺序", chain, "从上到下依次尝试，跳过智能体自己正在用的那个和本机没有的模型。用不了的模型会被记下，所有智能体兜底时都会避开：额度用完按恢复时间；网络 / 服务端故障先避开 3 分钟，一小时内反复出现则避开 1 小时；未配置、未登录、模型不存在、Key 无效避开 24 小时"),
     field("排队溢出", h("div", { class: "row" }, (() => { const el = h("input", { type: "number", min: 0, max: 50, style: "width:70px", onchange: (e) => { F.overflow = Math.max(0, Number(e.target.value) || 0); settings.patch(); } }); el.value = F.overflow ?? 2; return el; })(), h("span", { class: "muted", style: "font-size:12.5px" }, "个任务在排队时，新任务改用有空位的兜底模型（0 = 不溢出，一直排队等自己的模型）")), "并发很小的订阅（如 Kimi）排起长队时，别让任务干等"),
     field("按厂商限并发", capEl, "同一底座下不同厂商的并发上限可以单独设（模型名「/」前的部分）。例如 Kimi 订阅只允许少量并发请求"),
-    down.length ? h("div", { class: "warn", style: "font-size:12.5px" }, `暂时避开：${down.join("、")}`) : null);
+    downRaw.length ? field("正在避开的模型", h("table", { class: "map-table" },
+      h("tr", {}, h("th", {}, "底座 · 模型"), h("th", {}, "原因"), h("th", {}, "避开到"), h("th", {}, "")),
+      downRaw.map((d) => { const [rt, m] = d.key.split("|"); return h("tr", { title: d.reason ?? "" },
+        h("td", {}, `${rt}${m ? ` · ${m}` : "（默认模型）"}`),
+        h("td", {}, d.kind ?? "不可用", d.strikes > 1 ? h("span", { class: "muted" }, `（一小时内第 ${d.strikes} 次）`) : null),
+        h("td", {}, new Date(d.until).toLocaleString()),
+        h("td", {}, h("button", { onclick: () => rpc("runtime.restoreModel", d.key).then(async () => { await refreshState(); renderSettings(); toast(`已恢复 ${rt}${m ? ` · ${m}` : ""}，兜底时会再次尝试`, "ok"); }).catch(fail) }, "恢复"))); })),
+      "其他智能体兜底时不会选这些模型；配好供应商或确认恢复后点「恢复」") : null);
 }
 const S_STATE_DOWN = () => S.modelsDown;
 

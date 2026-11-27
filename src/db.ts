@@ -250,15 +250,16 @@ export class Store {
     return this.db.prepare(sql).all(...vals).map(rowToTask);
   }
 
-  /** 启动时把上次进程中断的任务标记为失败（MVP 不做断点续跑） */
-  failInterrupted(): number {
+  /** 启动时把上次进程中断的任务标记为失败；keep 里的（上一个进程交接过来、接着跑的 CLI 运行）除外 */
+  failInterrupted(keep: string[] = []): number {
+    const marks = keep.map(() => "?").join(",");
     return Number(
       this.db
         .prepare(
           `UPDATE tasks SET status = 'failed', error = 'interrupted by service restart', updated_at = ?
-           WHERE status IN ('pending', 'running')`,
+           WHERE status IN ('pending', 'running')${keep.length ? ` AND id NOT IN (${marks})` : ""}`,
         )
-        .run(now()).changes,
+        .run(now(), ...keep).changes,
     );
   }
 
