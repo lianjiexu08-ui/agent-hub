@@ -1995,6 +1995,10 @@ export class Work {
       }, wait * 1000);
       return;
     } else {
+      // 这次运行结束时，可能已经有新的一轮在跑了（哨兵重启阶段 = 先取消旧运行、立刻开新的）。
+      // 这时手里的 i 是开始收尾前读到的旧快照，再写回去会把新运行刚设好的状态与阶段抹掉，
+      // 工作项就会一边跑着一边显示「待办」，而且没有进行中的阶段，智能体汇报时会被拒。
+      const newer = this.activeRun(i.id);
       const act = i.phases.findLast((r) => r.result === "active" || r.result === "blocked");
       if (act) { act.result = task.status === "cancelled" ? "cancelled" : "fail"; act.endedAt = now(); act.note ||= task.status === "cancelled" ? "已停止" : task.error ?? ""; }
       // 不是人主动停止的（运行失败、提前收工）：记下中断的阶段，重试时接着做，不消耗轮次
@@ -2007,6 +2011,7 @@ export class Work {
         : quota ? `⏸ ${task.agent} 所用模型的额度用完了（${(task.error ?? "").slice(0, 160)}）。预计 ${at} 恢复，届时哨兵会从「${i.resumeFrom ? PHASE_LABEL[i.resumeFrom] ?? i.resumeFrom : "开头"}」自动继续，不消耗轮次；着急的话可以把这个智能体换个模型或底座后点重新运行。`
         : `✕ 运行失败：${task.error}。可修改后重新运行。`;
       this.addComment(i.id, "system", "system", msg, task.id);
+      if (newer && newer.id !== task.id) { this.emit("issue"); return; } // 新的一轮已经在跑，不动状态与阶段
       if (i.status === "in_progress") i.status = "todo";
       this.save(i);
       await this.syncStatusRemote(i);
@@ -2566,7 +2571,33 @@ export class Work {
   }
 
   /** 启动时：进行中但已无活跃运行的工作项（因重启中断）退回 todo；待验收却没有 PR 的补救一次 */
+  /**
+   * 运行还在跑、工作项却停在「待办」或没有进行中的阶段：上面那个竞态留下的烂摊子。
+   * 按实际在跑的运行修回去，否则智能体干完活汇报时会被「当前没有进行中的阶段」挡掉。
+   */
+  healActiveRuns(): number {
+    let n = 0;
+    for (const i of this.issues()) {
+      const run = this.activeRun(i.id);
+      if (!run) continue;
+      const act = i.phases.findLast((r) => r.result === "active");
+      if (i.status === "in_progress" && act) continue;
+      const phase = (act?.phase ?? i.resumeFrom ?? i.phases.at(-1)?.phase ?? "understand") as Phase;
+      i.status = "in_progress";
+      i.lifecycleDone = false;
+      if (!act) this.enterPhase(i, phase);
+      this.save(i);
+      this.addComment(i.id, "system", "system", `↺ ${i.assignee ?? "智能体"} 其实一直在跑，状态却停在「${i.status === "todo" ? "待办" : i.status}」（取消与新一轮几乎同时发生导致），已改回进行中的「${PHASE_LABEL[phase]}」阶段`);
+      void this.syncStatusRemote(i).catch(() => {});
+      n++;
+    }
+    if (n) this.emit("issue");
+    return n;
+  }
+
   private reconcile() {
+    const healed = this.healActiveRuns();
+    if (healed) console.warn(`修正了 ${healed} 个「在跑却显示待办」的工作项`);
     for (const i of this.issues().filter((x) => x.status === "in_review" && x.lifecycleDone && !x.pr && !this.activeRun(x.id)))
       setImmediate(() => void this.missingPr(this.getIssue(i.id)!).catch(() => {}));
     // 交付收尾（等 CI、审核、合并）做到一半被重启打断：PR 还开着、没被拦、也没审核完，重新做一遍收尾

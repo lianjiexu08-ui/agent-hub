@@ -112,6 +112,7 @@ export function buildApi(s: Services) {
     "qa.enqueue": (key) => qa.enqueue(work.view(work.find(key)), "manual"),
     "qa.rerun": (id) => qa.enqueue(issueOfRun(id), "manual"),
     "work.recheckPage": (key) => work.recheckPage(key),
+    "work.healActiveRuns": () => work.healActiveRuns(),
     "qa.cancel": (id) => qa.cancel(id),
     "qa.setSettings": (p) => settings.patch({ qa: p }),
     "qa.setEnv": (pid, env) => { const p = work.proj(pid)!; return work.saveProject({ name: p.name, key: p.key, env }, pid); },
