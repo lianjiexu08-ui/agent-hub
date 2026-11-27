@@ -667,7 +667,11 @@ function lifecycleRounds(d) {
     parts.forEach((pt, k) => {
       const last = k === parts.length - 1;
       const doRec = pt.dos.findLast((x) => x.result !== "cancelled") ?? pt.dos.at(-1);
-      const cell = (ph, rec, inherit) => ({ phase: PHASES.find((p) => p.id === ph), rec, state: inherit ? "inherit" : rec ? rec.result : "pending" });
+      // 阶段记录还是「进行中」，但其实没有在跑（预算熔断、等待续跑等）：格子显示真实原因，不显示「进行中」
+      const paused = !d.activeRuns && !d.queued;
+      const cell = (ph, rec, inherit) => ({ phase: PHASES.find((p) => p.id === ph), rec,
+        state: inherit ? "inherit" : rec ? (rec.result === "active" && paused ? "paused" : rec.result) : "pending",
+        why: rec?.result === "active" && paused ? (d.live?.text ?? "未在运行") : null });
       const run = pt.test?.qaRun ? qa.run(pt.test.qaRun) : null;
       out.push({
         n: out.length + 1,
@@ -705,8 +709,8 @@ function miniSteps(i) {
 }
 const CELL_TEXT = { pass: "通过", fail: "未通过", active: "进行中", cancelled: "已停止", blocked: "待确认", pending: "—", inherit: "沿用上一轮" };
 const phaseCell = (c) => h("div", { class: "cell " + c.state, title: c.rec?.note || "" },
-  h("span", { class: "st" }, CELL_TEXT[c.state]),
-  c.state === "active" ? h("span", { class: "note" }, ago(c.rec.startedAt)) : c.rec?.note ? h("span", { class: "note" }, c.rec.note) : null);
+  h("span", { class: "st" }, c.state === "paused" ? c.why : CELL_TEXT[c.state]),
+  c.state === "active" ? h("span", { class: "note" }, `已进行 ${elapsed(c.rec.startedAt)}`) : c.state === "paused" ? h("span", { class: "note" }, `${ago(c.rec.startedAt)}开始，目前没有在运行`) : c.rec?.note ? h("span", { class: "note" }, c.rec.note) : null);
 
 
 // ---------- 运行中心 ----------
@@ -992,10 +996,11 @@ async function renderDrawer(force = false) {
         h("div", { class: "lc-cycles" }, rounds.slice().reverse().map((rd) => {
           const failed = rd.cells.find((c) => c.state === "fail");
           const live = rd.cells.some((c) => c.state === "active");
+          const pausedCell = rd.cells.find((c) => c.state === "paused");
           return h("div", { class: "lc-cycle" },
             h("div", { class: "hd" }, h("b", { style: "color:var(--text)" }, `第 ${rd.n} 轮`),
               rd.why ? h("span", { class: "muted", style: "font-size:12px" }, rd.why) : null,
-              live ? h("span", { class: "live" }, "进行中") : failed ? h("span", { class: "warn" }, `${failed.phase.label}未通过`) : rd.cells.every((c) => ["pass", "inherit"].includes(c.state)) ? h("span", { class: "s-completed", style: "font-size:12px" }, "全部通过") : null,
+              live ? h("span", { class: "live" }, "进行中") : pausedCell ? h("span", { class: "warn" }, pausedCell.why) : failed ? h("span", { class: "warn" }, `${failed.phase.label}未通过`) : rd.cells.every((c) => ["pass", "inherit"].includes(c.state)) ? h("span", { class: "s-completed", style: "font-size:12px" }, "全部通过") : null,
               rd.interrupts ? h("span", { class: "muted", style: "font-size:11.5px" }, `中途中断 ${rd.interrupts} 次（重启 / 网络），已接着跑`) : null,
               rd.run ? h("a", { class: "link", style: "margin-left:auto;font-size:12px", onclick: () => openRun(rd.run.id) }, `验收记录与截图（${caseCount(rd.run)}）→`) : null),
             h("div", { class: "grid5" }, rd.cells.map((c) => h("div", {}, h("div", { class: "muted", style: "font-size:11.5px;margin-bottom:2px" }, c.phase.label), phaseCell(c)))),
