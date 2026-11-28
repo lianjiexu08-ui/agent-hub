@@ -93,7 +93,7 @@ const defaults = (): GlobalSettings => ({
   defaultEffort: "medium",
   runtimes: Object.fromEntries(Object.entries(RUNTIME_TEMPLATES).map(([k, v]) => [k, { template: v, max: 4 }])),
   concurrency: { model: Number(process.env.HUB_MAX_CONCURRENCY) || 8 },
-  fallback: { on: true, chain: [{ runtime: "pi", model: "zai/glm-5.4" }, { runtime: "pi", model: "kimi-coding/k3.1-pro" }, { runtime: "claude-code", model: "" }] },
+  fallback: { on: true, chain: [{ runtime: "claude-code", model: "" }] },
   budget: { daily: 50, perIssue: 10, perProject: {} },
   guard: { isolation: "worktree", network: "allowlist", protectedBranches: ["main", "release/*"], protectedPaths: [".github/**", "**/migrations/**", "infra/**", "**/auth/**", "**/payment/**"], maxDiff: 800, requireTests: true, access: "token", secrets: [] },
   notify: DEFAULT_NOTIFY,

@@ -3841,7 +3841,7 @@ function fallbackBlock() {
   S.fallback ??= { on: true, chain: [] };
   const F = S.fallback;
   const toLines = () => F.chain.map((c) => `${c.runtime} ${c.model}`.trim()).join("\n");
-  const chain = h("textarea", { rows: 4, style: "max-width:420px;font-family:var(--mono, monospace);font-size:12.5px", placeholder: "每行：底座 模型（模型留空 = 该 CLI 默认）\npi zai/glm-5.4\npi kimi-coding/k3.1-pro\nclaude-code" });
+  const chain = h("textarea", { rows: 4, style: "max-width:420px;font-family:var(--mono, monospace);font-size:12.5px", placeholder: "每行：底座 模型（模型留空 = 该 CLI 默认）\npi kimi-coding/k3.1-pro\nclaude-code sonnet" });
   chain.value = toLines();
   chain.onchange = () => {
     F.chain = chain.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => { const [runtime, ...m] = l.split(/\s+/); return { runtime, model: m.join(" ") }; });
