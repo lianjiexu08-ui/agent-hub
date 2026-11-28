@@ -1116,6 +1116,51 @@ export class Work {
     this.notify.push("review", `${key} 已由负责人验收完成`, `${cur.title}：PR #${cur.pr!.number} 已合并。可事后抽查。`, key);
     this.emit("issue");
   }
+  /**
+   * 从一次失败的经历里学习（参考 Hindsight 的 retain → observation）：
+   * 不把这次的原文塞进项目知识（只对这张单有用，还会让之后每个任务的提示越来越长），
+   * 而是让负责人归纳成「下次同类工作该怎么做」的一条经验：与已有经验同一类就合并、记下证据；
+   * 只和这张单的具体需求有关、没有可推广的做法时不记。
+   */
+  learning = new Set<Promise<unknown>>();
+  learn(i: Issue, what: string, detail: string) {
+    const L = this.leadOf(i);
+    if (!detail.trim()) return;
+    const key = this.key(i);
+    // 没有负责人可以归纳：评审未通过的原因照旧原样记下（总比什么都不记好），其余不记
+    if (!L || !this.store.getAgent(L.agent)) {
+      if (what === "评审未通过") this.settings.addKnowledge(i.projectId, "教训", `${key}：${detail}（评审未通过的原因，后续同类工作需避免）`, "自动沉淀");
+      return;
+    }
+    const known = this.settings.knowledge(i.projectId).filter((k) => k.kind === "教训" || k.kind === "约定");
+    const prompt = [
+      `你是项目负责人，负责沉淀团队经验。${key}「${i.title}」刚出现一次「${what}」，经过如下：`,
+      detail.slice(0, 6000),
+      known.length ? `## 已有经验（编号：内容）\n${known.map((k) => `${k.id}：${k.text}`).join("\n")}` : "## 已有经验\n（无）",
+      [
+        "判断这次经历能不能归纳成对之后其他工作项也有用的做法：",
+        "- 和已有某条经验是同一类问题：merge，给出那条的编号；如果这次让它可以说得更准确，在 text 里给出改写后的完整表述，否则 text 留空。",
+        "- 是新的、可推广的问题：new，text 写一条经验：一两句话，说清在什么情况下要怎么做（例：并行开发时新增数据库迁移，交付前先 fetch 主干，编号接在主干最新迁移之后，确认 alembic heads 只有一个）。不写这张单的具体字段、文件名。",
+        "- 只和这张单的具体需求有关、或是偶发的环境问题：skip。",
+        '只输出一个 JSON：{"action":"merge"|"new"|"skip","id":编号或null,"text":"…"}',
+      ].join("\n"),
+    ].join("\n\n");
+    const job = this.runtime.callAgent(L.agent, prompt, { timeoutMs: 5 * 60_000, priority: 2 }).then((r) => {
+      const m = (r.result ?? "").match(/\{[\s\S]*\}/);
+      const out = m ? JSON.parse(m[0]) as { action?: string; id?: number | null; text?: string } : null;
+      const p = this.proj(i.projectId);
+      if (out?.action === "merge" && out.id != null && known.some((k) => k.id === Number(out.id))) {
+        const v = this.settings.reinforceKnowledge(Number(out.id), key, out.text);
+        if (v && p) this.leadLog(p, `经验又一次被印证（${key}，共 ${v.hits} 次）：${v.text.slice(0, 80)}`);
+      } else if (out?.action === "new" && out.text?.trim()) {
+        const v = this.settings.addLearned(i.projectId, "教训", out.text, key);
+        if (v && p) this.leadLog(p, `从 ${key} 沉淀了一条经验：${v.text.slice(0, 80)}`);
+      }
+      this.emit("project");
+    }).catch(() => {});
+    this.learning.add(job);
+    void job.finally(() => this.learning.delete(job));
+  }
   private leadOf(i: Issue): Lead | null { const l = this.proj(i.projectId)?.lead; return l && l.mode !== "off" ? l : null; }
 
   /** 负责人巡检：分诊 bug；持续迭代模式下提出改进项 */
@@ -1746,8 +1791,9 @@ export class Work {
     const parts = [`你被分配了工作项 ${this.key(i)}：${i.title}`, `项目：${p.name}　优先级：${PRIORITY_LABEL[i.priority]}${i.labels.length ? `　标签：${i.labels.join("、")}` : ""}`];
     if (i.parentId) { const par = this.getIssue(i.parentId); if (par) parts.push(`父工作项：${this.key(par)} ${par.title}\n${par.description.slice(0, 1500)}`); }
     parts.push(`## 描述\n${i.description.trim() || "（无）"}`);
-    const knowledge = this.settings.knowledge(p.id).filter((k) => k.on);
-    if (knowledge.length) parts.push(`## 项目知识（务必遵守）\n${knowledge.map((k) => `- [${k.kind}] ${k.text}`).join("\n")}`);
+    // 被越多次经历印证的经验越靠前
+    const knowledge = this.settings.knowledge(p.id).filter((k) => k.on).sort((a, b) => (b.hits ?? 1) - (a.hits ?? 1));
+    if (knowledge.length) parts.push(`## 项目知识（务必遵守）\n${knowledge.map((k) => `- [${k.kind}] ${k.text}${(k.hits ?? 1) > 1 ? `（已发生 ${k.hits} 次）` : ""}`).join("\n")}`);
     const comments = this.comments(i.id).filter((c) => c.kind === "user" || c.kind === "lead").slice(-10);
     if (comments.length) parts.push(`## 讨论记录（较早 → 较新）\n${comments.map((c) => `[${c.author}] ${c.body.slice(0, 1500)}`).join("\n\n")}`);
     if (resume && i.phase) parts.push(`## 进度\n这是第 ${i.cycle} 轮，此前阶段的结论：\n${i.phases.filter((r) => r.cycle === i.cycle && r.result === "pass").map((r) => `- ${PHASE_LABEL[r.phase]}：${r.note}`).join("\n") || "（无）"}\n请从「${PHASE_LABEL[i.phase]}」阶段继续（工作目录里保留着之前的改动，先查看现状再接着做，不要从头重来）。`);
@@ -1843,6 +1889,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         rec.note = `与主干冲突：${out.conflict.join("、")}`;
         this.save(i);
         this.addComment(i.id, "system", "system", `⚠ 提交前合并最新主干时有冲突（${out.conflict.join("、")}），已退回执行阶段，由 ${task.agent} 解决`, task.id);
+        this.learn(i, "与主干冲突", `提交前合并最新主干时这些文件冲突（期间其他工作项合进了主干）：\n${out.conflict.map((f) => `- ${f}`).join("\n")}`);
         this.emit("issue");
         const base = baseOf(this.proj(i.projectId));
         return `你的改动已提交到本地分支，但主干（origin/${base}）在你开发期间有了新提交，合并时这些文件冲突：\n${out.conflict.map((f) => `- ${f}`).join("\n")}\n\n请在当前工作目录执行 \`git fetch origin ${base} && git merge origin/${base}\`，逐个解决冲突（保留双方都需要的改动），提交合并结果，确认测试仍然通过后，再调用 report_phase(phase="do") 重新汇报。不要用 rebase 或强推改写主干历史。`;
@@ -1886,7 +1933,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     }
     if (rec.phase === "review") {
       if (input.result === "fail") {
-        this.settings.addKnowledge(i.projectId, "教训", `${key}：${input.note}（评审未通过的原因，后续同类工作需避免）`, "自动沉淀");
+        this.learn(i, "评审未通过", input.note);
         return this.newRound(i, task, `评审未通过：${input.note}`);
       }
       i.phase = null;
@@ -2232,6 +2279,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (!i.assignee || !i.pr?.ci || (i.ciFixes ?? 0) >= 2) return false;
     const ci = i.pr.ci;
     i.ciFixes = (i.ciFixes ?? 0) + 1;
+    const learnCi = () => this.learn(i, "CI 未通过", `失败的检查：${ci.failed.join("、")}\n${logs.join("\n").slice(0, 4000)}`);
     i.status = "todo";
     i.lifecycleDone = false;
     i.resumeFrom = "do";
@@ -2249,6 +2297,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       if (text) logs.push(`\`\`\`\n${text}\n\`\`\``);
     }
     this.addComment(i.id, by, "lead", `PR #${i.pr.number} 的 CI 没有通过：${ci.failed.join("、")}（提交 ${ci.sha.slice(0, 7)}）。\n${links ? `${links}\n` : ""}${logs.length ? `\n失败日志的关键部分：\n${logs.join("\n")}\n\n` : ""}这是 GitHub 上 CI 的真实结果，不是重启或环境造成的。完整日志可用 \`gh run view --log-failed\` 或打开上面的链接查看。请在工作目录里复现并修复（本地通过但 CI 失败时，重点看 CI 与本地环境的差异，例如时序、无头浏览器、依赖版本），确认相关测试通过后提交新的修复；没有新提交就汇报完成会被退回。其余工作已完成，不必重做。`);
+    learnCi();
     await this.syncStatusRemote(i).catch(() => []);
     this.emit("issue");
     void this.startRun(this.getIssue(i.id)!, by);
@@ -2326,6 +2375,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (r.status === "completed" && /结论[:：]\s*需要修改/.test(last) && i.assignee) {
       i.seniorReviews = (i.seniorReviews ?? 0) + 1;
       this.addComment(i.id, R.agent, "lead", `🔍 资深评审：需要修改，已交回 ${i.assignee}\n\n${text.slice(-6000)}`);
+      this.learn(i, "资深评审要求修改", text.slice(-6000));
       i.status = "todo";
       i.lifecycleDone = false;
       i.resumeFrom = "do";

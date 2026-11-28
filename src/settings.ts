@@ -82,7 +82,7 @@ export interface GlobalSettings {
   linear: LinearConfig;
 }
 export interface Skill { id: string; name: string; description: string; instructions: string; createdBy: string; updatedAt: string }
-export interface Knowledge { id: number; projectId: string; kind: string; text: string; source: string; at: string; on: boolean }
+export interface Knowledge { id: number; projectId: string; kind: string; text: string; source: string; at: string; on: boolean; /** 由哪些工作项的经历归纳出来（证据） */ evidence?: string[]; /** 被多少次经历印证 */ hits?: number; updatedAt?: string }
 
 const defaults = (): GlobalSettings => ({
   providers: [{ id: "anthropic", type: "anthropic", name: "Anthropic（官方）", baseUrl: "https://api.anthropic.com", method: "none", keyHint: null, verifiedAt: null }],
@@ -1189,6 +1189,22 @@ export class Settings {
     if (!text.trim() || this.knowledge(projectId).some((k) => k.text === text)) return;
     const id = this.store.nextSeq("knowledge");
     this.store.docPut("knowledge", id, { id, projectId, kind, text: text.trim(), source, at: new Date().toISOString(), on: true });
+  }
+  /** 新经历印证了已有经验：记下证据、计数，必要时改写成更准确的表述 */
+  reinforceKnowledge(id: number, key: string, text?: string) {
+    const k = this.store.docGet<Knowledge>("knowledge", id);
+    if (!k) return null;
+    const evidence = [...new Set([...(k.evidence ?? []), key])].slice(-20);
+    const v = { ...k, evidence, hits: (k.hits ?? 1) + 1, text: text?.trim() || k.text, updatedAt: new Date().toISOString() };
+    this.store.docPut("knowledge", id, v);
+    return v;
+  }
+  addLearned(projectId: string, kind: string, text: string, key: string) {
+    if (!text.trim() || this.knowledge(projectId).some((k) => k.text === text.trim())) return null;
+    const id = this.store.nextSeq("knowledge");
+    const v = { id, projectId, kind, text: text.trim(), source: "自动沉淀", at: new Date().toISOString(), on: true, evidence: [key], hits: 1 };
+    this.store.docPut("knowledge", id, v);
+    return v;
   }
   toggleKnowledge(id: number, on: boolean) { const k = this.store.docGet<Knowledge>("knowledge", id); if (k) this.store.docPut("knowledge", id, { ...k, on }); }
   removeKnowledge(id: number) { this.store.docDelete("knowledge", id); }
