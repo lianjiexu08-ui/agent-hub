@@ -1753,6 +1753,10 @@ export class Work {
     if (resume && i.phase) parts.push(`## 进度\n这是第 ${i.cycle} 轮，此前阶段的结论：\n${i.phases.filter((r) => r.cycle === i.cycle && r.result === "pass").map((r) => `- ${PHASE_LABEL[r.phase]}：${r.note}`).join("\n") || "（无）"}\n请从「${PHASE_LABEL[i.phase]}」阶段继续（工作目录里保留着之前的改动，先查看现状再接着做，不要从头重来）。`);
     const fails = this.testFailures(i);
     if (fails.length) parts.push(`## 之前测试未通过的记录（返工时务必逐条对照，不要重复之前的改法）\n${fails.map((x) => `第 ${x.cycle} 轮：\n${x.report}`).join("\n\n").slice(0, 12000)}`);
+    // 受保护路径的改动要人放行：让智能体知道边界，别把格式化、顺手重构带进这些文件，整张单因此卡在人这里
+    const G = this.settings.guard();
+    if (G.protectedPaths.length) parts.push(`## 受保护路径
+${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认后才能合并。只有需求确实需要时才改这些文件；不要对它们跑格式化、调整缩进或换行、做与需求无关的整理。确实需要改时，在汇报里说明改了什么、为什么。`);
     parts.push(LIFECYCLE_GUIDE);
     return parts.join("\n\n");
   }
