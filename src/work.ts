@@ -55,7 +55,7 @@ export interface Issue {
    * 智能体会话：同一张单、同一负责人、同一轮用同一个会话。被中断（网络、重启）后带着原来的对话接着跑，
    * 而不是把这个阶段从头再做一遍。started = 会话里已经有内容；prevTask = 被中断的那次运行（内置底座从它恢复对话）
    */
-  session?: { id: string; agent: string; cycle: number; started: boolean; prevTask?: string | null } | null;
+  session?: { id: string; agent: string; cycle: number; started: boolean; prevTask?: string | null; /** 会话所在的底座与模型：智能体换了底座 / 模型后旧会话接不上，要开新会话 */ rt?: string } | null;
   /** 项目负责人正在代为确认需求（此时还不需要人处理） */ leadDeciding?: boolean;
   /** 项目负责人已确定的部分需求，人回答剩余问题时合并进去 */ leadDraft?: string | null;
   blocked: string[] | null; reqConfirmed?: boolean; budgetHold?: boolean; lifecycleDone?: boolean;
@@ -1654,8 +1654,9 @@ export class Work {
     }
     const cur0 = this.getIssue(i.id) ?? i;
     const prev = this.runsOf(i.id).at(-1);
-    const same = resume && cur0.session && cur0.session.agent === i.assignee && cur0.session.cycle === i.cycle;
-    cur0.session = same ? { ...cur0.session!, prevTask: prev?.id ?? null } : { id: randomUUID(), agent: i.assignee!, cycle: i.cycle, started: false, prevTask: null };
+    const rt = this.rtOf(i.assignee!);
+    const same = resume && cur0.session && cur0.session.agent === i.assignee && cur0.session.cycle === i.cycle && (!cur0.session.rt || cur0.session.rt === rt);
+    cur0.session = same ? { ...cur0.session!, prevTask: prev?.id ?? null, rt } : { id: randomUUID(), agent: i.assignee!, cycle: i.cycle, started: false, prevTask: null, rt };
     const continuing = !!same && (cur0.session.started || this.builtinHasHistory(cur0.session.prevTask));
     this.save(cur0);
     const input = continuing ? this.continueInput(cur0) : this.buildInput(cur0, resume);
@@ -1707,8 +1708,13 @@ export class Work {
   sessionFor(task: Task): { id: string; resume: boolean } | null {
     if (task.issueId == null || task.parentId !== null || task.source !== "issue") return null;
     const s = this.getIssue(task.issueId)?.session;
-    if (!s || s.agent !== task.agent) return null;
+    if (!s || s.agent !== task.agent || (s.rt && s.rt !== this.rtOf(task.agent))) return null;
     return { id: s.id, resume: s.started };
+  }
+  /** 智能体当前的底座与模型（用来判断旧会话还能不能接上） */
+  private rtOf(agent: string): string {
+    const a = this.store.getAgent(agent);
+    return a ? `${a.runtime ?? ""} ${a.cliModel ?? ""}`.trim() : "";
   }
   sessionStarted(task: Task, id: string) {
     const i = task.issueId != null ? this.getIssue(task.issueId) : undefined;

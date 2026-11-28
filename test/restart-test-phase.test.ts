@@ -42,3 +42,24 @@ test("重启时正在验收：退回执行阶段，续跑提示要求重新 repo
   cur.status = "done";
   store.docPut("issues", cur.id, cur);
 });
+
+test("智能体换了底座 / 模型：旧会话接不上，不再拿旧会话续跑", async () => {
+  const store = new Store(":memory:");
+  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro" }));
+  const settings = new Settings(store);
+  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const p = work.saveProject({ name: "演示", key: "RS" });
+  const v = await work.create({ projectId: p.id, title: "x", status: "backlog" });
+  const i = work.find(v.key);
+  const task = { id: "t1", agent: "developer", issueId: i.id, parentId: null, source: "issue" } as never;
+  Object.assign(i, { assignee: "developer", session: { id: "s-old", agent: "developer", cycle: 1, started: true, rt: "claude-code sonnet" } });
+  store.docPut("issues", i.id, i);
+  assert.equal(work.sessionFor(task), null, "换了底座：开新会话");
+  Object.assign(i, { session: { id: "s-same", agent: "developer", cycle: 1, started: true, rt: "pi deepseek/deepseek-v4-pro" } });
+  store.docPut("issues", i.id, i);
+  assert.deepEqual(work.sessionFor(task), { id: "s-same", resume: true });
+  Object.assign(i, { session: { id: "s-legacy", agent: "developer", cycle: 1, started: true } });
+  store.docPut("issues", i.id, i);
+  assert.deepEqual(work.sessionFor(task), { id: "s-legacy", resume: true }, "老数据没记底座：照旧接上");
+});
