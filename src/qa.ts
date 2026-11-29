@@ -193,6 +193,13 @@ export class QA implements QAPort {
     return lines.join("\n");
   }
 
+  /** 一次验收里通过的浏览器用例留下的截图（文件名），给视觉评审看成品用 */
+  shots(id: string): string[] {
+    const r = this.run(id);
+    if (!r) return [];
+    return [...new Set(r.cases.filter((c) => c.kind === "browser" && c.status === "passed").flatMap((c) => c.steps.filter((st) => st.shot).map((st) => st.shot!)))];
+  }
+
   private result(r: QARun) {
     const ok = r.cases.filter((c) => c.status === "passed").length;
     const bad = r.cases.find((c) => c.status === "failed");
@@ -312,7 +319,7 @@ export class QA implements QAPort {
     // 只判这张单的事：别的工作项负责的问题、主干上本来就有的问题，不该让这张单返工（返工的开发会越界去改别人的范围）
     parts.push(`判定范围：只有**这个分支的改动引入的问题**，或**本单验收标准要求解决的问题**，才判 failed。健康检查等用例里看到的问题，如果主干上本来就有（不是这个分支引入的，可以用 git diff 主干 确认改动没碰到相关代码），或者明确属于下面其他未完成工作项的范围，报 passed，并在 note 里写明「已知问题，不是本分支引入」或「属于 XXX-N」。${r.others?.length ? `\n其他未完成的工作项（标了「依赖本单」的会在本单之后接着做）：\n${r.others.map((o) => `- ${o}`).join("\n")}` : ""}`);
     if (this.browserOn && (r.browserId || (r.env !== "CI" && r.env !== "preview")))
-      parts.push(`用 browser 工具操作浏览器（已为你准备好一个独立的无头浏览器）：先 navigate goto <测试环境地址>，再 snapshot --interactive-only 拿到元素编号（e1、e2…），用 click --uid eN / type --uid eN "文本" --enter / select --uid eN "选项" / wait --text "文字" 操作与断言；点击、输入后会直接返回新的元素快照，编号以最新一次为准。console --level error 看控制台报错，network --status 5xx 看失败的接口，screenshot 截图。每条浏览器用例都要真的在页面上操作，并把看到的结果写进汇报。\n**每条浏览器用例在汇报 passed 之前，必须对验证点所在的页面 screenshot 至少一张**（停在能看到被验证内容的位置；需要整页时加 --full）。没有截图的浏览器用例只能报 failed 并说明原因。截图会作为验收证据展示给人看。`);
+      parts.push(`用 browser 工具操作浏览器（已为你准备好一个独立的无头浏览器）：先 navigate goto <测试环境地址>，再 snapshot --interactive-only 拿到元素编号（e1、e2…），用 click --uid eN / type --uid eN "文本" --enter / select --uid eN "选项" / wait --text "文字" 操作与断言；点击、输入后会直接返回新的元素快照，编号以最新一次为准。console --level error 看控制台报错，network --status 5xx 看失败的接口，screenshot 截图。每条浏览器用例都要真的在页面上操作，并把看到的结果写进汇报。\n**每条浏览器用例在汇报 passed 之前，必须对验证点所在的页面 screenshot 至少一张**（停在能看到被验证内容的位置；需要整页时加 --full）。没有截图的浏览器用例只能报 failed 并说明原因。截图会作为验收证据展示给人看，也会交给视觉评审看成品：这个工作项改动或新增的每个页面，至少有一张 screenshot --full 的整页截图（数据加载完、处于正常使用时的样子）。`);
     else parts.push("当前没有可用的浏览器，请根据交付内容和代码做检查型验收。");
     parts.push("当前工作目录就是这个工作项的代码（开发分支）。可以阅读代码、安装依赖、运行测试和构建命令来验证；**不要修改、新增或提交任何文件**，发现问题如实汇报即可，修复由开发智能体负责。\n全部用例汇报完后，用一句话给出总体结论。");
     return parts.join("\n\n");

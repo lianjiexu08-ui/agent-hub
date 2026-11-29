@@ -51,7 +51,12 @@ export interface QASettings { schedule: "auto" | "serial"; maxParallel: number; 
   /** 内置驱动用的 Chrome / Chromium 路径；不填则自动查找常见安装位置 */
   chromePath?: string;
   /** DevEye Chrome 扩展的 dist 目录（engine = deveye 时需要） */
-  deveyeExtension?: string }
+  deveyeExtension?: string;
+  /**
+   * 视觉评审：前端工作项页面验收通过后，把验收截图交给 agent 看成品（要用能读图片的底座，如 claude-code）。
+   * 需要修改就带着具体改法退回执行阶段，每张单最多退回 max 次；没有截图、智能体不存在时跳过。
+   */
+  visual?: { on: boolean; agent: string; max: number } }
 export interface LinearConfig {
   connected: boolean;
   viewer?: string;
@@ -105,7 +110,7 @@ const defaults = (): GlobalSettings => ({
   budget: { daily: 50, perIssue: 10, perProject: {} },
   guard: { isolation: "worktree", network: "allowlist", protectedBranches: ["main", "release/*"], protectedPaths: [".github/**", "**/migrations/**", "infra/**", "**/auth/**", "**/payment/**"], maxDiff: 800, requireTests: true, access: "token", secrets: [] },
   notify: DEFAULT_NOTIFY,
-  qa: { schedule: "auto", maxParallel: 3, browser: "pool", headless: true, engine: "builtin" },
+  qa: { schedule: "auto", maxParallel: 3, browser: "pool", headless: true, engine: "builtin", visual: { on: true, agent: "ui-reviewer", max: 2 } },
   github: { connected: false, reviewLabel: "in-review" },
   linear: { connected: false },
 });

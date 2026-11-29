@@ -85,6 +85,8 @@ export interface Issue {
   waitingDeps?: boolean;
   /** 因「空闲时重启」被挂起，重启后自动开始 */
   waitingRestart?: boolean;
+  /** 视觉评审要求修改、退回执行阶段的次数 */
+  visualFixes?: number;
   /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
   boost?: { at: string; reason: string; to: string } | null;
 }
@@ -221,6 +223,8 @@ export interface QAPort {
   runsFor(key: string): { id: string; status: string; cases: { status: string | null }[] }[];
   /** 一次验收的完整失败报告（返工上下文） */
   failureReport?(id: string, shotDir?: string): string;
+  /** 一次验收里通过的浏览器用例留下的截图文件名 */
+  shots?(id: string): string[];
 }
 
 export class Work {
@@ -1817,7 +1821,8 @@ export class Work {
   /** 测试 / 评审未通过、CI 修复、资深评审退回，合计返工了几次 */
   private reworks(i: Issue) {
     const tests = i.phases.filter((r) => r.result === "fail" && (r.phase === "test" || r.phase === "review")).length;
-    return { tests, ci: i.ciFixes ?? 0, senior: i.seniorReviews ?? 0, total: tests + (i.ciFixes ?? 0) + (i.seniorReviews ?? 0) };
+    const visual = i.visualFixes ?? 0;
+    return { tests, ci: i.ciFixes ?? 0, senior: i.seniorReviews ?? 0, visual, total: tests + (i.ciFixes ?? 0) + (i.seniorReviews ?? 0) + visual };
   }
   /** 还能不能升级（没升级过，且设置里有可用的升级模型） */
   canBoost(i: Issue) { return !i.boost && !!this.boostTarget(i.assignee); }
@@ -1835,7 +1840,7 @@ export class Work {
     if (!this.canBoost(i)) return;
     const r = this.reworks(i), need = Math.max(1, this.settings.get().escalation.reworks || 2);
     if (r.total >= need) {
-      const parts = [r.tests ? `测试 / 评审未通过 ${r.tests} 次` : "", r.ci ? `CI 修复 ${r.ci} 次` : "", r.senior ? `资深评审退回 ${r.senior} 次` : ""].filter(Boolean);
+      const parts = [r.tests ? `测试 / 评审未通过 ${r.tests} 次` : "", r.ci ? `CI 修复 ${r.ci} 次` : "", r.senior ? `资深评审退回 ${r.senior} 次` : "", r.visual ? `视觉评审退回 ${r.visual} 次` : ""].filter(Boolean);
       this.boost(i, `已经返工 ${r.total} 次（${parts.join("、")}）`);
     } else if (this.failStreak(i) >= 2) this.boost(i, `连续 ${this.failStreak(i)} 次运行没有跑完`);
   }
@@ -2003,7 +2008,20 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       trec.endedAt = now();
       trec.note = res.note;
       if (cur.pr) { cur.pr.checks = res.passed ? "passing" : "failing"; cur.pr.tests = res.note.match(/\d+\/\d+/)?.[0] ?? null; }
-      if (res.passed) { this.enterPhase(cur, "review"); this.save(cur); this.emit("issue"); return `${prMsg ?? ""}测试通过：${res.note}。\n已进入「评审」阶段。${PHASE_HINT.review}`; }
+      if (res.passed) {
+        this.save(cur);
+        // 前端工作项：功能验收过了，再让视觉评审看一眼成品（截图）；要改就带着具体改法回到执行阶段
+        const fix = await this.runtime.waiting(task.id, () => this.visualReview(cur.id, t.qaRun!, task.id).catch(() => null));
+        const c2 = this.getIssue(i.id)!;
+        if (fix) {
+          this.enterPhase(c2, "do");
+          this.save(c2);
+          this.emit("phase", { key, result: "fail", phase: "test" });
+          return `功能验收通过（${res.note}），但视觉评审要求修改（第 ${c2.visualFixes} 次）。下面是评审意见，逐条改掉；截图是本地文件，可以直接打开看。只改意见里提到的界面问题，不要动功能逻辑。\n\n${fix}\n\n改完自己截图对照确认，再调用 report_phase(phase="do")，Hub 会重新验收。`;
+        }
+        this.enterPhase(c2, "review"); this.save(c2); this.emit("issue");
+        return `${prMsg ?? ""}测试通过：${res.note}。\n已进入「评审」阶段。${PHASE_HINT.review}`;
+      }
       const fixes = cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "test" && r.result === "fail").length;
       if (fixes < MAX_FIXES) {
         const report = this.qa.failureReport?.(t.qaRun!, this.shotDir) ?? res.note;
@@ -2524,6 +2542,55 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     i.seniorSkipped = true;
     this.save(i);
     return "skip";
+  }
+
+  /**
+   * 视觉评审：前端工作项的页面验收通过后，把验收截图交给能看图的智能体看成品。
+   * 返回评审意见（需要修改）或 null（通过 / 不适用 / 没给出结论——都不拦）。
+   */
+  private async visualReview(issueId: number, qaRun: string, runId: string): Promise<string | null> {
+    const V = this.settings.get().qa.visual;
+    const i = this.getIssue(issueId);
+    if (!V?.on || !V.agent || !i || !this.store.getAgent(V.agent) || V.agent === i.assignee) return null;
+    if (i.assignee !== "frontend-dev" && pickDevRole(this.store, i) !== "frontend-dev") return null;
+    const shots = (this.qa?.shots?.(qaRun) ?? []).slice(0, 12);
+    if (!shots.length) return null;
+    const max = Math.max(1, V.max || 2);
+    if ((i.visualFixes ?? 0) >= max) {
+      this.addComment(i.id, "system", "system", `🎨 视觉评审已经 ${i.visualFixes} 次要求修改，这次不再拦，继续评审`, runId);
+      return null;
+    }
+    const p = this.proj(i.projectId);
+    const dir = p && this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.key(i)) : null;
+    this.addComment(i.id, "system", "system", `🎨 页面验收通过，交给 ${V.agent} 看成品（${shots.length} 张截图，第 ${(i.visualFixes ?? 0) + 1} 次视觉评审）`, runId);
+    this.emit("issue");
+    const input = [
+      `请对 ${this.key(i)}「${i.title}」做视觉评审：功能验收已经通过，现在只看成品好不好看、像不像一个完成的产品。`,
+      `截图（视口 1440×900，逐张打开看）：\n${shots.map((f) => `- ${this.shotDir ? `${this.shotDir}/${f}` : f}`).join("\n")}`,
+      `这个工作项要做的事：\n${i.description.slice(0, 2500)}`,
+      dir ? `代码在 ${dir}，需要时可以看现有的样式变量和其他页面的写法来判断是否一致。只读，不要修改、提交或推送。` : "",
+      (i.visualFixes ?? 0) > 0 ? "这是修改后的复查：重点看上次提的问题改了没有；已经改好的不要再换个说法提一遍。" : "",
+      "只对截图里看得见的明确问题提要求：层次不清、间距 / 对齐混乱、和现有页面风格不一致、溢出 / 截断 / 重叠、留白失衡、对比度不够、空状态或占位像半成品、文案不通。主观偏好和需求范围之外的重新设计不要提。",
+      "最后一行必须是「结论：通过」或「结论：需要修改」。需要修改时在前面逐条列出：哪张图、哪个位置、问题是什么、改成什么样（尽量给到具体的间距、字号、颜色变量或组件）。最多 8 条，按影响大小排序。",
+    ].filter(Boolean).join("\n\n");
+    const call = (q: string) => this.runtime.callAgent(V.agent, q, { timeoutMs: 20 * 60_000, priority: 1 }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message as string | undefined }));
+    const r = await this.seniorCall(call, input);
+    const text = (r.result ?? "").trim();
+    const last = text.split("\n").filter((l) => l.trim()).at(-1) ?? "";
+    const cur = this.getIssue(issueId)!;
+    if (r.status === "completed" && /结论[:：]\s*通过/.test(last)) {
+      this.addComment(cur.id, V.agent, "lead", `🎨 视觉评审通过\n\n${text.slice(-2000)}`, runId);
+      return null;
+    }
+    if (r.status === "completed" && /结论[:：]\s*需要修改/.test(last)) {
+      cur.visualFixes = (cur.visualFixes ?? 0) + 1;
+      this.save(cur);
+      this.addComment(cur.id, V.agent, "lead", `🎨 视觉评审：需要修改，回到「执行」（第 ${cur.visualFixes} 次）\n\n${text.slice(-6000)}`, runId);
+      this.learn(cur, "视觉评审要求修改", text.slice(-4000));
+      return text.slice(-6000);
+    }
+    this.addComment(cur.id, "system", "system", `🎨 视觉评审没有给出明确结论（${(r as { error?: string }).error ?? "最后一行不是「结论：…」"}），不拦，继续评审`, runId);
+    return null;
   }
 
   /** 调用资深评审；最后一行漏了结论（或中途失败）时带着原文再问一次，只要结论 */

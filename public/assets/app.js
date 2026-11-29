@@ -3542,6 +3542,18 @@ function envView(S) {
         ] : h("div", { class: "callout" }, h("span", { class: "busy-dot on" }), db.deveyeInstalled ? "服务器上已安装 DevEye" : "服务器上未检测到 DevEye（deveye 命令）", h("span", { class: "muted", style: "font-size:12.5px" }, "在 DevEye 扩展里填写服务器地址（ws://<服务器>:9888）和令牌")),
         field("调度方式", select([["auto", "自动：互不冲突的验收并行执行"], ["serial", "串行：一次只执行一个"]], S.schedule, (v) => set({ schedule: v }), { style: "max-width:360px" }), "冲突判断：同一环境下测试账号相同，或会修改同一类数据（订单、登录会话、内容）"),
         S.browser === "pool" ? field("实例", db.browsers.length ? h("div", { class: "chips" }, db.browsers.map((b) => h("span", { class: "tag" }, `${b.id} · ${b.status === "busy" ? "执行中" : "空闲"}`))) : h("span", { class: "muted", style: "font-size:12.5px" }, "按需创建，空闲超时后自动回收")) : null))),
+    h("div", { class: "center-block" }, h("div", { class: "bh" }, "视觉评审", h("span", { class: "muted" }, "前端工作项页面验收通过后，再看一眼成品")),
+      h("div", { class: "panel-box", style: "padding:14px" }, h("div", { class: "fields" }, (() => {
+        const V = S.visual ?? { on: true, agent: "ui-reviewer", max: 2 };
+        const setV = (p) => set({ visual: { ...V, ...p } });
+        const agent = h("input", { style: "max-width:220px", placeholder: "ui-reviewer", onchange: (e) => setV({ agent: e.target.value.trim() }) }); agent.value = V.agent ?? "";
+        const max = h("input", { type: "number", min: 1, max: 5, style: "max-width:100px", onchange: (e) => setV({ max: Math.max(1, Math.min(5, Number(e.target.value) || 2)) }) }); max.value = V.max ?? 2;
+        return [
+          checkboxP(V.on, (on) => setV({ on }), "开启视觉评审", "把验收时的页面截图交给评审智能体，看层次、间距、一致性、溢出等成品问题；要改就带着具体改法退回开发"),
+          field("评审智能体", agent, "要用能读图片的运行底座（如 Claude Code）；智能体不存在、或这次验收没有截图时自动跳过"),
+          field("最多退回几次", max, "超过后不再拦，照常进入评审"),
+        ];
+      })()))),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "测试环境", h("span", { class: "muted" }, "按项目配置")),
       h("div", { class: "panel-box" }, issuesApi.projects().map((p) => {
         const e = db.envs[p.id] ?? { baseUrl: "", preview: "", accounts: [] };
