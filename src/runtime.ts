@@ -402,8 +402,30 @@ export class Runtime {
           }
         }
         if (controller.signal.aborted) return;
-        if (out.transcript) this.store.saveMessages(id, out.transcript);
-        this.store.updateTask(id, { inputTokens: out.inputTokens ?? 0, outputTokens: out.outputTokens ?? 0, cost: out.cost ?? 0, turns: 1 });
+        // 命令行底座跑完一次就退出：生命周期还没走完（常见是写完计划就收工）时，在同一个会话里接着催，
+        // 不必结束运行、等哨兵重新排队装上下文。换了底座的兜底运行没有可续的会话，不催
+        let turns = 1;
+        let transcript = out.transcript ?? null;
+        let [inTok, outTok, spent] = [out.inputTokens ?? 0, out.outputTokens ?? 0, out.cost ?? 0];
+        while (eff.runtime === agent.runtime && !controller.signal.aborted) {
+          const more = this.hooks.continuation?.(this.store.getTask(id)!, out.result ?? "");
+          if (!more) break;
+          const prev = transcript;
+          let next: typeof out;
+          try {
+            next = await this.cli.run({ ...task, input: more }, eff, { system, signal: controller.signal, heartbeat: () => this.touch(id), progress: (t) => progress([...(prev ?? []), ...t]) }).finally(() => { if (timer) clearTimeout(timer); });
+          } catch (err) {
+            if (controller.signal.aborted) return;
+            break; // 续跑失败就按原来的结果收尾，交给哨兵
+          }
+          out = next;
+          turns++;
+          transcript = [...(prev ?? []), ...(next.transcript ?? [{ role: "user", content: more }])];
+          inTok += next.inputTokens ?? 0; outTok += next.outputTokens ?? 0; spent += next.cost ?? 0;
+        }
+        if (controller.signal.aborted) return;
+        if (transcript) this.store.saveMessages(id, transcript);
+        this.store.updateTask(id, { inputTokens: inTok, outputTokens: outTok, cost: spent, turns });
         return this.finish(id, { status: "completed", result: out.result });
       } catch (err) {
         if (controller.signal.aborted || this.shuttingDown) return;

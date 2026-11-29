@@ -1837,11 +1837,13 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   private continuation(task: Task): string | null {
     if (task.issueId == null || task.parentId !== null) return null;
     const i = this.getIssue(task.issueId);
-    if (!i || i.lifecycleDone || !i.phase) return null;
+    // 正在等人回答（需求确认等）时不催
+    if (!i || i.lifecycleDone || !i.phase || i.blocked?.length) return null;
     const n = (this.nudges.get(task.id) ?? 0) + 1;
     this.nudges.set(task.id, n);
     if (n > 3) return null;
-    return `你还在「${PHASE_LABEL[i.phase]}」阶段，生命周期没有走完。请继续完成当前阶段，并调用 report_phase(phase="${i.phase}") 汇报结论。`;
+    this.addComment(i.id, "system", "system", `↻ ${task.agent} 在「${PHASE_LABEL[i.phase]}」阶段停下了，生命周期还没走完，提醒它接着做（第 ${n} 次）`, task.id);
+    return `你还在「${PHASE_LABEL[i.phase]}」阶段，生命周期没有走完，这次运行不能就此结束。不要只描述打算怎么做：直接动手完成当前阶段剩下的工作，然后调用 report_phase(phase="${i.phase}") 汇报结论。确实需要人来决定时，用 comment_issue 写清楚问题再结束。`;
   }
   private systemExtra(task: Task, agent: { skills?: string[] }): string {
     const all = (agent.skills ?? []).map((id) => this.settings.skill(id)).filter(Boolean) as { id: string; name: string; description: string; instructions: string; always?: boolean }[];
