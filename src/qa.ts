@@ -19,7 +19,7 @@ interface Case { id: string; criterion: number | null; kind: "browser" | "unit" 
 export interface QARun {
   id: string; issueKey: string; title: string; projectId: string; pr: number | null; hotfix: boolean; priority: number;
   status: "queued" | "running" | "passed" | "failed" | "cancelled"; trigger: string; browser: string | null; env: string; account: string | null;
-  mutates: string[]; cases: Case[]; queuedAt: string; startedAt?: string; endedAt?: string; wait: string | null; cursor: { c: number; s: number } | null;
+  mutates: string[]; cases: Case[]; queuedAt: string; others?: string[]; startedAt?: string; endedAt?: string; wait: string | null; cursor: { c: number; s: number } | null;
   simulated: boolean; taskId?: string; failAt?: number; boosted?: boolean;
   /** 本次验收的预览环境（工作项分支）与无头浏览器 */
   previewUrl?: string | null; previewError?: string | null; browserId?: string | null;
@@ -145,9 +145,9 @@ export class QA implements QAPort {
     return r.pr && e?.preview ? e.preview.replace("{pr}", String(r.pr)) : e?.baseUrl || "CI";
   }
 
-  enqueue(i: IssueLike, trigger: string, opts: { web?: boolean } = {}): string {
+  enqueue(i: IssueLike, trigger: string, opts: { web?: boolean; others?: string[] } = {}): string {
     const cases = this.buildCases(i, opts.web);
-    const r: QARun = { web: opts.web, id: "qr_" + this.store.nextSeq("qa"), issueKey: i.key, title: i.title, projectId: i.projectId, pr: i.pr?.number ?? null, hotfix: i.labels.includes("hotfix"), priority: i.priority ?? 0, status: "queued", trigger, browser: null, env: "", account: null, mutates: [...new Set(cases.flatMap((c) => c.mutates))], cases, queuedAt: now(), wait: "等待调度", cursor: null, simulated: this.simulate };
+    const r: QARun = { web: opts.web, ...(opts.others?.length ? { others: opts.others } : {}), id: "qr_" + this.store.nextSeq("qa"), issueKey: i.key, title: i.title, projectId: i.projectId, pr: i.pr?.number ?? null, hotfix: i.labels.includes("hotfix"), priority: i.priority ?? 0, status: "queued", trigger, browser: null, env: "", account: null, mutates: [...new Set(cases.flatMap((c) => c.mutates))], cases, queuedAt: now(), wait: "等待调度", cursor: null, simulated: this.simulate };
     r.env = this.envFor(r);
     this.save(r);
     this.emit();
@@ -309,6 +309,8 @@ export class QA implements QAPort {
     if (r.account) parts.push(`测试账号：${r.account}`);
     if (r.previewError) parts.push(`⚠ 本分支的预览环境没有启动成功：${r.previewError}\n请先判断原因：如果是这个分支的代码问题（构建失败、启动报错），把相关浏览器用例判为失败并写清原因；如果是环境问题，在结论里说明，并尽量用检查型方式（读代码、跑测试）验证。`);
     parts.push(`用例（逐条执行，每条完成后调用 report_case 汇报）：\n${r.cases.map((c) => `- ${c.id}：${c.title}`).join("\n")}`);
+    // 只判这张单的事：别的工作项负责的问题、主干上本来就有的问题，不该让这张单返工（返工的开发会越界去改别人的范围）
+    parts.push(`判定范围：只有**这个分支的改动引入的问题**，或**本单验收标准要求解决的问题**，才判 failed。健康检查等用例里看到的问题，如果主干上本来就有（不是这个分支引入的，可以用 git diff 主干 确认改动没碰到相关代码），或者明确属于下面其他未完成工作项的范围，报 passed，并在 note 里写明「已知问题，不是本分支引入」或「属于 XXX-N」。${r.others?.length ? `\n其他未完成的工作项（标了「依赖本单」的会在本单之后接着做）：\n${r.others.map((o) => `- ${o}`).join("\n")}` : ""}`);
     if (this.browserOn && (r.browserId || (r.env !== "CI" && r.env !== "preview")))
       parts.push(`用 browser 工具操作浏览器（已为你准备好一个独立的无头浏览器）：先 navigate goto <测试环境地址>，再 snapshot --interactive-only 拿到元素编号（e1、e2…），用 click --uid eN / type --uid eN "文本" --enter / select --uid eN "选项" / wait --text "文字" 操作与断言；点击、输入后会直接返回新的元素快照，编号以最新一次为准。console --level error 看控制台报错，network --status 5xx 看失败的接口，screenshot 截图。每条浏览器用例都要真的在页面上操作，并把看到的结果写进汇报。\n**每条浏览器用例在汇报 passed 之前，必须对验证点所在的页面 screenshot 至少一张**（停在能看到被验证内容的位置；需要整页时加 --full）。没有截图的浏览器用例只能报 failed 并说明原因。截图会作为验收证据展示给人看。`);
     else parts.push("当前没有可用的浏览器，请根据交付内容和代码做检查型验收。");

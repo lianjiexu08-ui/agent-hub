@@ -33,3 +33,16 @@ test("验收失败报告：带上 tester 的复现、失败步骤与报错、截
   assert.match(r, /\/abs\/shots\/qr_1-2\.png/);
   assert.match(r, /http:\/\/127\.0\.0\.1:8100/);
 });
+
+test("验收提示划清范围：主干已有或属于其他工作项的问题不判本单失败，并列出依赖本单的后续工作项", () => {
+  const store = new Store(":memory:");
+  const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 2] }), { maxConcurrency: 2, maxDepth: 2, maxHops: 2 });
+  const qa = new QA(store, runtime, new Settings(store), () => undefined, true, { stepMs: 1 });
+  qas.push(qa);
+  store.docPut("qa_runs", "qr_2", { id: "qr_2", issueKey: "S-56", title: "后端接口", projectId: "p", pr: null, hotfix: false, priority: 0, status: "queued", trigger: "lifecycle",
+    browser: null, env: "CI", account: null, mutates: [], queuedAt: "", wait: null, cursor: null, simulated: false, others: ["S-57 前端改用新接口（依赖本单）"],
+    cases: [{ id: "health", criterion: null, kind: "health", title: "页面健康检查", mutates: [], status: null, steps: [] }] });
+  const input = (qa as unknown as { taskInput(r: unknown): string }).taskInput(store.docGet("qa_runs", "qr_2"));
+  assert.match(input, /这个分支的改动引入的问题/);
+  assert.match(input, /S-57 前端改用新接口（依赖本单）/);
+});

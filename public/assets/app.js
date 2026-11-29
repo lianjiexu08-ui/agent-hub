@@ -917,6 +917,8 @@ async function renderDrawer(force = false) {
         : h("button", { class: "primary", onclick: () => set({ status: "done" }) }, "✓ 最终验收通过"),
       d.pr?.state === "open" && d.pr.guard && !/测试未通过|CI /.test(d.pr.guard) && S.settings?.guard?.reviewer?.agent
         ? h("button", { title: "让资深评审再看一次整个 PR：通过就自动合并，需要修改就交回开发", onclick: () => act("work.reReview", d.key).then(() => toast(`已请 ${S.settings.guard.reviewer.agent} 重新评审`, "ok")).catch(fail) }, "🔍 重新资深评审") : null,
+      d.pr?.state === "open" && d.pr.ci?.state === "failing" && !d.pr.local
+        ? h("button", { title: d.pr.ci.infra ? "CI 没能启动（GitHub 账户原因）：处理好之后在 GitHub 上重跑失败的 job，通过后照常评审、合并" : "在 GitHub 上重跑失败的 job（比如偶发失败），通过后照常评审、合并", onclick: () => act("work.rerunCi", d.key).then(() => toast("已在 GitHub 上重跑 CI", "ok")).catch(fail) }, "↻ 重跑 CI") : null,
       h("button", { onclick: () => { ui.feedbackOpen = !ui.feedbackOpen; renderDrawer(); } }, "↩ 退回修改"),
       ui.feedbackOpen ? [fb, h("div", { class: "row", style: "width:100%;justify-content:flex-end" },
         h("button", { class: "primary", onclick: sendBack }, d.assignee ? "退回并重新执行" : "退回"))] : null);

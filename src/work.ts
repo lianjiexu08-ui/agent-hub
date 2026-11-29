@@ -203,7 +203,7 @@ export function baseOf(p: Pick<Project, "repo" | "delivery"> | undefined): strin
 const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lead", mode, duties: { flow: true, review: true, bugs: true, testing: true }, mergePolicy: "auto", dailyRuns: 20, runsToday: 0, activity: [] });
 
 export interface QAPort {
-  enqueue(issue: ReturnType<Work["view"]>, trigger: string, opts?: { web?: boolean }): string;
+  enqueue(issue: ReturnType<Work["view"]>, trigger: string, opts?: { web?: boolean; others?: string[] }): string;
   wait(runId: string, signal?: AbortSignal): Promise<{ passed: boolean; note: string; cases: number }>;
   runsFor(key: string): { id: string; status: string; cases: { status: string | null }[] }[];
   /** 一次验收的完整失败报告（返工上下文） */
@@ -1172,6 +1172,13 @@ export class Work {
     if (!reason?.trim()) throw new WorkError("取消工作项需要写明原因（reason），比如「与 S2T-52 重复」");
   }
 
+  /** 同项目其他未完成的工作项（给验收用来划清范围）：依赖本单的排前面，最多 15 条 */
+  private openSiblings(i: Issue): string[] {
+    const list = this.issues().filter((x) => x.projectId === i.projectId && x.id !== i.id && !["done", "canceled"].includes(x.status));
+    const dep = (x: Issue) => (x.dependsOn ?? []).includes(i.id);
+    return list.sort((a, b) => Number(dep(b)) - Number(dep(a))).slice(0, 15).map((x) => `${this.key(x)} ${x.title}${dep(x) ? "（依赖本单）" : ""}`);
+  }
+
   private leadOf(i: Issue): Lead | null { const l = this.proj(i.projectId)?.lead; return l && l.mode !== "off" ? l : null; }
 
   /** 负责人巡检：分诊 bug；持续迭代模式下提出改进项 */
@@ -1915,7 +1922,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       const t = i.phases.at(-1)!;
       // 本地交付：测试环境就是本机开发服务，合并前它跑的还是旧代码，所以合并前只做代码层验收，页面验收放到合并之后
       const localDelivery = deliveryOf(this.proj(i.projectId)!).mode === "local";
-      t.qaRun = this.qa.enqueue(this.view(i), i.labels.includes("hotfix") ? "hotfix" : "lifecycle", localDelivery ? { web: false } : {});
+      t.qaRun = this.qa.enqueue(this.view(i), i.labels.includes("hotfix") ? "hotfix" : "lifecycle", { ...(localDelivery ? { web: false } : {}), others: this.openSiblings(i) });
       this.save(i);
       this.emit("issue");
       const res = await this.runtime.waiting(task.id, () => this.qa!.wait(t.qaRun!, signal));
@@ -2290,7 +2297,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
 
   /** CI 未通过：交回开发智能体修复（从执行阶段继续），最多 2 次，再失败交给人。返回是否已安排 */
   private async fixCiFailure(i: Issue, by: string): Promise<boolean> {
-    if (!i.assignee || !i.pr?.ci || (i.ciFixes ?? 0) >= 2) return false;
+    // job 根本没启动（账户额度 / 付款）：改代码修不了，交给人，不浪费一次返工
+    if (!i.assignee || !i.pr?.ci || i.pr.ci.infra || (i.ciFixes ?? 0) >= 2) return false;
     const ci = i.pr.ci;
     i.ciFixes = (i.ciFixes ?? 0) + 1;
     const learnCi = () => this.learn(i, "CI 未通过", `失败的检查：${ci.failed.join("、")}\n${logs.join("\n").slice(0, 4000)}`);
@@ -2322,6 +2330,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const G = this.settings.guard();
     if (!i.pr) return null;
     if (G.requireTests && i.pr.checks === "failing") return "测试未通过";
+    if (G.requireTests && i.pr.ci?.state === "failing" && i.pr.ci.infra) return `CI 没能启动（GitHub：${i.pr.ci.infra}）。这不是代码问题，请在 GitHub 的 Billing & plans 里处理后点「重跑 CI」`;
     if (G.requireTests && i.pr.ci?.state === "failing") return `CI 未通过（${i.pr.ci.failed.join("、")}）`;
     if (G.requireTests && i.pr.ci?.state === "unknown" && (i.pr.ci.conflict || /没有出现任何检查/.test(i.pr.ci.error ?? ""))) return `CI 没有运行（${i.pr.ci.error}）`;
     if (G.requireTests && i.pr.ci?.state === "pending") return `CI 还没跑完（${i.pr.ci.pending.join("、")}），等它结束后再合并`;
@@ -2482,7 +2491,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   postMergeQa(id: number) {
     const i = this.getIssue(id);
     if (!i || !this.qa) return;
-    const runId = this.qa.enqueue(this.view(i), "post-merge", { web: true });
+    const runId = this.qa.enqueue(this.view(i), "post-merge", { web: true, others: this.openSiblings(i) });
     this.addComment(i.id, "system", "system", "🧪 已排队页面验收：在本机开发服务上逐条操作并截图（多张单时一个一个来）");
     this.emit("issue");
     void this.qa.wait(runId).then(async (res) => {
@@ -2525,6 +2534,25 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     this.save(i);
     this.addComment(i.id, ME, "user", `请 ${R.agent} 重新做一次资深评审`);
     void this.afterDeliver(this.getIssue(i.id)!).catch(() => {});
+    return { ok: true };
+  }
+
+  /** CI 因账户额度等原因没启动、人处理好之后：在 GitHub 上重跑失败的 job，再按正常流程等 CI、评审、合并 */
+  async rerunCi(ref: string | number) {
+    const i = this.find(ref);
+    const p = this.proj(i.projectId);
+    if (i.pr?.state !== "open" || i.pr.local || !p?.repo || i.pr.ci?.state !== "failing") throw new WorkError("只有 CI 未通过、PR 还开着的工作项可以重跑 CI");
+    if (this.activeRun(i.id) || this.waitingCi.has(i.id)) throw new WorkError("正在执行或等待 CI 中", 409);
+    const runs = [...new Set((i.pr.ci.failedUrls ?? []).map((u) => /\/actions\/runs\/(\d+)/.exec(u)?.[1]).filter((x): x is string => !!x))];
+    if (!runs.length) throw new WorkError("找不到失败的 CI 运行记录，请到 GitHub 上手动重跑");
+    for (const r of runs) await this.github.rerunFailed(p.repo.fullName, r);
+    i.pr.guard = null;
+    i.pr.ci = undefined;
+    this.save(i);
+    this.addComment(i.id, ME, "user", `在 GitHub 上重跑了 CI（${runs.length} 个运行），等结果出来后照常评审、合并`);
+    this.emit("issue");
+    // GitHub 把重跑的 job 排上队要几秒，立刻去查还会看到上一次的失败
+    setTimeout(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}), this.simulate ? 10 : 8000);
     return { ok: true };
   }
 
@@ -2674,7 +2702,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       for (const i of this.issues().filter((x) => x.status === "in_review" && x.pr?.state === "open" && x.pr.guard && !/测试未通过|CI /.test(x.pr.guard) && !x.seniorSkipped && (x.seniorReviews ?? 0) < 2 && !this.activeRun(x.id)))
         setImmediate(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}));
     // 因「CI 没有运行」被拦的：常见原因是 PR 与主干冲突（GitHub 不跑 CI），重新收尾一次，冲突就交回开发解决
-    for (const i of this.issues().filter((x) => x.status === "in_review" && x.pr?.state === "open" && /CI 没有运行/.test(x.pr.guard ?? "") && !x.pr.ci?.conflict && !this.activeRun(x.id)))
+    for (const i of this.issues().filter((x) => x.status === "in_review" && x.pr?.state === "open" && /CI 没有运行|CI 没能启动/.test(x.pr.guard ?? "") && !x.pr.ci?.conflict && !this.activeRun(x.id)))
         setImmediate(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}));
     let resumed = 0;
     for (const i of this.issues().filter((x) => x.status === "in_progress")) {

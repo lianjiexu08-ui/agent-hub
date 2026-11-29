@@ -1,7 +1,7 @@
 /** GitHub REST 客户端（Personal Access Token）。Token 只保存在服务端。 */
 export interface GhIssue { number: number; title: string; body: string | null; state: string; state_reason?: string | null; labels: (string | { name: string })[]; pull_request?: unknown }
 
-export interface CiStatus { state: "passing" | "failing" | "pending" | "none" | "unknown"; sha: string; failed: string[]; pending: string[]; checkedAt: string; /** 失败 job 的页面链接（交回开发修复时附上） */ failedUrls?: string[]; /** state = unknown 时读不到的原因 */ error?: string; /** PR 与主干冲突，GitHub 没有跑 CI */ conflict?: boolean; /** 结果来自哪个接口 */ source?: "checks" | "actions" }
+export interface CiStatus { state: "passing" | "failing" | "pending" | "none" | "unknown"; sha: string; failed: string[]; pending: string[]; checkedAt: string; /** 失败 job 的页面链接（交回开发修复时附上） */ failedUrls?: string[]; /** state = unknown 时读不到的原因 */ error?: string; /** PR 与主干冲突，GitHub 没有跑 CI */ conflict?: boolean; /** 结果来自哪个接口 */ source?: "checks" | "actions"; /** job 根本没启动（账户付款失败 / 花费上限 / 没有 runner）：不是代码问题，改代码修不了 */ infra?: string }
 /** 汇总 check runs：cancelled / timed_out / action_required 也算失败（需要人看） */
 export function summarizeChecks(sha: string, runs: { name: string; status: string; conclusion: string | null; html_url?: string }[]): CiStatus {
   const ok = new Set(["success", "neutral", "skipped"]);
@@ -12,6 +12,9 @@ export function summarizeChecks(sha: string, runs: { name: string; status: strin
   const state = !runs.length ? "none" : failed.length ? "failing" : pending.length ? "pending" : "passing";
   return { state, sha, failed, pending, checkedAt: new Date().toISOString(), ...(failedUrls.length ? { failedUrls } : {}) };
 }
+
+/** GitHub 没有启动 job 的典型原因：账户付款失败、花费上限、额度用完 */
+export const INFRA_CI = /not started because|spending limit|payments have failed|billing|minutes.*(exhausted|exceeded)|no runner/i;
 
 export class GitHub {
   private token: () => string | null;
@@ -118,6 +121,8 @@ export class GitHub {
       return { number: list[0].number, adopted: true };
     }
   }
+  /** 重跑某次 workflow run 里失败的 job */
+  rerunFailed(full: string, runId: string) { return this.req("POST", `/repos/${full}/actions/runs/${runId}/rerun-failed-jobs`); }
   mergePR(full: string, n: number) { return this.req("PUT", `/repos/${full}/pulls/${n}/merge`, { merge_method: "squash" }); }
   /** 仓库是否配置了 GitHub Actions 工作流 */
   async hasWorkflows(full: string): Promise<boolean> {
@@ -139,8 +144,16 @@ export class GitHub {
   async ciStatus(full: string, n: number): Promise<CiStatus> {
     const { head } = await this.pr(full, n);
     try {
-      const d = await this.req<{ check_runs: { name: string; status: string; conclusion: string | null; html_url?: string }[] }>("GET", `/repos/${full}/commits/${head.sha}/check-runs?per_page=100`);
-      return { ...summarizeChecks(head.sha, d.check_runs), source: "checks" };
+      const d = await this.req<{ check_runs: { id?: number; name: string; status: string; conclusion: string | null; html_url?: string; output?: { annotations_count?: number } }[] }>("GET", `/repos/${full}/commits/${head.sha}/check-runs?per_page=100`);
+      const st: CiStatus = { ...summarizeChecks(head.sha, d.check_runs), source: "checks" };
+      // 失败的 job 带注释时看一眼：GitHub 因账户原因没启动 job 时，原因只写在注释里
+      const bad = d.check_runs.find((r) => r.status === "completed" && r.conclusion === "failure" && r.id && (r.output?.annotations_count ?? 0) > 0);
+      if (st.state === "failing" && bad) {
+        const notes = await this.req<{ message: string }[]>("GET", `/repos/${full}/check-runs/${bad.id}/annotations`).catch(() => []);
+        const hit = notes.find((a) => INFRA_CI.test(a.message));
+        if (hit) st.infra = hit.message.slice(0, 300);
+      }
+      return st;
     } catch (e) {
       // 细粒度令牌读不了 check runs（403 Resource not accessible）：改读 GitHub Actions 的运行与 job（需要 Actions: Read）
       if (!/→ (403|404)/.test((e as Error).message)) throw e;
