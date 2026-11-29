@@ -67,6 +67,8 @@ export interface Issue {
   missingPrFixes?: number;
   /** 交回修 CI 时失败的那个提交：汇报执行完成时代码还停在这里，说明没修，不接受 */
   ciFixSha?: string | null;
+  /** 因「没有新的修复」被退回的次数 */
+  ciFixRejects?: number;
   /** 资深评审做过几次（超过上限的大改动 / 受保护路径） */
   seniorReviews?: number;
   /** 资深评审这次没给结论 / 次数用完，已交给人：重启时不再自动重评 */
@@ -1892,14 +1894,20 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       // 交回修 CI 后汇报完成：代码必须比失败的那个提交新，否则就是没修
       const p = this.proj(i.projectId);
       const head = p ? await this.workspace.head(p, this.key(i)) : null;
-      if (head && head === i.ciFixSha) {
+      // 那次失败已经不算数时不拦：项目改成了本地验证、或那次其实是 GitHub 没启动 job（账户原因）。
+      // 退回过 2 次还是同一个提交，也放行：交付后门禁会重新验证，真失败照样交回修复（有次数上限），不在这里来回打转
+      const stale = !!p && ((deliveryOf(p).ci === "local" && !!deliveryOf(p).testCmd && i.pr?.ci?.source !== "local") || !!i.pr?.ci?.infra);
+      if (head && head === i.ciFixSha && !stale && (i.ciFixRejects ?? 0) < 2) {
+        i.ciFixRejects = (i.ciFixRejects ?? 0) + 1;
         rec.result = "active";
         rec.endedAt = null;
         this.save(i);
         this.addComment(i.id, "system", "system", `⚠ ${task.agent} 汇报执行完成，但代码还停在 CI 失败的提交 ${head.slice(0, 7)}，没有新的修复。已退回，要求先修复 CI`, task.id);
         return `CI 失败的提交是 ${head.slice(0, 7)}，你的工作目录还停在这个提交上，没有任何修复。CI 的失败是真实的（日志见工作项里负责人的留言），不是重启或环境问题。请复现并修复，提交后再调用 report_phase(phase="do")。确实无法修复时，用 comment_issue 写明原因，等人处理。`;
       }
+      if (head && head === i.ciFixSha) this.addComment(i.id, "system", "system", stale ? `代码还停在 ${head.slice(0, 7)}，但那次 CI 失败已经不算数（${i.pr?.ci?.infra ? "GitHub 没有启动 job" : "项目改为本地验证"}），交付时重新验证` : `代码还停在 ${head.slice(0, 7)}，已经退回过 ${i.ciFixRejects} 次，交付时重新验证一次再判断`, task.id);
       i.ciFixSha = null;
+      i.ciFixRejects = 0;
     }
     if (rec.phase === "do") {
       // 有代码改动：提交并创建 / 更新 PR
