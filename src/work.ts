@@ -85,6 +85,8 @@ export interface Issue {
   waitingDeps?: boolean;
   /** 因「空闲时重启」被挂起，重启后自动开始 */
   waitingRestart?: boolean;
+  /** 最近一次验收前的本地验证：在哪个提交上、是否通过（同一提交上合并门禁不再重跑） */
+  precheck?: { sha: string; ok: boolean; at: string } | null;
   /** 视觉评审要求修改、退回执行阶段的次数 */
   visualFixes?: number;
   /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
@@ -145,6 +147,8 @@ export interface Delivery {
   ci?: "github" | "local";
   /** 本地验证命令（在工作项的 worktree 里执行，退出码 0 即通过），如 make lint test */
   testCmd?: string;
+  /** 验收前先跑本地验证命令，不通过就直接退回开发、不启动验收（省一次模型验收）。配置了命令时默认开 */
+  precheck?: boolean;
 }
 export interface Project {
   /** 这个仓库出现过 CI 检查（之后新提交上暂时没有检查时，当成还没开始而不是没有 CI） */
@@ -1996,6 +2000,24 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       this.emit("issue");
       if (!this.qa) { const t = i.phases.at(-1)!; t.result = "pass"; t.endedAt = now(); t.note = "未配置测试队列，跳过"; this.enterPhase(i, "review"); this.save(i); return `${prMsg ?? ""}测试队列未启用，直接进入「评审」。${PHASE_HINT.review}`; }
       const t = i.phases.at(-1)!;
+      // 先跑不花钱的本地验证：过不了就不必让 tester 用模型从头验一遍，直接带着输出退回执行
+      const pre = await this.runtime.waiting(task.id, () => this.precheck(i));
+      if (pre && !pre.ok) {
+        const cur = this.getIssue(i.id)!;
+        const trec = cur.phases.findLast((r) => r.phase === "test" && r.result === "active")!;
+        trec.result = "fail"; trec.endedAt = now(); trec.note = "验收前的本地验证未通过";
+        if (cur.pr) cur.pr.checks = "failing";
+        const fixes = cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "test" && r.result === "fail").length;
+        if (fixes >= MAX_FIXES) return this.newRound(cur, task, `测试连续 ${fixes} 次未通过（最后一次是本地验证）`);
+        this.enterPhase(cur, "do");
+        this.save(cur);
+        this.emit("phase", { key, result: "fail", phase: "test" });
+        return [
+          `${prMsg ?? ""}验收前的本地验证没有通过（本轮第 ${fixes} 次返工），还没有启动验收。下面是命令 \`${pre.cmd}\` 的输出（截取失败部分）：`,
+          "```\n" + pre.log + "\n```",
+          `先在工作目录里自己跑一遍这条命令，确认全部通过后再调用 report_phase(phase="do")。`,
+        ].join("\n\n");
+      }
       // 本地交付：测试环境就是本机开发服务，合并前它跑的还是旧代码，所以合并前只做代码层验收，页面验收放到合并之后
       const localDelivery = deliveryOf(this.proj(i.projectId)!).mode === "local";
       t.qaRun = this.qa.enqueue(this.view(i), i.labels.includes("hotfix") ? "hotfix" : "lifecycle", { ...(localDelivery ? { web: false } : {}), others: this.openSiblings(i) });
@@ -2354,6 +2376,32 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (r?.infra && cmd) return this.localCi(i, `GitHub CI 没能启动（${r.infra.slice(0, 90)}），改为本地验证`);
     return r;
   }
+  /**
+   * 验收前的本地验证：在工作项的 worktree 里跑项目的验证命令。
+   * 返回 null 表示不适用（没配命令、关掉了、没有工作目录）；结果记在工作项上，合并门禁在同一提交上不再重跑。
+   */
+  private async precheck(i: Issue): Promise<{ ok: boolean; cmd: string; log: string } | null> {
+    const p = this.proj(i.projectId);
+    const dv = p ? deliveryOf(p) : null;
+    const cmd = dv?.testCmd?.trim();
+    if (!p?.repo || !cmd || dv?.precheck === false || this.simulate) return null;
+    const dir = this.workspace.dir(p, this.key(i));
+    if (!existsSync(dir)) return null;
+    const key = this.key(i);
+    const head = await this.workspace.runIn(dir, "git rev-parse HEAD", 30_000);
+    const sha = head.ok ? head.output.trim() : "";
+    this.addComment(i.id, "system", "system", `🧪 验收前先跑本地验证：\`${cmd}\``);
+    this.emit("issue");
+    const t0 = Date.now();
+    const r = await this.workspace.runIn(dir, cmd, 30 * 60_000, { HUB_ISSUE_KEY: key, HUB_ISSUE_SLUG: key.toLowerCase().replace(/[^a-z0-9]+/g, "_"), CI: "true" });
+    const secs = Math.round((Date.now() - t0) / 1000);
+    const log = r.ok ? "" : failureExcerpt(r.output).slice(-6000);
+    const cur = this.getIssue(i.id)!;
+    cur.precheck = { sha, ok: r.ok, at: now() };
+    this.save(cur);
+    this.addComment(i.id, "system", "system", r.ok ? `✅ 本地验证通过（${secs} 秒，提交 ${sha.slice(0, 7)}），开始验收` : `❌ 本地验证未通过（${secs} 秒，提交 ${sha.slice(0, 7)}），不启动验收，退回执行：\n\`\`\`\n${log.slice(-2500)}\n\`\`\``);
+    return { ok: r.ok, cmd, log };
+  }
   /** 本地验证：在工作项的 worktree 里（先同步远端分支的最新提交）执行项目的验证命令，结果当作 CI 结果 */
   private async localCi(i: Issue, why: string): Promise<CiStatus> {
     const p = this.proj(i.projectId)!;
@@ -2363,11 +2411,17 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (!dir || !existsSync(dir)) return this.setCi(i, fail("本地验证找不到这个工作项的工作目录"));
     this.waitingCi.add(i.id);
     try {
-      this.addComment(i.id, "system", "system", `🧪 ${why}：在工作目录执行 \`${cmd}\``);
       // 远端分支可能多了提交（比如 GitHub 上把主干合进了 PR）：先快进到远端最新，再验证
       if (i.pr && !i.pr.local) await this.workspace.runIn(dir, `git fetch -q origin ${i.pr.branch} && git merge -q --ff-only FETCH_HEAD`, 2 * 60_000);
       const head = await this.workspace.runIn(dir, "git rev-parse HEAD", 30_000);
       const sha = head.ok ? head.output.trim() : "";
+      // 验收前已经在同一个提交上验证通过：不再跑一遍
+      const pre = this.getIssue(i.id)?.precheck;
+      if (sha && pre?.ok && pre.sha === sha) {
+        this.addComment(i.id, "system", "system", `✅ 本地验证：验收前已在提交 ${sha.slice(0, 7)} 上通过，沿用结果`);
+        return this.setCi(i, { state: "passing", sha, failed: [], pending: [], checkedAt: now(), source: "local" });
+      }
+      this.addComment(i.id, "system", "system", `🧪 ${why}：在工作目录执行 \`${cmd}\``);
       const t0 = Date.now();
       const key = this.key(i);
       // 和预览一样传工作项标识：项目可以据此隔离测试库，几张单同时验证互不干扰

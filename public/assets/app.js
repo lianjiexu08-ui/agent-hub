@@ -2452,6 +2452,7 @@ function renderProjectPage() {
         dv.mode !== "local" ? field("测试门禁", select([["github", "GitHub CI（跑不起来时改用本地验证）"], ["local", "只用本地验证，不等 GitHub CI"]], dv.ci ?? "github", (v) => { dv.ci = v; touchP(); renderProjectPage(); }, { style: "max-width:360px" }),
           "合并前必须通过的测试。GitHub Actions 额度用完、付款失败导致 CI 没启动时，配置了下面的本地验证命令就自动改用本地验证") : null,
         field("本地验证命令", inp(dv, "testCmd", { placeholder: "如 make lint test；留空则只认 GitHub CI" }), "在工作项的工作目录里执行，退出码 0 即通过（最多 30 分钟），失败日志交回开发修复"),
+        dv.testCmd?.trim() ? checkboxP(dv.precheck !== false, (on) => { dv.precheck = on; touchP(); }, "验收前先跑本地验证", "不通过就直接退回开发，不启动验收（省一次模型验收）；通过后合并门禁在同一个提交上不再重跑") : null,
         field("合并方式", select([["manual", "手动：验收通过后由我确认合并"], ["auto", "自动：测试与评审通过后直接合并"]], p.lead?.mergePolicy ?? "auto",
           (v) => issuesApi.setLead(p.id, { mergePolicy: v }).then(() => toast(v === "manual" ? "改为手动合并" : "改为自动合并", "ok")).catch(fail), { style: "max-width:360px" }),
           "立即生效，不需要点保存"),
