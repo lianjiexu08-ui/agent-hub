@@ -44,7 +44,8 @@ test("worktree：准备完成后才启动 CLI", async () => {
   const run = store.listTasks({ issueId: work.find(v.key).id, rootsOnly: true })[0];
   assert.ok(run, "已提交运行");
   await sleep(50);
-  assert.deepEqual(seenAtStart, [true]);
+  // 假 CLI 不汇报阶段，Hub 会在同一次运行里接着催几次；每次启动时 worktree 都必须已经就绪
+  assert.ok(seenAtStart.length >= 1 && seenAtStart.every(Boolean), String(seenAtStart));
 });
 
 test("worktree：准备失败时不启动，退回待办并说明原因", async () => {
