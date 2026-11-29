@@ -4067,7 +4067,7 @@ const auto = (() => {
 
 // ======================= 自动化页面 =======================
 const au = { tab: "sentinel", edit: null };
-const ACTIONS = [["create", "创建工作项"], ["regression", "回归测试（测试板块）"], ["sync", "同步 GitHub / Linear"], ["report", "管家汇总进展"], ["sentinel", "哨兵巡检"], ["lead", "项目负责人巡检"]];
+const ACTIONS = [["create", "创建工作项"], ["regression", "回归测试（测试板块）"], ["sync", "同步 GitHub / Linear"], ["report", "管家汇总进展"], ["sentinel", "哨兵巡检"], ["lead", "项目负责人巡检"], ["retro", "每周复盘（返工归类、起草技能修改）"]];
 const CRON_PRESETS = [["*/5 * * * *", "每 5 分钟"], ["0 * * * *", "每小时"], ["0 9 * * *", "每天 09:00"], ["0 18 * * 1-5".replace("1-5", "1,2,3,4,5"), "工作日 18:00"], ["0 10 * * 1", "每周一 10:00"]];
 function renderAutomation() {
   if (holdWhileEditing("#automationPage", renderAutomation)) return;
@@ -4351,6 +4351,54 @@ renderDrawer = async function () {
 };
 
 // ======================= 洞察：度量与复盘 / 成本 =======================
+/** 每周复盘：返工归类 + 待批准的技能修改 */
+function retroView(list) {
+  const p = curProject();
+  const run = async (e) => {
+    const b = e.currentTarget; b.disabled = true; b.textContent = "复盘中…（负责人在归纳，可能要几分钟）";
+    try { const r = await rpc("work.runRetro", p.id, 7); toast(r.status === "skipped" ? "最近 7 天没有返工" : r.status === "done" ? `复盘完成：${r.proposals.length} 条修改待批准` : `复盘失败：${r.error}`, r.status === "failed" ? "err" : "ok"); }
+    catch (err) { fail(err); }
+    renderInsights();
+  };
+  const decide = async (r, pp, ok, edited) => {
+    try { await rpc("work.decideProposal", r.id, pp.id, ok, edited ?? ""); toast(ok ? `已更新技能 ${pp.skill}` : "已驳回", "ok"); renderInsights(); } catch (err) { fail(err); }
+  };
+  const proposal = (r, pp) => {
+    const ta = h("textarea", { rows: 14, style: "width:100%;font-family:var(--mono, monospace);font-size:12px" });
+    ta.value = pp.after;
+    return h("div", { class: "panel-box", style: "padding:12px 14px;margin-top:8px" },
+      h("div", { class: "row", style: "gap:8px;flex-wrap:wrap;align-items:baseline" },
+        h("b", {}, pp.isNew ? `新建技能 ${pp.name || pp.skill}` : `修改技能 ${pp.skill}`), h("span", { class: "tag" }, pp.category),
+        pp.status !== "pending" ? h("span", { class: "badge " + (pp.status === "approved" ? "s-completed" : "s-cancelled") }, pp.status === "approved" ? "已批准" : "已驳回") : null,
+        h("span", { class: "muted", style: "font-size:12px;margin-left:auto" }, `${pp.after.length} 字`)),
+      h("div", { style: "font-size:13px;margin:6px 0" }, pp.reason),
+      pp.before && pp.status === "pending" ? h("details", {}, h("summary", { class: "muted", style: "cursor:pointer;font-size:12.5px" }, "改动前的全文"), h("pre", { style: "white-space:pre-wrap;font-size:12px;max-height:260px;overflow:auto" }, pp.before)) : null,
+      pp.status === "pending" ? [h("div", { class: "muted", style: "font-size:12.5px;margin:6px 0 4px" }, "改后的全文（可以直接修改后再批准）："), ta,
+        h("div", { class: "row", style: "justify-content:flex-end;gap:8px;margin-top:8px" },
+          h("button", { onclick: () => decide(r, pp, false) }, "驳回"),
+          h("button", { class: "primary", onclick: () => decide(r, pp, true, ta.value !== pp.after ? ta.value : undefined) }, "批准并更新技能"))]
+        : null,
+      pp.isNew && pp.status === "approved" ? h("div", { class: "muted", style: "font-size:12.5px" }, "新技能还没有挂到任何智能体上，去「智能体与工具」里挂载。") : null);
+  };
+  const card = (r) => h("div", { class: "center-block" },
+    h("div", { class: "bh" }, `复盘 ${r.at.slice(0, 16).replace("T", " ")}`, h("span", { class: "muted" }, `${r.since.slice(0, 10)} 以来 ${r.events} 条返工`),
+      h("span", { class: "badge " + ({ done: "s-completed", skipped: "s-cancelled", failed: "s-failed", running: "s-running" }[r.status]), style: "margin-left:auto" }, { done: "完成", skipped: "跳过", failed: "失败", running: "进行中" }[r.status])),
+    h("div", { class: "panel-box", style: "padding:12px 14px" },
+      r.summary ? h("div", { style: "font-size:13.5px" }, r.summary) : null,
+      r.error ? h("div", { class: "err-text", style: "font-size:13px" }, r.error) : null,
+      r.categories.length ? h("table", { class: "lc-table", style: "border:none;width:100%;margin-top:8px" },
+        h("thead", {}, h("tr", {}, ["类别", "次数", "工作项", "角色 / 模型", "用技能解决", "说明"].map((x) => h("th", {}, x)))),
+        h("tbody", {}, r.categories.map((c) => h("tr", {}, h("td", {}, c.name), h("td", {}, c.count), h("td", { class: "muted" }, c.keys.join("、")),
+          h("td", { class: "muted" }, [...c.agents, ...c.models].join("、")), h("td", {}, c.skillFit ? "适合" : h("span", { class: "muted" }, "不适合")), h("td", { class: "muted", style: "max-width:320px" }, c.note))))) : null,
+      r.followUp?.length ? h("div", { style: "font-size:12.5px;margin-top:8px" }, h("b", {}, "上次修改的效果："), r.followUp.map((f) => `「${f.category}」这次又出现 ${f.count} 次`).join("；")) : null,
+      r.proposals.map((pp) => proposal(r, pp))));
+  return [
+    h("div", { class: "row", style: "margin-bottom:14px;gap:10px;align-items:center" },
+      h("button", { class: "primary", disabled: p ? null : "", onclick: run }, "立即复盘最近 7 天"),
+      h("span", { class: "muted", style: "font-size:12.5px" }, `每周一 9:00 自动复盘（自动化页可以调整）。没有返工的项目跳过，不调模型。只对出现 2 次以上、适合用技能解决的问题起草修改，批准后才生效。`)),
+    list.length ? list.slice(0, 10).map(card) : h("div", { class: "panel-box" }, h("div", { class: "empty" }, "还没有复盘记录")),
+  ];
+}
 const ins = { tab: "metrics" };
 async function renderInsights() {
   if (holdWhileEditing("#insightsPage", renderInsights)) return;
@@ -4363,6 +4411,7 @@ async function renderInsights() {
   const row = (cells, key) => h("tr", { style: key ? "" : "cursor:default", onclick: key ? () => { location.hash = "#issue=" + key; } : null }, cells.map((c) => h("td", {}, c)));
 
   const disk = ins.tab === "disk" ? await rpc("work.diskUsage") : null;
+  const retros = ins.tab === "retro" ? await rpc("work.retros", curProject()?.id ?? "") : null;
   let body;
   if (ins.tab === "metrics") {
     const fin = all.filter((i) => i.phases.length && ["in_review", "done"].includes(i.status));
@@ -4422,6 +4471,8 @@ async function renderInsights() {
       h("div", { class: "center-block" }, h("div", { class: "bh" }, "花费最高的工作项"),
         table(["工作项", "状态", "轮次", "运行", "花费"], top.filter((i) => i.cost > 0).map((i) => row([h("span", {}, h("span", { class: "ikey" }, i.key), " ", i.title), statusOf(i.status).label, i.cycle || "—", i.runs, usd(i.cost)], i.key)))),
     ];
+  } else if (ins.tab === "retro") {
+    body = retroView(retros ?? []);
   } else {
     const size = (n) => (!n ? "0" : n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(1)} GB` : n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
     const items = (disk?.projects ?? []).flatMap((p) => p.items.map((x) => ({ ...x, p })));
@@ -4459,7 +4510,7 @@ async function renderInsights() {
   }
   fill($("#insightsPage"),
     h("div", { class: "center-head" }, h("h2", {}, "洞察"),
-      h("div", { class: "seg" }, [["metrics", "度量与复盘"], ["cost", "成本"], ["disk", "磁盘"]].map(([v, l]) => h("button", { class: ins.tab === v ? "on" : "", onclick: () => { ins.tab = v; renderInsights(); } }, l))),
+      h("div", { class: "seg" }, [["metrics", "度量"], ["retro", "复盘"], ["cost", "成本"], ["disk", "磁盘"]].map(([v, l]) => h("button", { class: ins.tab === v ? "on" : "", onclick: () => { ins.tab = v; renderInsights(); } }, l))),
       demoFlag()),
     body);
 }

@@ -21,7 +21,7 @@ export interface Rules {
   /** 交接记录的自动处理总开关：关掉后只记录「在等谁」、不自动恢复、不交给负责人代为决定 */
   watch: { on: boolean };
 }
-export interface Job { id: string; name: string; cron: string; action: "sentinel" | "sync" | "report" | "create" | "regression" | "lead"; system?: boolean; on: boolean; projectId?: string; params?: { title: string; description: string; assignee: string }; history: { at: string; ok: boolean; result: string; manual: boolean }[]; lastAt?: string; nextAt?: string | null }
+export interface Job { id: string; name: string; cron: string; action: "sentinel" | "sync" | "report" | "create" | "regression" | "lead" | "retro"; system?: boolean; on: boolean; projectId?: string; params?: { title: string; description: string; assignee: string }; history: { at: string; ok: boolean; result: string; manual: boolean }[]; lastAt?: string; nextAt?: string | null }
 
 const DEFAULT_RULES: Rules = {
   phaseTimeout: { on: true, sla: { understand: 15, plan: 15, do: 45, test: 30, review: 20 }, chain: ["nudge", "restart", "reassign", "escalate"] },
@@ -36,6 +36,7 @@ const DEFAULT_JOBS: Job[] = [
   { id: "j_lead", name: "项目负责人巡检", cron: "*/5 * * * *", action: "lead", system: true, on: true, history: [] },
   { id: "j_sync", name: "同步 GitHub / Linear", cron: "*/5 * * * *", action: "sync", on: true, history: [] },
   { id: "j_morning", name: "管家晨报", cron: "0 9 * * *", action: "report", on: true, history: [] },
+  { id: "j_retro", name: "每周复盘", cron: "0 9 * * 1", action: "retro", on: true, history: [] },
 ];
 
 // ---------- cron：分 时 日 月 周（* / 数字 / */N / 逗号列表） ----------
@@ -122,6 +123,14 @@ export class Automation {
         if (errs.length) ok = false;
       }
       if (j.action === "report") { this.assistant.postReport(); result = "已推送到首页"; }
+      if (j.action === "retro") {
+        const out: string[] = [];
+        for (const p of this.work.projectsRaw().filter((x) => x.lead.mode !== "off" && (!j.projectId || x.id === j.projectId))) {
+          const r = await this.work.runRetro(p.id).catch((e) => ({ status: "failed", error: (e as Error).message, proposals: [], events: 0 }) as never as { status: string; error?: string; proposals: unknown[]; events: number });
+          out.push(`${p.name}：${r.status === "skipped" ? "没有返工" : r.status === "done" ? `${r.events} 条返工，${r.proposals.length} 条修改待批准` : `失败（${r.error}）`}`);
+        }
+        result = out.join("；") || "没有启用负责人的项目";
+      }
       if (j.action === "create" && j.projectId && j.params) {
         const v = await this.work.create({ projectId: j.projectId, title: j.params.title.replace("{date}", new Date().toLocaleDateString("zh-CN")), description: j.params.description, assignee: j.params.assignee || null, priority: 3 }, `定时任务「${j.name}」`);
         result = `已创建 ${v.key}`;
