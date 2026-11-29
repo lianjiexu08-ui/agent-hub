@@ -1982,10 +1982,11 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
           : `↗ 已推送分支 ${res.branch}（未开 PR），+${res.additions} −${res.deletions}，${res.files} 个文件${gen}`);
         return dv.mode === "local" ? `改动已提交到本地分支 ${res.branch}。` : `已推送分支 ${res.branch}。`;
       }
-      const pr = i.pr?.state === "open" && !i.pr.local ? i.pr : await this.github.createPR(p.repo!.fullName, { title: `${this.key(i)}: ${i.title}`, head: res.branch, base: baseOf(p), body: `${i.description}\n\n${i.github ? `Refs #${i.github.number}（由 Agent Hub 在最终验收后关闭，不随 PR 合并自动关闭）` : ""}` }).then((r) => ({ number: r.number, branch: res.branch, state: "open" as const, checks: "pending" as const, tests: null, additions: res.additions, deletions: res.deletions, files: res.files }));
-      i.pr = { ...pr, additions: res.additions, deletions: res.deletions, files: res.files, generated: res.generated, testLines: res.tests };
+      const pr = i.pr?.state === "open" && !i.pr.local ? i.pr : await this.github.createPR(p.repo!.fullName, { title: `${this.key(i)}: ${i.title}`, head: res.branch, base: baseOf(p), body: `${i.description}\n\n${i.github ? `Refs #${i.github.number}（由 Agent Hub 在最终验收后关闭，不随 PR 合并自动关闭）` : ""}` }).then((r) => ({ number: r.number, adopted: r.adopted, branch: res.branch, state: "open" as const, checks: "pending" as const, tests: null, additions: res.additions, deletions: res.deletions, files: res.files }));
+      const { adopted, ...prRec } = pr as typeof pr & { adopted?: boolean };
+      i.pr = { ...prRec, additions: res.additions, deletions: res.deletions, files: res.files, generated: res.generated, testLines: res.tests };
       this.save(i);
-      this.addComment(i.id, "system", "system", `↗ 已提交 PR #${i.pr.number}（${res.branch} → ${baseOf(p)}），+${res.additions} −${res.deletions}，${res.files} 个文件${gen}${res.tests.lines ? `，其中测试 ${res.tests.lines} 行` : ""}`);
+      this.addComment(i.id, "system", "system", `↗ ${adopted ? `分支上已经有打开的 PR #${i.pr.number}，已接管并推送最新代码` : `已提交 PR #${i.pr.number}`}（${res.branch} → ${baseOf(p)}），+${res.additions} −${res.deletions}，${res.files} 个文件${gen}${res.tests.lines ? `，其中测试 ${res.tests.lines} 行` : ""}`);
       return `已提交 PR #${i.pr.number}。`;
     }
     if (this.simulate && p.repo && (["developer", "frontend-dev", "backend-dev", "devops"].includes(task.agent) || i.labels.includes("bug")) && !i.pr) {
@@ -2179,7 +2180,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         }
       }
     } else {
-      lines.push(`审核：交付符合验收标准。${i.pr?.state === "open" ? `等待你验收并合并 PR #${i.pr.number}。` : "等待你最终验收。"}`);
+      const noPr = !i.pr && !this.simulate && !!this.proj(i.projectId)?.repo && !!i.assignee && this.workspace.enabledFor(this.proj(i.projectId)!, this.store.getAgent(i.assignee));
+      lines.push(`审核：交付符合验收标准。${i.pr?.state === "open" ? `等待你验收并合并 PR #${i.pr.number}。` : noPr ? "但代码一直没能提交成 PR（重新提交也失败了，见上方报错），需要你检查分支后处理。" : "等待你最终验收。"}`);
       this.leadLog(p, `审核 ${key}：通过，等待你验收`);
       this.notify.push("review", `${key} 等你最终验收`, `${i.title}：测试与 AI 审核已通过。`, key);
     }

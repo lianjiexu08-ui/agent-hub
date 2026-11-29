@@ -107,7 +107,17 @@ export class GitHub {
   addLabels(full: string, n: number, labels: string[]) { return this.req("POST", `/repos/${full}/issues/${n}/labels`, { labels }); }
   /** 移除标签；标签本来就不存在时 GitHub 返回 404，调用方忽略即可 */
   removeLabel(full: string, n: number, label: string) { return this.req("DELETE", `/repos/${full}/issues/${n}/labels/${encodeURIComponent(label)}`); }
-  createPR(full: string, o: { title: string; head: string; base: string; body: string }) { return this.req<{ number: number }>("POST", `/repos/${full}/pulls`, o); }
+  /** 开 PR；该分支已经有打开的 PR（比如智能体自己用 gh 开过）时直接接管那条，不报 422 */
+  async createPR(full: string, o: { title: string; head: string; base: string; body: string }): Promise<{ number: number; adopted?: boolean }> {
+    try { return await this.req<{ number: number }>("POST", `/repos/${full}/pulls`, o); }
+    catch (e) {
+      if (!/→ 422/.test(String((e as Error).message)) || !/already exists/i.test(String((e as Error).message))) throw e;
+      const owner = full.split("/")[0];
+      const list = await this.req<{ number: number }[]>("GET", `/repos/${full}/pulls?state=open&head=${encodeURIComponent(`${owner}:${o.head}`)}`);
+      if (!list[0]) throw e;
+      return { number: list[0].number, adopted: true };
+    }
+  }
   mergePR(full: string, n: number) { return this.req("PUT", `/repos/${full}/pulls/${n}/merge`, { merge_method: "squash" }); }
   /** 仓库是否配置了 GitHub Actions 工作流 */
   async hasWorkflows(full: string): Promise<boolean> {
