@@ -158,6 +158,7 @@ work.shotDir = resolvePath(dataDir, "tmp", "screenshots");
 // 中断后续跑：CLI 底座按会话恢复，内置底座装回之前的对话
 cliRunner.sessionFor = (task) => work.sessionFor(task);
 cliRunner.onSessionStarted = (task, id) => work.sessionStarted(task, id);
+cliRunner.onSandboxDenied = (task, paths) => work.sandboxDenied(task, paths);
 runtime.resumeMessagesFor = (task) => work.resumeMessagesFor(task);
 // 可选的文件 / 命令 / 知识检索工具：按智能体的 builtinTools 逐个开启
 registerToolbox(runtime, { work, workspace, store, settings });

@@ -4,6 +4,7 @@
  * - Hub 的工具通过任务级 MCP 桥（src/mcp-task.ts）提供给 CLI
  * - 解析流式 JSON 输出：生成对话记录，每行输出视为一次心跳
  */
+import { deniedWrites, sandboxAvailable, sandboxProfile, wrapInSandbox, writablePaths } from "./sandbox.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -86,6 +87,8 @@ export class CliRunner implements CliExecutor {
   sessionFor: ((task: Task, agent: Agent) => { id: string; resume: boolean; preamble?: string } | null) | null = null;
   /** 会话里已经有内容了（之后中断可以恢复） */
   onSessionStarted: ((task: Task, id: string) => void) | null = null;
+  /** 写入隔离拦下了越界写入（路径），用于在工作项里留记录 */
+  onSandboxDenied: ((task: Task, paths: string[]) => void) | null = null;
   constructor(settings: Settings, opts: { tmpDir: string; hubUrl: () => string; cwdFor: (task: Task) => string | null; store?: Store; taskToken?: (taskId: string) => string; issueKeyFor?: (task: Task) => string | null }) {
     this.issueKeyFor = opts.issueKeyFor ?? (() => null);
     this.taskToken = opts.taskToken ?? null;
@@ -250,7 +253,12 @@ export class CliRunner implements CliExecutor {
     }
     // pi 不信任项目文件时不会读 .pi/mcp.json，Hub 工具就接不上：老模板里没有 -a 的补上
     if (agent.runtime === "pi" && !args.some((a) => a === "-a" || a === "--approve")) args.splice(1, 0, "-a");
-    const [cmd, ...rest] = args;
+    let [cmd, ...rest] = args;
+    // 写入隔离：智能体只能修改这个工作项的目录（只在有 worktree 时，macOS 沙箱）
+    const G = this.settings.guard();
+    const wt = this.cwdFor(task);
+    const sandboxed = (G.isolation === "sandbox" || G.isolation === "container") && !!wt && sandboxAvailable();
+    if (sandboxed) [cmd, rest] = wrapInSandbox(cmd, rest, sandboxProfile(writablePaths({ cwd: wt!, extra: [join(this.tmp, task.id), ...(G.writeAllow ?? [])] })));
 
     const transcript: BetaMessageParam[] = [{ role: "user", content: input }];
     let result = "", cost: number | undefined, inTok = 0, outTok = 0, lastText = "", raw = "", stderr = "";
@@ -348,6 +356,7 @@ export class CliRunner implements CliExecutor {
       for (const r of restoreFiles) r();
     }
     // pi 正常退出但最后一次请求仍是失败（没走到 agent_end）：按失败处理，交给 Hub 的网络重试
+    if (sandboxed) { const denied = deniedWrites(`${stderr}\n${JSON.stringify(transcript)}`); if (denied.length) this.onSandboxDenied?.(task, denied); }
     if (piError && !result) throw new Error(piError);
     const final = result || lastText || raw.trim().split("\n").slice(-20).join("\n");
     if (transcript.length === 1) transcript.push({ role: "assistant", content: [{ type: "text", text: final }] });

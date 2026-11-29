@@ -2189,6 +2189,12 @@ export class Work {
       this.boost(i, `已经返工 ${r.total} 次（${parts.join("、")}）`);
     } else if (this.failStreak(i) >= 2) this.boost(i, `连续 ${this.failStreak(i)} 次运行没有跑完`);
   }
+  /** 写入隔离拦下了越界写入：在工作项里留一条记录（哪次运行、想写哪里） */
+  sandboxDenied(task: Task, paths: string[]) {
+    const root = task.parentId ? this.store.getTask(task.rootId) ?? task : task;
+    if (root.issueId == null) return;
+    this.addComment(root.issueId, "system", "system", `🔒 写入隔离拦下了 ${task.agent} 对工作目录之外的写入（运行 ${task.id.slice(0, 8)}）：\n${paths.map((p) => `- \`${p}\``).join("\n")}\n智能体只能修改这个工作项的目录。确实需要写的目录，可以在 设置 → 安全护栏 → 额外允许写入的目录 里加上。`, root.id);
+  }
   sessionStarted(task: Task, id: string) {
     const i = task.issueId != null ? this.getIssue(task.issueId) : undefined;
     if (i?.session?.id === id && !i.session.started) { i.session = { ...i.session, started: true }; this.save(i); }

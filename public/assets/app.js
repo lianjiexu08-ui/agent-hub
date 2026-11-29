@@ -4247,9 +4247,12 @@ function guardSection() {
   const val = h("input", { type: "password", autocomplete: "off", placeholder: "值（只保存在服务端）", style: "max-width:240px" });
   return section("安全护栏", "智能体在服务器上自主执行命令、修改代码并合并 PR，这些规则限定它能做到哪一步。",
     field("执行隔离", h("div", { class: "radio-row" },
-      [["worktree", "独立工作目录", "每个任务在仓库的独立 worktree 中执行，互不干扰，开销小"], ["container", "容器沙箱", "每个任务在一次性容器中执行，文件系统与网络隔离，更安全"]].map(([v, t, d]) =>
-        h("div", { class: "radio-card" + (G.isolation === v ? " sel" : ""), onclick: () => { G.isolation = v; guard.save(); renderSettings(); } }, h("b", {}, t), h("span", {}, d))))),
-    field("网络访问", select([["allowlist", "仅允许访问白名单域名（GitHub、包管理源、测试环境）"], ["open", "不限制"]], G.network, (v) => { G.network = v; guard.save(); }, { style: "max-width:420px" })),
+      [["worktree", "独立工作目录", "每个工作项在仓库的独立 worktree 中执行，互不干扰；但智能体能写本机上任何你有权限的文件"], ["sandbox", "独立工作目录 + 写入限制", "智能体只能修改所属工作项的目录（以及 git 数据、临时目录、工具缓存），其他项目和 Hub 自己的数据不可写。目前只支持 macOS"]].map(([v, t, d]) => {
+        const sel = (G.isolation === "container" ? "sandbox" : G.isolation) === v;
+        return h("div", { class: "radio-card" + (sel ? " sel" : ""), onclick: () => { G.isolation = v; guard.save(); renderSettings(); } }, h("b", {}, t), h("span", {}, d));
+      })), "只限制写入，不限制读取；越界写入被拦下时会在工作项里留记录"),
+    (G.isolation === "sandbox" || G.isolation === "container") ? field("额外允许写入的目录", listEditor(G.writeAllow ?? (G.writeAllow = []), guard.save, "每行一个绝对路径"), "默认已放开：工作项目录、git 数据、临时目录、~/.claude ~/.pi ~/.npm ~/.cache ~/Library/Caches 等工具状态和缓存") : null,
+    field("网络访问", select([["open", "不限制"], ["allowlist", "仅允许访问白名单域名（尚未实现，选了也不生效）"]], G.network === "allowlist" ? "allowlist" : "open", (v) => { G.network = v; guard.save(); }, { style: "max-width:420px" }), "网络白名单还没有实现，目前智能体的网络访问不受限制"),
     field("密钥", h("div", { class: "fields", style: "gap:6px" },
       G.secrets.map((s) => h("div", { class: "row" }, h("code", {}, s.name), h("span", { class: "muted", style: "font-size:12.5px" }, `${s.scope} · ••••••••`),
         h("a", { class: "link", style: "font-size:12.5px;color:var(--failed);margin-left:auto", onclick: () => act("settings.removeSecret", s.name).then(renderSettings).catch(fail) }, "移除"))),

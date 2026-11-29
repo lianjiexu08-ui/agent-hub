@@ -38,7 +38,7 @@ export interface Provider {
   models?: string[];
 }
 export interface ModelEntry { id: string; label: string; modelId: string; providerId: string; enabled: boolean; builtin?: boolean; desc?: string; price?: string; tag?: string; /** 每百万 tokens 的输入价格（美元） */ inputPrice?: number; /** 每百万 tokens 的输出价格（美元） */ outputPrice?: number }
-export interface GuardConfig { isolation: "worktree" | "container"; network: "allowlist" | "open"; protectedBranches: string[]; protectedPaths: string[]; maxDiff: number; requireTests: boolean;
+export interface GuardConfig { /** worktree = 独立工作目录（不限制写入）；sandbox = 独立工作目录 + 只能写所属工作项的目录（macOS 沙箱）。container 是旧值，按 sandbox 处理 */ isolation: "worktree" | "sandbox" | "container"; /** 写入隔离时额外允许写的目录 */ writeAllow?: string[]; network: "allowlist" | "open"; protectedBranches: string[]; protectedPaths: string[]; maxDiff: number; requireTests: boolean;
   /**
    * 资深评审代替人放行：只因「改动超过行数上限」或「涉及这些受保护路径」被拦时，交给 agent 对整个 PR 做一次评审，
    * 结论通过就照常自动合并，否则带着意见交回开发。测试 / CI 不过、涉及其余受保护路径仍然要人。

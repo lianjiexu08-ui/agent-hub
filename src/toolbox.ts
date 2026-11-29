@@ -162,7 +162,7 @@ export function registerToolbox(runtime: Runtime, deps: { work: Work; workspace:
   }, wrap(z.object({ command: z.string().min(1), timeoutMs: z.number().int().min(1000).max(600_000).optional() }), ({ command, timeoutMs }, ctx, dir) => {
     const timeout = timeoutMs ?? 120_000;
     const g = settings.get().guard;
-    if (g.isolation !== "worktree" && g.isolation !== "container") throw new Error("当前执行隔离配置不允许运行命令");
+    if (g.isolation !== "worktree" && g.isolation !== "container" && g.isolation !== "sandbox") throw new Error("当前执行隔离配置不允许运行命令");
     return new Promise<string>((res, rej) => {
       const p = spawn("/bin/bash", ["-lc", command], { cwd: dir, detached: true, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", CI: "1" } });
       let out = "";
