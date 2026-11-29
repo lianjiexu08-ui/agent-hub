@@ -2872,6 +2872,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const cur = this.getIssue(i.id)!;
     cur.precheck = { sha, ok: r.ok, at: now() };
     this.save(cur);
+    // 调用方手里的工作项对象随后还会被保存：一起记上，免得旧对象把结果覆盖掉（合并门禁就沿用不了）
+    i.precheck = cur.precheck;
     this.addComment(i.id, "system", "system", r.ok ? `✅ 本地验证通过（${secs} 秒，提交 ${sha.slice(0, 7)}），开始验收` : `❌ 本地验证未通过（${secs} 秒，提交 ${sha.slice(0, 7)}），不启动验收，退回执行：\n\`\`\`\n${log.slice(-2500)}\n\`\`\``);
     return { ok: r.ok, cmd, log };
   }

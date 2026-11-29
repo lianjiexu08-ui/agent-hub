@@ -52,8 +52,10 @@ test("本地验证不通过：记在工作项上，带回失败输出", async ()
   setDelivery(s, { testCmd: "echo 'FAILED tests/test_a.py::test_x'; exit 1" });
   const v = await s.work.create({ projectId: s.p.id, title: "批量导入", description: DESC, status: "backlog" });
   const sha = gitDir(s, v.key);
-  const r = await s.work["precheck"](s.work.find(v.key));
+  const held = s.work.find(v.key);
+  const r = await s.work["precheck"](held);
   assert.equal(r?.ok, false);
+  assert.equal(held.precheck?.sha, sha, "调用方手里的对象也记上，之后保存不会覆盖");
   assert.match(r!.log, /FAILED tests\/test_a\.py::test_x/);
   assert.deepEqual({ sha: s.work.find(v.key).precheck?.sha, ok: s.work.find(v.key).precheck?.ok }, { sha, ok: false });
   assert.match(log(s, v.key), /❌ 本地验证未通过.*不启动验收/s);
