@@ -1844,8 +1844,12 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     return `你还在「${PHASE_LABEL[i.phase]}」阶段，生命周期没有走完。请继续完成当前阶段，并调用 report_phase(phase="${i.phase}") 汇报结论。`;
   }
   private systemExtra(task: Task, agent: { skills?: string[] }): string {
-    const skills = (agent.skills ?? []).map((id) => this.settings.skill(id)).filter(Boolean) as { id: string; name: string; description: string }[];
-    return skills.length ? `\n\n## 可用技能\n需要时用 load_skill 加载完整指令：\n${skills.map((s) => `- ${s.id}（${s.name}）：${s.description}`).join("\n")}` : "";
+    const all = (agent.skills ?? []).map((id) => this.settings.skill(id)).filter(Boolean) as { id: string; name: string; description: string; instructions: string; always?: boolean }[];
+    // 常驻技能直接给正文：实测只挂目录时，智能体三次里有两次不会去加载
+    const pinned = all.filter((s) => s.always);
+    const rest = all.filter((s) => !s.always);
+    return (pinned.length ? `\n\n## 必须遵守的技能规范\n${pinned.map((s) => `### 技能：${s.name}（${s.id}）\n${s.instructions.replace(/^## .*\n+/, "")}`).join("\n\n")}` : "")
+      + (rest.length ? `\n\n## 可用技能\n需要时用 load_skill 加载完整指令：\n${rest.map((s) => `- ${s.id}（${s.name}）：${s.description}`).join("\n")}` : "");
   }
 
   /** report_phase 的处理：校验顺序、门禁、测试、轮次 */
