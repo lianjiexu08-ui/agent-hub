@@ -1161,6 +1161,17 @@ export class Work {
     this.learning.add(job);
     void job.finally(() => this.learning.delete(job));
   }
+  /**
+   * 智能体取消工作项：只用于收拾重复或已不需要的单。只能取消自己建的单（负责人可以取消本项目任何一张），
+   * 且必须还没开工（待规划 / 待办、没有在跑、没有 PR），并写明原因。
+   */
+  private checkAgentCancel(i: Issue, actor: string, reason?: string) {
+    const lead = this.leadOf(i)?.agent;
+    if (i.createdBy !== actor && lead !== actor) throw new WorkError(`只能取消自己建的工作项（${this.key(i)} 由 ${i.createdBy ?? "人"} 创建）；需要取消请留言说明，交给负责人或人处理`);
+    if (!["backlog", "todo"].includes(i.status) || this.activeRun(i.id) || i.pr) throw new WorkError(`${this.key(i)} 已经开工，不能由智能体取消；请留言说明，交给人处理`);
+    if (!reason?.trim()) throw new WorkError("取消工作项需要写明原因（reason），比如「与 S2T-52 重复」");
+  }
+
   private leadOf(i: Issue): Lead | null { const l = this.proj(i.projectId)?.lead; return l && l.mode !== "off" ? l : null; }
 
   /** 负责人巡检：分诊 bug；持续迭代模式下提出改进项 */
@@ -1209,7 +1220,7 @@ export class Work {
         const prevTask = prev?.taskId ? this.store.getTask(prev.taskId) : null;
         if (prevTask && !TERMINAL.has(prevTask.status)) continue;
         if (prev && (Date.now() - Date.parse(prev.at) < this.patrolGapMs || prev.sig === sig)) continue;
-        const patrolTask = this.runtime.submit(L.agent, `你是项目「${p.name}」的负责人，正在做例行巡检。\n\n未完成的工作项：\n${open || "（无）"}\n\n如果发现明确、有价值且不与现有工作项重复的改进点，用 create_issue 提出至多 1 个（写清验收标准，指派给合适的智能体并设为 todo）；没有就直接回复「无需新增」。`, { source: "issue" });
+        const patrolTask = this.runtime.submit(L.agent, `你是项目「${p.name}」的负责人，正在做例行巡检。\n\n未完成的工作项：\n${open || "（无）"}\n\n如果发现明确、有价值且不与现有工作项重复的改进点，用 create_issue 提出至多 1 个（写清验收标准，指派给合适的智能体并设为 todo）；没有就直接回复「无需新增」。另外，未完成列表里如果有明确与其他工作项重复、或已经不再需要的待规划 / 待办单，用 update_issue 设为 canceled 并在 reason 里写明原因（比如「与 S2T-52 重复」）。`, { source: "issue" });
         p.lead.patrol = { at: now(), sig, taskId: patrolTask.id };
         this.leadLog(p, "持续迭代：开始例行巡检");
       }
@@ -1285,10 +1296,11 @@ export class Work {
     return this.view(this.getIssue(i.id)!);
   }
 
-  async update(ref: string | number, patch: { title?: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; dependsOn?: (string | number)[] }, actor = ME) {
+  async update(ref: string | number, patch: { title?: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; dependsOn?: (string | number)[]; reason?: string }, actor = ME) {
     const i = this.find(ref);
     const before = { ...i };
-    if (actor !== ME && patch.status && !["backlog", "todo", "in_progress", "in_review"].includes(patch.status)) throw new WorkError("智能体不能把状态设为完成或取消，最多推进到 in_review，由人验收");
+    if (actor !== ME && patch.status === "canceled") this.checkAgentCancel(i, actor, patch.reason);
+    else if (actor !== ME && patch.status && !["backlog", "todo", "in_progress", "in_review"].includes(patch.status)) throw new WorkError("智能体不能把状态设为完成，最多推进到 in_review，由人验收");
     if (patch.title !== undefined) i.title = patch.title;
     if (patch.description !== undefined) i.description = patch.description;
     if (patch.status !== undefined) i.status = patch.status;
@@ -1307,7 +1319,7 @@ export class Work {
     this.save(i);
     // 状态或优先级变了就同步到远端；没变时不发请求
     const remote = i.status !== before.status || i.priority !== before.priority ? await this.syncStatusRemote(i) : [];
-    if (ch.length) this.addComment(i.id, "system", "system", `${actor} 修改了${ch.join("，")}${remote.length ? `；${remote.join("；")}` : ""}`);
+    if (ch.length) this.addComment(i.id, "system", "system", `${actor} 修改了${ch.join("，")}${i.status === "canceled" && patch.reason ? `（原因：${patch.reason}）` : ""}${remote.length ? `；${remote.join("；")}` : ""}`);
     // 把执行中的工作项挪出「进行中」= 停止当前运行
     const ar = this.activeRun(i.id);
     if (ar && before.status === "in_progress" && i.status !== "in_progress") this.runtime.cancel(ar.id);
@@ -2765,9 +2777,9 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     }));
     this.runtime.addTool({
       name: "update_issue",
-      description: "更新工作项的标题、描述、状态（最多到 in_review）、负责人、优先级或标签。",
-      input_schema: { type: "object", properties: { issue: ref, title: { type: "string" }, description: { type: "string" }, status: { type: "string", enum: ["backlog", "todo", "in_progress", "in_review"] }, assignee: { type: "string" }, priority: { type: "integer" }, labels: { type: "array", items: { type: "string" } }, depends_on: { type: "array", items: { type: "string" }, description: "依赖的工作项编号；传空数组表示移除全部依赖" } }, required: ["issue"], additionalProperties: false },
-    }, wrap(z.object({ issue: z.string(), title: z.string().optional(), description: z.string().optional(), status: z.string().optional(), assignee: z.string().optional(), priority: z.number().int().optional(), labels: z.array(z.string()).optional(), depends_on: z.array(z.string()).optional() }), async ({ issue, depends_on, ...patch }, _t, agent) => `已更新 ${(await this.update(issue, { ...patch, ...(depends_on ? { dependsOn: depends_on } : {}) }, agent)).key}`));
+      description: "更新工作项的标题、描述、状态（最多到 in_review）、负责人、优先级或标签。发现自己建的单重复或已不需要、且还没开工时，可以设为 canceled 并在 reason 里写明原因（负责人可以取消本项目任何一张没开工的单）。",
+      input_schema: { type: "object", properties: { issue: ref, title: { type: "string" }, description: { type: "string" }, status: { type: "string", enum: ["backlog", "todo", "in_progress", "in_review", "canceled"] }, reason: { type: "string", description: "设为 canceled 时必填：为什么取消，比如「与 S2T-52 重复」" }, assignee: { type: "string" }, priority: { type: "integer" }, labels: { type: "array", items: { type: "string" } }, depends_on: { type: "array", items: { type: "string" }, description: "依赖的工作项编号；传空数组表示移除全部依赖" } }, required: ["issue"], additionalProperties: false },
+    }, wrap(z.object({ issue: z.string(), title: z.string().optional(), description: z.string().optional(), status: z.string().optional(), reason: z.string().optional(), assignee: z.string().optional(), priority: z.number().int().optional(), labels: z.array(z.string()).optional(), depends_on: z.array(z.string()).optional() }), async ({ issue, depends_on, ...patch }, _t, agent) => `已更新 ${(await this.update(issue, { ...patch, ...(depends_on ? { dependsOn: depends_on } : {}) }, agent)).key}`));
     this.runtime.addTool({
       name: "comment_issue",
       description: "在工作项下发表评论，用于记录进展、提问或交接。",
