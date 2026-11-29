@@ -163,6 +163,13 @@ export class Automation {
       // 只超时、心跳正常 = 还在干活，只是慢：只提醒和上报，不重启 / 改派（会打断正在写的代码）；
       // 两步之间至少隔半个时限，走完一遍就不再重复。没有心跳才是真卡住，走完整的处理链
       const alive = !noBeat;
+      // 活着但在理解 / 计划阶段拖到两倍时限：多半是模型在原地打转，换强模型从这个阶段重来（每张单只做一次）
+      if (alive && overSla && (x.phase === "understand" || x.phase === "plan") && x.phaseMin >= sla * 2 && x.canBoost) {
+        await this.work.sentinelAct(x.key, "boost", { minutes: Math.round(x.phaseMin) });
+        this.addLog("upgrade", `${x.key} 「${x.phase}」已 ${Math.round(x.phaseMin)} 分钟（时限 ${sla} 分钟）→ 换用升级模型重来`, x.key);
+        acted++;
+        continue;
+      }
       let chain = noBeat && st.level === 0 ? ["restart", ...R.phaseTimeout.chain.filter((a) => a !== "restart" && a !== "nudge")] : R.phaseTimeout.chain;
       if (alive) {
         chain = chain.filter((a) => a === "nudge" || a === "escalate");
@@ -194,7 +201,8 @@ export class Automation {
       this.retried.add(i.lastRun!.id);
       const tries = i.runs;
       // 按最近连续失败次数限流（见 Work.failStreak）；以前用总运行次数，跑过几轮的工作项就再也不会被重试
-      if (/需求|预算|轮仍未通过/.test(i.lastRun!.error ?? "") || (i.failStreak ?? tries) > R.retryFailed.times) continue;
+      // 重试次数用完：还能升级模型的再给一次机会（startRun 里会按「连续没跑完」升级），升级过的就交给人
+      if (/需求|预算|轮仍未通过/.test(i.lastRun!.error ?? "") || ((i.failStreak ?? tries) > R.retryFailed.times && !i.canBoost)) continue;
       if (await this.work.retryFailed(i.key)) { this.addLog("retry", `${i.key} 运行失败（${(i.lastRun!.error ?? "").slice(0, 40)}），自动重试`, i.key); acted++; }
     }
     // 因预算熔断暂停的工作项：跨天额度重置、或预算被调高后自动继续

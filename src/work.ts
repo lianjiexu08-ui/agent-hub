@@ -11,7 +11,7 @@
 import { z } from "zod";
 import type { Store } from "./db.ts";
 import type { Runtime } from "./runtime.ts";
-import type { HubEvent, Task } from "./types.ts";
+import type { Agent, HubEvent, Task } from "./types.ts";
 import { assessRequirement } from "./quality.ts";
 import { byPriority, priorityRank } from "./priority.ts";
 import { pickDevRole } from "./roles.ts";
@@ -85,7 +85,12 @@ export interface Issue {
   waitingDeps?: boolean;
   /** 因「空闲时重启」被挂起，重启后自动开始 */
   waitingRestart?: boolean;
+  /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
+  boost?: { at: string; reason: string; to: string } | null;
 }
+/** 运行实际用的模型，给人看的写法；老数据没记返回 null */
+export const modelLabel = (t: { runtime?: string | null; model?: string | null }): string | null =>
+  t.runtime == null ? null : t.model ? t.model : t.runtime === "builtin" ? "内置" : `${t.runtime} 默认`;
 export interface Comment { id: number; issueId: number; author: string; kind: "user" | "agent" | "lead" | "system"; body: string; runId: string | null; createdAt: string }
 export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
 export interface LinearBinding {
@@ -262,6 +267,7 @@ export class Work {
         const [rt, model] = key.split("|");
         this.notify.push("budget", `模型 ${model || rt} 无法使用，需要你处理`, `${rt}${model ? ` ${model}` : ""} 报错：${reason.slice(0, 200)}。看起来是密钥失效、未登录或余额不足，请重新配置。在 ${new Date(until).toLocaleTimeString()} 之前，用到它的智能体会自动改用兜底链里的其他模型。`, null);
       },
+      agentFor: (task, agent) => this.agentFor(task, agent),
       fallback: (task, from, to, reason) => {
         const root = task.parentId ? this.store.getTask(task.rootId) ?? task : task;
         const i = root.issueId != null ? this.getIssue(root.issueId) : null;
@@ -351,6 +357,8 @@ export class Work {
       pr: i.pr && p?.repo && !i.pr.local ? { ...i.pr, url: `https://github.com/${p.repo.fullName}/pull/${i.pr.number}` } : i.pr,
       comments: this.comments(i.id).filter((c) => c.kind !== "system").length,
       runs: runs.length, activeRuns: runs.filter((r) => !TERMINAL.has(r.status)).length, failStreak: this.failStreak(i, runs),
+      /** 这张单的运行实际用过哪些模型；canBoost：还能按质量信号升级一次 */
+      models: [...new Set(runs.map(modelLabel).filter(Boolean))], canBoost: this.canBoost(i),
       /** 上次运行因额度用完失败：预计恢复时间（之后哨兵自动续跑） */
       quotaUntil: last?.status === "failed" && i.status === "todo" ? quotaReset(last.error, new Date(last.updatedAt))?.toISOString() ?? null : null,
       /** 运行已提交但还在等并发槽位 */
@@ -1725,8 +1733,9 @@ export class Work {
       }
     }
     const cur0 = this.getIssue(i.id) ?? i;
+    this.maybeBoost(cur0);
     const prev = this.runsOf(i.id).at(-1);
-    const rt = this.rtOf(i.assignee!);
+    const rt = this.rtOf(i.assignee!, cur0);
     const same = resume && cur0.session && cur0.session.agent === i.assignee && cur0.session.cycle === i.cycle && (!cur0.session.rt || cur0.session.rt === rt);
     cur0.session = same ? { ...cur0.session!, prevTask: prev?.id ?? null, rt } : { id: randomUUID(), agent: i.assignee!, cycle: i.cycle, started: false, prevTask: null, rt };
     const continuing = !!same && (cur0.session.started || this.builtinHasHistory(cur0.session.prevTask));
@@ -1780,13 +1789,55 @@ export class Work {
   sessionFor(task: Task): { id: string; resume: boolean } | null {
     if (task.issueId == null || task.parentId !== null || task.source !== "issue") return null;
     const s = this.getIssue(task.issueId)?.session;
-    if (!s || s.agent !== task.agent || (s.rt && s.rt !== this.rtOf(task.agent))) return null;
+    if (!s || s.agent !== task.agent || (s.rt && s.rt !== this.rtOf(task.agent, this.getIssue(task.issueId)))) return null;
     return { id: s.id, resume: s.started };
   }
   /** 智能体当前的底座与模型（用来判断旧会话还能不能接上） */
-  private rtOf(agent: string): string {
+  private rtOf(agent: string, i?: Issue): string {
     const a = this.store.getAgent(agent);
-    return a ? `${a.runtime ?? ""} ${a.cliModel ?? ""}`.trim() : "";
+    const b = i?.boost ? this.boostTarget(agent) : null;
+    return b ? `${b.runtime} ${b.model}`.trim() : a ? `${a.runtime ?? ""} ${a.cliModel ?? ""}`.trim() : "";
+  }
+
+  // ---------- 按质量信号升级模型 ----------
+  /** 升级后用的底座和模型；没开、底座没配置、或智能体本来就在用它时返回 null */
+  private boostTarget(agent: string | null | undefined): { runtime: string; model: string } | null {
+    const S = this.settings.get(), E = S.escalation, a = agent ? this.store.getAgent(agent) : null;
+    if (!a || !E?.on || !E.runtime || !S.runtimes[E.runtime]?.template) return null;
+    if ((a.runtime ?? "builtin") === E.runtime && (a.cliModel ?? "") === (E.model ?? "")) return null;
+    return { runtime: E.runtime, model: E.model ?? "" };
+  }
+  /** 运行开始时：已升级的工作项，负责它的智能体换用升级模型（只换底座和模型，角色、提示词、技能不变） */
+  private agentFor(task: Task, agent: Agent): Agent | null {
+    if (task.issueId == null || task.parentId !== null || task.source !== "issue") return null;
+    if (!this.getIssue(task.issueId)?.boost) return null;
+    const b = this.boostTarget(agent.name);
+    return b ? { ...agent, runtime: b.runtime, cliModel: b.model } : null;
+  }
+  /** 测试 / 评审未通过、CI 修复、资深评审退回，合计返工了几次 */
+  private reworks(i: Issue) {
+    const tests = i.phases.filter((r) => r.result === "fail" && (r.phase === "test" || r.phase === "review")).length;
+    return { tests, ci: i.ciFixes ?? 0, senior: i.seniorReviews ?? 0, total: tests + (i.ciFixes ?? 0) + (i.seniorReviews ?? 0) };
+  }
+  /** 还能不能升级（没升级过，且设置里有可用的升级模型） */
+  canBoost(i: Issue) { return !i.boost && !!this.boostTarget(i.assignee); }
+  /** 标记升级并留言；调用方负责保存。返回是否真的升级了 */
+  private boost(i: Issue, reason: string): boolean {
+    const b = this.boostTarget(i.assignee);
+    if (i.boost || !b) return false;
+    const to = `${b.runtime}${b.model ? ` ${b.model}` : ""}`;
+    i.boost = { at: now(), reason, to };
+    this.addComment(i.id, "system", "system", `⬆ ${reason}，这张单之后改由 ${to} 接手（仍是 ${i.assignee} 的角色和技能，只换模型）`);
+    return true;
+  }
+  /** 每次开始运行前看一眼质量信号：返工次数到了、或连续没跑完，就升级 */
+  private maybeBoost(i: Issue) {
+    if (!this.canBoost(i)) return;
+    const r = this.reworks(i), need = Math.max(1, this.settings.get().escalation.reworks || 2);
+    if (r.total >= need) {
+      const parts = [r.tests ? `测试 / 评审未通过 ${r.tests} 次` : "", r.ci ? `CI 修复 ${r.ci} 次` : "", r.senior ? `资深评审退回 ${r.senior} 次` : ""].filter(Boolean);
+      this.boost(i, `已经返工 ${r.total} 次（${parts.join("、")}）`);
+    } else if (this.failStreak(i) >= 2) this.boost(i, `连续 ${this.failStreak(i)} 次运行没有跑完`);
   }
   sessionStarted(task: Task, id: string) {
     const i = task.issueId != null ? this.getIssue(task.issueId) : undefined;
@@ -2698,7 +2749,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       const mins = (iso: string) => (Date.now() - new Date(iso).getTime()) / 60000;
       const lastChild = this.store.listTasks({ rootId: t.id, limit: 1 })[0];
       const beat = [t.updatedAt, lastChild?.updatedAt].filter(Boolean).sort().at(-1)!;
-      return { key: this.key(i), title: i.title, projectId: i.projectId, agent: t.agent, phase: rec?.phase ?? null, phaseMin: rec ? mins(rec.startedAt) : 0, idleMin: mins(beat), blocked: !!i.blocked, blockedMin: i.blocked ? mins(i.phases.findLast((p) => p.result === "blocked")?.startedAt ?? t.createdAt) : 0, testing: rec?.phase === "test" };
+      return { key: this.key(i), title: i.title, projectId: i.projectId, agent: t.agent, phase: rec?.phase ?? null, phaseMin: rec ? mins(rec.startedAt) : 0, idleMin: mins(beat), blocked: !!i.blocked, blockedMin: i.blocked ? mins(i.phases.findLast((p) => p.result === "blocked")?.startedAt ?? t.createdAt) : 0, testing: rec?.phase === "test", canBoost: this.canBoost(i) };
     }).filter(Boolean);
   }
   async sentinelAct(ref: string, action: string, extra: { minutes?: number; to?: string; alive?: boolean } = {}) {
@@ -2724,6 +2775,18 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       this.save(again);
       await this.startRun(again, "哨兵", { resume: true });
     }
+    // 还在活动但在理解 / 计划阶段拖了太久：换强模型从这个阶段重来（这两个阶段还没写代码，打断的代价小）
+    if (action === "boost" && run && this.boost(i, `「${label}」阶段已经 ${extra.minutes} 分钟还没有结论`)) {
+      this.save(i);
+      this.runtime.cancel(run.id);
+      await new Promise((r) => setTimeout(r, 50));
+      const again = this.getIssue(i.id)!;
+      again.boost = i.boost;
+      const last = again.phases.at(-1);
+      if (last) this.enterPhase(again, last.phase);
+      this.save(again);
+      await this.startRun(again, "哨兵", { resume: true });
+    }
     if (action === "escalate") {
       this.leadLog(p, `哨兵上报：${this.key(i)} 在「${label}」阶段卡住，已接手处理`);
       this.addComment(i.id, p.lead.agent, "lead", "收到哨兵上报，我来跟进这个工作项。");
@@ -2744,7 +2807,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     return this.store.listTasks({ limit: 5000 }).map((t) => {
       const root = t.parentId ? this.store.getTask(t.rootId) : t;
       const i = root?.issueId != null ? this.getIssue(root.issueId) : undefined;
-      return { key: i ? this.key(i) : null, projectId: i?.projectId ?? null, agent: t.agent, cost: t.cost, startedAt: t.createdAt };
+      return { key: i ? this.key(i) : null, projectId: i?.projectId ?? null, agent: t.agent, cost: t.cost, startedAt: t.createdAt, model: modelLabel(t), status: t.status, sub: !!t.parentId };
     });
   }
 

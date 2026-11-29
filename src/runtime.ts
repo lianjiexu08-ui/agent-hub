@@ -40,6 +40,8 @@ export interface RuntimeHooks {
   systemExtra?(task: Task, agent: Agent): string;
   /** 某个底座 + 模型被判为暂时用不了（until 之前避开）；鉴权类问题要人处理 */
   modelDown?(key: string, reason: string, until: number): void;
+  /** 这次运行换一套底座 / 模型来跑（例如返工多次后升级到更强的模型）；返回 null 表示照智能体自己的配置 */
+  agentFor?(task: Task, agent: Agent): Agent | null;
   /** CLI 底座兜底换了模型（from → to），reason 是原来那个的报错 */
   fallback?(task: Task, from: string, to: string, reason: string): void;
 }
@@ -328,8 +330,9 @@ export class Runtime {
   private async execute(id: string) {
     const task = this.store.getTask(id);
     if (!task || task.status !== "pending") return;
-    const agent = this.store.getAgent(task.agent);
-    if (!agent) return this.finish(id, { status: "failed", error: `agent ${task.agent} was deleted` });
+    const base = this.store.getAgent(task.agent);
+    if (!base) return this.finish(id, { status: "failed", error: `agent ${task.agent} was deleted` });
+    const agent = this.hooks.agentFor?.(task, base) ?? base;
 
     const controller = new AbortController();
     this.controllers.set(id, controller);
@@ -352,7 +355,7 @@ export class Runtime {
         reacquire: async () => { if (!releaseCli) releaseCli = await cli.acquire!(eff.runtime, 1, controller.signal, eff.cliModel); },
       });
     }
-    this.emitTask(this.store.updateTask(id, { status: "running" }));
+    this.emitTask(this.store.updateTask(id, { status: "running", runtime: viaCli ? eff.runtime : "builtin", model: viaCli ? eff.cliModel ?? "" : agent.model }));
 
     const system = this.systemFor(agent) + (this.hooks.systemExtra?.(task, agent) ?? "");
     let inputTokens = 0;
@@ -396,6 +399,7 @@ export class Runtime {
             releaseCli?.(); releaseCli = null;
             const from = `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`;
             eff = next;
+            this.store.updateTask(id, { runtime: eff.runtime, model: eff.cliModel ?? "" });
             this.hooks.fallback?.(this.store.getTask(id)!, from, `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`, msg);
             releaseCli = await this.cli.acquire?.(eff.runtime, 1, controller.signal, eff.cliModel) ?? null;
             if (controller.signal.aborted) return;

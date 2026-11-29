@@ -99,6 +99,14 @@ export class Store {
     const cols = this.db.prepare(`PRAGMA table_info(tasks)`).all() as { name: string }[];
     if (!cols.some((c) => c.name === "issue_id")) this.db.exec(`ALTER TABLE tasks ADD COLUMN issue_id INTEGER`);
     if (!cols.some((c) => c.name === "priority")) this.db.exec(`ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`);
+    // 每次运行实际用的底座和模型（兜底、升级后可能与智能体配置不同）
+    if (!cols.some((c) => c.name === "runtime")) this.db.exec(`ALTER TABLE tasks ADD COLUMN runtime TEXT`);
+    if (!cols.some((c) => c.name === "model")) {
+      this.db.exec(`ALTER TABLE tasks ADD COLUMN model TEXT`);
+      // 老数据：从上下文回执里补（回执一直记着每次运行的底座和模型）
+      this.db.exec(`UPDATE tasks SET runtime = (SELECT json_extract(d.data, '$.runtime') FROM docs d WHERE d.col = 'receipts' AND d.id = tasks.id),
+        model = (SELECT replace(json_extract(d.data, '$.model'), '（CLI 默认）', '') FROM docs d WHERE d.col = 'receipts' AND d.id = tasks.id) WHERE runtime IS NULL`);
+    }
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_issue ON tasks(issue_id)`);
   }
 
@@ -185,7 +193,7 @@ export class Store {
   }
 
   // ---------- tasks ----------
-  insertTask(t: Omit<Task, "createdAt" | "updatedAt" | "turns" | "inputTokens" | "outputTokens" | "cost">): Task {
+  insertTask(t: Omit<Task, "createdAt" | "updatedAt" | "turns" | "inputTokens" | "outputTokens" | "cost" | "runtime" | "model">): Task {
     const ts = now();
     this.db
       .prepare(
@@ -198,7 +206,7 @@ export class Store {
 
   updateTask(
     id: string,
-    patch: Partial<Pick<Task, "status" | "result" | "error" | "turns" | "inputTokens" | "outputTokens" | "cost">>,
+    patch: Partial<Pick<Task, "status" | "result" | "error" | "turns" | "inputTokens" | "outputTokens" | "cost" | "runtime" | "model">>,
   ): Task {
     const cols: Record<string, string> = {
       status: "status",
@@ -208,6 +216,8 @@ export class Store {
       inputTokens: "input_tokens",
       outputTokens: "output_tokens",
       cost: "cost",
+      runtime: "runtime",
+      model: "model",
     };
     const sets: string[] = [];
     const vals: (string | number | null)[] = [];
@@ -452,6 +462,8 @@ function rowToTask(r: any): Task {
     inputTokens: r.input_tokens,
     outputTokens: r.output_tokens,
     cost: r.cost ?? 0,
+    runtime: r.runtime ?? null,
+    model: r.model ?? null,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };

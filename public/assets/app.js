@@ -1900,7 +1900,7 @@ const settings = {
   patch(p = {}) {
     Object.assign(S.settings, p);
     const x = S.settings;
-    return act("settings.patch", { defaultModel: x.defaultModel, defaultEffort: x.defaultEffort, models: x.models, runtimes: x.runtimes, budget: x.budget, guard: x.guard, notify: x.notify, qa: x.qa, concurrency: x.concurrency, fallback: x.fallback }).catch(fail);
+    return act("settings.patch", { defaultModel: x.defaultModel, defaultEffort: x.defaultEffort, models: x.models, runtimes: x.runtimes, budget: x.budget, guard: x.guard, notify: x.notify, qa: x.qa, concurrency: x.concurrency, fallback: x.fallback, escalation: x.escalation }).catch(fail);
   },
   verifyProvider: (id, f) => act("settings.verifyProvider", id ?? null, f),
   removeProvider: (id) => act("settings.removeProvider", id),
@@ -3835,10 +3835,35 @@ function runtimesSection(customService) {
       h("span", { class: "muted", style: "font-size:12.5px" }, "已安装的直接可用；智能体选用哪个底座，就用哪个底座的模型")),
     h("div", {}, RUNTIME_DEFS.map(card)),
     fallbackBlock(),
+    escalationBlock(),
     h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin:16px 0 6px" },
       h("b", { style: "font-size:13px" }, "自定义模型服务"),
       h("span", { class: "muted", style: "font-size:12.5px" }, "没有可用底座、或想用别的服务商时在这里配置；内置运行底座的智能体使用这里的模型")),
     customService);
+}
+
+/** 按质量信号升级到强模型 */
+function escalationBlock() {
+  const S = settings.get();
+  S.escalation ??= { on: true, runtime: "claude-code", model: "", reworks: 2 };
+  const E = S.escalation;
+  const target = h("input", { style: "max-width:320px;font-family:var(--mono, monospace);font-size:12.5px", placeholder: "底座 模型，如 claude-code opus（模型留空 = 该 CLI 默认）" });
+  target.value = `${E.runtime} ${E.model ?? ""}`.trim();
+  target.onchange = () => {
+    const [runtime, ...m] = target.value.trim().split(/\s+/);
+    if (!runtime || !S.runtimes?.[runtime]) return toast(`没有这个运行底座：${runtime || "（空）"}`, "err");
+    E.runtime = runtime; E.model = m.join(" ");
+    settings.patch(); toast("升级模型已保存", "ok");
+  };
+  const n = h("input", { type: "number", min: 1, max: 10, style: "width:70px", onchange: (e) => { E.reworks = Math.max(1, Number(e.target.value) || 2); settings.patch(); } });
+  n.value = E.reworks ?? 2;
+  return h("div", { style: "margin:16px 0 6px" },
+    h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px" },
+      h("b", { style: "font-size:13px" }, "难啃的单升级到强模型"),
+      h("span", { class: "muted", style: "font-size:12.5px" }, "平时用智能体自己配置的模型；工作项出现质量信号后，这张单之后的运行改用下面的模型，角色、提示词和技能不变，并在工作项里留言")),
+    h("div", { class: "checks" }, checkboxP(E.on, (on) => { E.on = on; settings.patch(); }, "开启升级", "关闭后一直用智能体自己的模型，返工次数用完交给人")),
+    field("升级到", target, "本来就在用这个底座和模型的智能体不受影响"),
+    field("返工几次后升级", h("div", { class: "row" }, n, h("span", { class: "muted", style: "font-size:12.5px" }, "次（测试 / 评审未通过、CI 修复、资深评审退回合计）")), "另外两种情况也会升级：连续 2 次运行没有跑完；在需求理解或计划阶段拖到两倍时限还没有结论"));
 }
 
 /** 兜底换模型 + 按厂商限并发（CLI 底座） */
@@ -4024,7 +4049,7 @@ function jobsView(A) {
     }))))];
 }
 function logView(A) {
-  const K = { nudge: "提醒", restart: "重启", reassign: "改派", escalate: "上报", boost: "提速", retry: "重试", remind: "提醒你", job: "定时" };
+  const K = { nudge: "提醒", restart: "重启", reassign: "改派", escalate: "上报", boost: "提速", upgrade: "升级模型", retry: "重试", remind: "提醒你", job: "定时" };
   return h("div", { class: "panel-box" }, A.log.length ? A.log.slice(0, 100).map((l) => h("div", { class: "feed-row" + (["reassign", "escalate"].includes(l.kind) ? " fail" : ""), onclick: () => { if (l.key) location.hash = "#issue=" + l.key; } },
     h("span", { class: "tag" }, K[l.kind] ?? l.kind), h("span", { class: "b", title: l.text }, l.text), h("span", { class: "time" }, ago(l.at))))
     : h("div", { class: "empty" }, "还没有记录"));
@@ -4240,6 +4265,7 @@ async function renderInsights() {
     const avg = (arr, f) => (arr.length ? arr.reduce((s, x) => s + f(x), 0) / arr.length : 0);
     const fails = all.flatMap((i) => i.phases.filter((p) => p.result === "fail").map((p) => ({ i, p })));
     const agents = [...new Set(fin.map((i) => i.assignee).filter(Boolean))].map((a) => { const its = fin.filter((i) => i.assignee === a); return { a, n: its.length, first: its.filter(clean).length, cyc: avg(its, (i) => i.cycle), cost: avg(its, (i) => i.cost) }; }).sort((x, y) => y.n - x.n);
+    const models = [...new Set(fin.flatMap((i) => i.models ?? []))].map((m) => { const its = fin.filter((i) => (i.models ?? []).includes(m)); return { m, n: its.length, first: its.filter(clean).length, cyc: avg(its, (i) => i.cycle), cost: avg(its, (i) => i.cost), boosted: its.filter((i) => i.boost).length }; }).sort((x, y) => y.n - x.n);
     const buckets = [["低于 60", (s) => s < 60], ["60 – 79", (s) => s >= 60 && s < 80], ["80 以上", (s) => s >= 80]].map(([label, f]) => { const its = fin.filter((i) => f(assessRequirement(i).score)); return { label, n: its.length, first: its.filter(clean).length, cyc: avg(its, (i) => i.cycle) }; });
     body = [
       h("div", { class: "tiles" },
@@ -4252,6 +4278,8 @@ async function renderInsights() {
           table(["需求评分", "工作项", "一次通过率", "平均轮数"], buckets.map((b) => row([b.label, b.n, h("span", { class: "row", style: "gap:8px" }, bar(b.n ? b.first / b.n : 0, "var(--completed)"), pct(b.first, b.n)), b.n ? b.cyc.toFixed(1) : "—"])))),
         h("div", { class: "center-block" }, h("div", { class: "bh" }, "智能体表现"),
           table(["智能体", "交付", "一次通过率", "平均轮数", "平均花费"], agents.map((x) => row([h("span", { class: "who" }, avatar(x.a), x.a), x.n, h("span", { class: "row", style: "gap:8px" }, bar(x.first / x.n, "var(--completed)"), pct(x.first, x.n)), x.cyc.toFixed(1), usd(x.cost)]))))),
+      h("div", { class: "center-block" }, h("div", { class: "bh" }, "模型表现", h("span", { class: "muted" }, "按工作项实际用过的模型统计；一张单用过多个模型（兜底、升级）时每个都计入")),
+        table(["模型", "交付", "一次通过率", "平均轮数", "平均花费", "升级过"], models.map((x) => row([x.m, x.n, h("span", { class: "row", style: "gap:8px" }, bar(x.first / x.n, "var(--completed)"), pct(x.first, x.n)), x.cyc.toFixed(1), usd(x.cost), x.boosted || "—"])))),
       h("div", { class: "center-block" }, h("div", { class: "bh" }, "复盘：未通过的原因", h("span", { class: "muted" }, "评审未通过的原因会自动沉淀到项目知识")),
         table(["工作项", "阶段", "原因", "轮次"], fails.slice(-12).reverse().map(({ i, p }) => row([h("span", {}, h("span", { class: "ikey" }, i.key), " ", i.title), phaseLabel(p.phase), h("span", { class: "err-text" }, p.note), `第 ${p.cycle} 轮`], i.key)))),
     ];
@@ -4261,6 +4289,7 @@ async function renderInsights() {
     const total = sum(costs);
     const byProj = issuesApi.projects().map((p) => ({ p, v: sum(costs.filter((c) => c.projectId === p.id)), cap: budget.db.perProject[p.id] ?? 0, today: budget.spent(p.id) }));
     const byAgent = [...new Set(costs.map((c) => c.agent))].map((a) => ({ a, v: sum(costs.filter((c) => c.agent === a)), n: costs.filter((c) => c.agent === a).length })).sort((x, y) => y.v - x.v);
+    const byModel = [...new Set(costs.map((c) => c.model ?? "未记录"))].map((m) => { const cs = costs.filter((c) => (c.model ?? "未记录") === m); return { m, v: sum(cs), n: cs.length, failed: cs.filter((c) => c.status === "failed").length }; }).sort((x, y) => y.v - x.v);
     const top = all.slice().sort((a, b) => b.cost - a.cost).slice(0, 8);
     const today = budget.spent();
     body = [
@@ -4274,6 +4303,8 @@ async function renderInsights() {
           table(["项目", "累计", "今日 / 预算"], byProj.map((x) => row([x.p.name, usd(x.v), h("span", { class: "row", style: "gap:8px" }, bar(x.cap ? x.today / x.cap : 0, x.cap && x.today / x.cap > 0.85 ? "var(--failed)" : "var(--accent)"), `${usd(x.today)}${x.cap ? ` / ${usd(x.cap)}` : ""}`)])))),
         h("div", { class: "center-block" }, h("div", { class: "bh" }, "按智能体"),
           table(["智能体", "运行次数", "花费", "占比"], byAgent.map((x) => row([h("span", { class: "who" }, avatar(x.a), x.a), x.n, usd(x.v), h("span", { class: "row", style: "gap:8px" }, bar(total ? x.v / total : 0), pct(x.v, total))]))))),
+      h("div", { class: "center-block" }, h("div", { class: "bh" }, "按模型", h("span", { class: "muted" }, "每次运行实际用的模型（含兜底和升级后的）")),
+        table(["模型", "运行次数", "失败", "花费", "平均每次", "占比"], byModel.map((x) => row([x.m, x.n, x.failed ? `${x.failed}（${pct(x.failed, x.n)}）` : "0", usd(x.v), usd(x.n ? x.v / x.n : 0), h("span", { class: "row", style: "gap:8px" }, bar(total ? x.v / total : 0), pct(x.v, total))])))),
       h("div", { class: "center-block" }, h("div", { class: "bh" }, "花费最高的工作项"),
         table(["工作项", "状态", "轮次", "运行", "花费"], top.filter((i) => i.cost > 0).map((i) => row([h("span", {}, h("span", { class: "ikey" }, i.key), " ", i.title), statusOf(i.status).label, i.cycle || "—", i.runs, usd(i.cost)], i.key)))),
     ];
