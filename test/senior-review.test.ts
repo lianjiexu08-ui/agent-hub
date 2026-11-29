@@ -5,6 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { mkdirSync } from "node:fs";
 import { Store } from "../src/db.ts";
 import { Runtime } from "../src/runtime.ts";
 import { Settings } from "../src/settings.ts";
@@ -16,7 +17,7 @@ import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
 
-async function scenario(verdict: string | null | string[], files = ["backend/app/x.py"], opt: { preset?: Record<string, unknown>; conflict?: boolean; dirty?: boolean; accept?: "human" | "lead"; reReview?: boolean; infra?: boolean } = {}) {
+async function scenario(verdict: string | null | string[], files = ["backend/app/x.py"], opt: { preset?: Record<string, unknown>; conflict?: boolean; dirty?: boolean; accept?: "human" | "lead"; reReview?: boolean; infra?: boolean; dv?: Record<string, unknown> } = {}) {
   const merged: number[] = [];
   const srv = createServer((req, res) => {
     const send = (d: unknown, code = 200) => { res.statusCode = code; res.setHeader("content-type", "application/json"); res.end(JSON.stringify(d)); };
@@ -45,6 +46,7 @@ async function scenario(verdict: string | null | string[], files = ["backend/app
   const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
   const p = work.saveProject({ name: "演示", key: "SR" });
   await work.connectRepo(p.id, "x/y");
+  if (opt.dv) { const pp = work.proj(p.id)!; pp.delivery = { baseBranch: "", mode: "pr", localPath: "", afterMerge: "", ...opt.dv } as never; work["saveProj"](pp); mkdirSync("/tmp/agent-hub-test-ws/worktrees/x__y/SR-1", { recursive: true }); }
   work.setLead(p.id, { mode: "on_demand", mergePolicy: "auto", ...(opt.accept ? { acceptance: opt.accept } : {}) });
   const v = await work.create({ projectId: p.id, title: "推送", status: "backlog" });
   const i = work.find(v.key);
@@ -166,4 +168,21 @@ test("CI 因 GitHub 账户额度没启动：不交回开发修，拦下来说明
   assert.equal(s.asked.length, 0);
   assert.match(s.i.pr!.ci!.infra ?? "", /spending limit/);
   assert.match(s.i.pr!.guard ?? "", /CI 没能启动.*不是代码问题/);
+});
+
+test("GitHub CI 没能启动、配置了本地验证命令：改用本地验证，通过就照常合并", async () => {
+  const s = await scenario("结论：通过", undefined, { infra: true, dv: { testCmd: "echo all-green" } });
+  assert.equal(s.i.pr!.ci!.source, "local");
+  assert.deepEqual(s.merged, [50]);
+  assert.match(s.log, /GitHub CI 没能启动.*改为本地验证/);
+  assert.match(s.log, /本地验证通过/);
+});
+
+test("只用本地验证：不看 GitHub CI；本地失败交回开发，带上失败日志", async () => {
+  const s = await scenario("结论：通过", undefined, { dv: { ci: "local", testCmd: "echo 'FAILED tests/test_x.py::test_a'; exit 1" } });
+  assert.deepEqual(s.merged, []);
+  assert.equal(s.i.ciFixes, 1);
+  assert.equal(s.i.resumeFrom, "do");
+  assert.match(s.log, /本地验证没有通过/);
+  assert.match(s.log, /FAILED tests\/test_x\.py::test_a/);
 });

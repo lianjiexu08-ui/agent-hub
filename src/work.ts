@@ -130,7 +130,13 @@ export function flowOf(p: Pick<Project, "flow" | "linear">): Flow {
     deliver: { stateId: f?.deliver?.stateId ?? null, assignee: f?.deliver?.assignee ?? null },
   };
 }
-export interface Delivery { baseBranch: string; mode: "pr" | "branch" | "local"; localPath: string; afterMerge: string }
+export interface Delivery {
+  baseBranch: string; mode: "pr" | "branch" | "local"; localPath: string; afterMerge: string;
+  /** 合并前的测试门禁：github = 等 GitHub CI（跑不起来时有本地验证命令就改用本地）；local = 只在本地 worktree 跑验证命令 */
+  ci?: "github" | "local";
+  /** 本地验证命令（在工作项的 worktree 里执行，退出码 0 即通过），如 make lint test */
+  testCmd?: string;
+}
 export interface Project {
   /** 这个仓库出现过 CI 检查（之后新提交上暂时没有检查时，当成还没开始而不是没有 CI） */
   ciSeen?: boolean;
@@ -2258,6 +2264,47 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   /** 等 PR 最新提交的 CI 跑完（最多 timeoutMs），返回最终 / 最新的结果；查不到时返回 null（不阻塞流程） */
   private async waitCi(i: Issue, timeoutMs = 15 * 60_000, everyMs = 30_000): Promise<CiStatus | null> {
     const p = this.proj(i.projectId);
+    const dv = p ? deliveryOf(p) : null;
+    const cmd = dv?.testCmd?.trim();
+    if (i.pr && cmd && dv?.ci === "local") return this.localCi(i, "按项目设置只做本地验证");
+    const r = await this.waitGithubCi(i, timeoutMs, everyMs);
+    if (r?.infra && cmd) return this.localCi(i, `GitHub CI 没能启动（${r.infra.slice(0, 90)}），改为本地验证`);
+    return r;
+  }
+  /** 本地验证：在工作项的 worktree 里（先同步远端分支的最新提交）执行项目的验证命令，结果当作 CI 结果 */
+  private async localCi(i: Issue, why: string): Promise<CiStatus> {
+    const p = this.proj(i.projectId)!;
+    const cmd = deliveryOf(p).testCmd!.trim();
+    const dir = p.repo ? this.workspace.dir(p, this.key(i)) : "";
+    const fail = (error: string): CiStatus => ({ state: "unknown", sha: "", failed: [], pending: [], checkedAt: now(), error, source: "local" });
+    if (!dir || !existsSync(dir)) return this.setCi(i, fail("本地验证找不到这个工作项的工作目录"));
+    this.waitingCi.add(i.id);
+    try {
+      this.addComment(i.id, "system", "system", `🧪 ${why}：在工作目录执行 \`${cmd}\``);
+      // 远端分支可能多了提交（比如 GitHub 上把主干合进了 PR）：先快进到远端最新，再验证
+      if (i.pr && !i.pr.local) await this.workspace.runIn(dir, `git fetch -q origin ${i.pr.branch} && git merge -q --ff-only FETCH_HEAD`, 2 * 60_000);
+      const head = await this.workspace.runIn(dir, "git rev-parse HEAD", 30_000);
+      const sha = head.ok ? head.output.trim() : "";
+      const t0 = Date.now();
+      const key = this.key(i);
+      // 和预览一样传工作项标识：项目可以据此隔离测试库，几张单同时验证互不干扰
+      const r = await this.workspace.runIn(dir, cmd, 30 * 60_000, { HUB_ISSUE_KEY: key, HUB_ISSUE_SLUG: key.toLowerCase().replace(/[^a-z0-9]+/g, "_"), CI: "true" });
+      const secs = Math.round((Date.now() - t0) / 1000);
+      const st: CiStatus = r.ok
+        ? { state: "passing", sha, failed: [], pending: [], checkedAt: now(), source: "local" }
+        : { state: "failing", sha, failed: ["本地验证"], pending: [], checkedAt: now(), source: "local", log: failureExcerpt(r.output) };
+      this.addComment(i.id, "system", "system", r.ok ? `✅ 本地验证通过（${secs} 秒，提交 ${sha.slice(0, 7)}）` : `❌ 本地验证未通过（${secs} 秒，提交 ${sha.slice(0, 7)}）：\n\`\`\`\n${st.log!.slice(-2500)}\n\`\`\``);
+      return this.setCi(i, st);
+    } finally { this.waitingCi.delete(i.id); }
+  }
+  private setCi(i: Issue, st: CiStatus): CiStatus {
+    const cur = this.getIssue(i.id);
+    if (cur?.pr) { cur.pr.ci = st; this.save(cur); this.emit("issue"); }
+    if (i.pr) i.pr.ci = st;
+    return st;
+  }
+  private async waitGithubCi(i: Issue, timeoutMs: number, everyMs: number): Promise<CiStatus | null> {
+    const p = this.proj(i.projectId);
     // 没有 GitHub PR（本地合并 / 只推分支）就没有 PR 维度的 CI 可等
     if (!i.pr || i.pr.local || !p?.repo || !this.github.available()) return null;
     const t0 = Date.now();
@@ -2318,7 +2365,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       const text = await this.github.jobLog(p.repo.fullName, job).then((l) => failureExcerpt(l), () => "");
       if (text) logs.push(`\`\`\`\n${text}\n\`\`\``);
     }
-    this.addComment(i.id, by, "lead", `PR #${i.pr.number} 的 CI 没有通过：${ci.failed.join("、")}（提交 ${ci.sha.slice(0, 7)}）。\n${links ? `${links}\n` : ""}${logs.length ? `\n失败日志的关键部分：\n${logs.join("\n")}\n\n` : ""}这是 GitHub 上 CI 的真实结果，不是重启或环境造成的。完整日志可用 \`gh run view --log-failed\` 或打开上面的链接查看。请在工作目录里复现并修复（本地通过但 CI 失败时，重点看 CI 与本地环境的差异，例如时序、无头浏览器、依赖版本），确认相关测试通过后提交新的修复；没有新提交就汇报完成会被退回。其余工作已完成，不必重做。`);
+    if (ci.source === "local" && ci.log) logs.push(`\`\`\`\n${ci.log.slice(-4000)}\n\`\`\``);
+    this.addComment(i.id, by, "lead", `PR #${i.pr.number} 的${ci.source === "local" ? "本地验证" : " CI "}没有通过：${ci.failed.join("、")}（提交 ${ci.sha.slice(0, 7)}）。\n${links ? `${links}\n` : ""}${logs.length ? `\n失败日志的关键部分：\n${logs.join("\n")}\n\n` : ""}${ci.source === "local" ? `这是在你的工作目录里执行项目验证命令 \`${deliveryOf(p!).testCmd}\` 的真实结果，可以直接复现。` : "这是 GitHub 上 CI 的真实结果，不是重启或环境造成的。完整日志可用 \`gh run view --log-failed\` 或打开上面的链接查看。"}请在工作目录里复现并修复（本地通过但 CI 失败时，重点看 CI 与本地环境的差异，例如时序、无头浏览器、依赖版本），确认相关测试通过后提交新的修复；没有新提交就汇报完成会被退回。其余工作已完成，不必重做。`);
     learnCi();
     await this.syncStatusRemote(i).catch(() => []);
     this.emit("issue");
@@ -2330,7 +2378,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const G = this.settings.guard();
     if (!i.pr) return null;
     if (G.requireTests && i.pr.checks === "failing") return "测试未通过";
-    if (G.requireTests && i.pr.ci?.state === "failing" && i.pr.ci.infra) return `CI 没能启动（GitHub：${i.pr.ci.infra}）。这不是代码问题，请在 GitHub 的 Billing & plans 里处理后点「重跑 CI」`;
+    if (G.requireTests && i.pr.ci?.state === "failing" && i.pr.ci.infra) return `CI 没能启动（GitHub：${i.pr.ci.infra}）。这不是代码问题，请在 GitHub 的 Billing & plans 里处理后点「重跑 CI」，或在交付策略里配置本地验证命令`;
     if (G.requireTests && i.pr.ci?.state === "failing") return `CI 未通过（${i.pr.ci.failed.join("、")}）`;
     if (G.requireTests && i.pr.ci?.state === "unknown" && (i.pr.ci.conflict || /没有出现任何检查/.test(i.pr.ci.error ?? ""))) return `CI 没有运行（${i.pr.ci.error}）`;
     if (G.requireTests && i.pr.ci?.state === "pending") return `CI 还没跑完（${i.pr.ci.pending.join("、")}），等它结束后再合并`;

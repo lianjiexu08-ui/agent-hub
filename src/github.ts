@@ -1,7 +1,7 @@
 /** GitHub REST 客户端（Personal Access Token）。Token 只保存在服务端。 */
 export interface GhIssue { number: number; title: string; body: string | null; state: string; state_reason?: string | null; labels: (string | { name: string })[]; pull_request?: unknown }
 
-export interface CiStatus { state: "passing" | "failing" | "pending" | "none" | "unknown"; sha: string; failed: string[]; pending: string[]; checkedAt: string; /** 失败 job 的页面链接（交回开发修复时附上） */ failedUrls?: string[]; /** state = unknown 时读不到的原因 */ error?: string; /** PR 与主干冲突，GitHub 没有跑 CI */ conflict?: boolean; /** 结果来自哪个接口 */ source?: "checks" | "actions"; /** job 根本没启动（账户付款失败 / 花费上限 / 没有 runner）：不是代码问题，改代码修不了 */ infra?: string }
+export interface CiStatus { state: "passing" | "failing" | "pending" | "none" | "unknown"; sha: string; failed: string[]; pending: string[]; checkedAt: string; /** 失败 job 的页面链接（交回开发修复时附上） */ failedUrls?: string[]; /** state = unknown 时读不到的原因 */ error?: string; /** PR 与主干冲突，GitHub 没有跑 CI */ conflict?: boolean; /** 结果来自哪个接口 */ source?: "checks" | "actions" | "local"; /** 本地验证失败时的日志摘录 */ log?: string; /** job 根本没启动（账户付款失败 / 花费上限 / 没有 runner）：不是代码问题，改代码修不了 */ infra?: string }
 /** 汇总 check runs：cancelled / timed_out / action_required 也算失败（需要人看） */
 export function summarizeChecks(sha: string, runs: { name: string; status: string; conclusion: string | null; html_url?: string }[]): CiStatus {
   const ok = new Set(["success", "neutral", "skipped"]);
