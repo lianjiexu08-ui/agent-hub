@@ -816,3 +816,13 @@ select, textarea, input { border-radius: 8px; padding: 7px 10px; }
 .attempt .a-fails { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 .attempt .a-fails .muted { font-size: 12px; line-height: 1.55; }
 .cell.inherit { opacity: .55; border-style: dashed; }
+/* 交接记录：在等谁 */
+.iwait { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; color: var(--muted); min-width: 0; }
+.iwait b { font-weight: 600; color: var(--text); flex: none; }
+.iwait .act { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.iwait .el, .iwait .muted { flex: none; font-variant-numeric: tabular-nums; }
+.iwait.human b { color: var(--failed); }
+.iwait.orphan b { color: var(--cancelled); }
+details.handoffs > summary { list-style: none; }
+details.handoffs > summary::before { content: "▸ "; color: var(--muted); }
+details.handoffs[open] > summary::before { content: "▾ "; }

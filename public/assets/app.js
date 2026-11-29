@@ -797,6 +797,17 @@ async function renderBoard() {
     return col;
   }));
 }
+const WAIT_TO = { agent: "智能体", qa: "验收", hub: "Hub", deps: "依赖", timer: "定时", human: "你", none: "" };
+/** 交接记录：在等谁 · 等了多久 · 到期时间（等人时提示多久后交给负责人） */
+function waitLine(w, opts = {}) {
+  if (!w || w.to === "none" && !w.code.startsWith("orphan")) return null;
+  const orphan = w.code.startsWith("orphan");
+  const who = orphan ? "没人负责" : w.to === "agent" || w.to === "hub" ? `在等 ${w.owner === "你" ? "你" : w.to === "hub" ? "Hub" : w.owner}` : `在等${WAIT_TO[w.to]}`;
+  const left = w.due ? Math.round((Date.parse(w.due) - Date.now()) / 60000) : null;
+  const dueText = w.to === "human" && left != null ? (left > 0 ? ` · ${left} 分钟后交给负责人` : " · 已交给负责人") : "";
+  return h("div", { class: "iwait" + (w.to === "human" ? " human" : orphan ? " orphan" : ""), title: `${who}：${w.reason}${dueText}`, style: opts.style ?? "" },
+    h("b", {}, who), h("span", { class: "act" }, w.reason), h("span", { class: "el", "data-since": w.since }, elapsed(w.since)), dueText ? h("span", { class: "muted" }, dueText) : null);
+}
 function issueCard(i) {
   return h("div", {
       class: `icard${i.live?.tone === "run" ? " running" : ""}${i.status === "done" ? " done" : ""}${ui.openKey === i.key ? " sel" : ""}`,
@@ -812,7 +823,7 @@ function issueCard(i) {
     h("div", { class: "ititle" }, i.title),
     i.now ? h("div", { class: "inow", title: `${i.now.who}${i.now.step ? ` · ${i.now.step}` : ""}\n${i.now.action}` },
       h("span", { class: "spin" }), h("b", {}, i.now.who), h("span", { class: "act" }, i.now.action),
-      h("span", { class: "el", "data-since": i.now.since }, elapsed(i.now.since))) : null,
+      h("span", { class: "el", "data-since": i.now.since }, elapsed(i.now.since))) : i.status !== "done" && i.status !== "canceled" && i.wait?.to !== "agent" ? waitLine(i.wait) : null,
     h("div", { class: "imeta" },
       i.labels.map((l) => h("span", { class: "label" + (l === "hotfix" ? " hot" : "") }, l === "hotfix" ? "⚡ HOTFIX" : l)),
       i.children.total ? h("span", { class: "tag", title: "子工作项完成度" }, `◫ ${i.children.done}/${i.children.total}`) : null,
@@ -1019,6 +1030,12 @@ async function renderDrawer(force = false) {
       sicon(c.status), h("span", { class: "ikey" }, c.key), h("span", { class: "t" }, c.title),
       c.activeRuns ? h("span", { class: "live" }, "执行中") : null, avatar(c.assignee)))),
     h("div", { class: "row", style: "margin-top:4px" }, h("a", { class: "link", onclick: () => openCreate({ parent: d.key, assignee: "" }) }, "+ 添加子工作项")),
+    d.wait && !["done", "canceled"].includes(d.status) ? [h("div", { class: "section-title" }, "现在在等谁"), waitLine(d.wait, { style: "margin:0" })] : null,
+    d.handoffs?.length ? h("details", { class: "handoffs" }, h("summary", { class: "section-title", style: "cursor:pointer" }, `交接记录 ${d.handoffs.length}`),
+      h("div", { class: "timeline" }, d.handoffs.slice().reverse().map((x) => h("div", { class: "ev-sys" },
+        h("span", {}, h("b", {}, x.to === "none" ? (x.code.startsWith("orphan") ? "没人负责" : "—") : `${WAIT_TO[x.to]}${x.to === "agent" || x.to === "hub" ? ` ${x.owner}` : ""}`), " · ", x.reason,
+          h("span", { class: "muted" }, ` · ${x.endedAt ? runDur(x.at, x.endedAt) : "进行中"}${x.outcome === "rescued" ? " · 已自动恢复" : ""}`)),
+        time(x.at))))) : null,
     h("div", {}, d.runList.length ? [h("div", { class: "section-title" }, `运行记录 ${d.runList.length}`),
       d.runList.map((r) => h("div", { class: "run-row", title: "查看这次运行的调用树和对话记录", onclick: () => { closeDrawer(); location.hash = "#task=" + r.id; } },
         runBadge(r.status), h("span", { class: "who" }, avatar(r.agent), r.agent), h("code", { class: "muted" }, r.id),
@@ -4392,6 +4409,14 @@ async function renderInsights() {
           table(["项目", "累计", "今日 / 预算"], byProj.map((x) => row([x.p.name, usd(x.v), h("span", { class: "row", style: "gap:8px" }, bar(x.cap ? x.today / x.cap : 0, x.cap && x.today / x.cap > 0.85 ? "var(--failed)" : "var(--accent)"), `${usd(x.today)}${x.cap ? ` / ${usd(x.cap)}` : ""}`)])))),
         h("div", { class: "center-block" }, h("div", { class: "bh" }, "按智能体"),
           table(["智能体", "运行次数", "花费", "占比"], byAgent.map((x) => row([h("span", { class: "who" }, avatar(x.a), x.a), x.n, usd(x.v), h("span", { class: "row", style: "gap:8px" }, bar(total ? x.v / total : 0), pct(x.v, total))]))))),
+      (() => {
+        const ws = S.waitStats ?? [];
+        const by = ["agent", "qa", "hub", "deps", "timer", "human"].map((to) => ({ to, m: ws.filter((x) => x.to === to).reduce((n, x) => n + x.minutes, 0) })).filter((x) => x.m > 0);
+        const tot = by.reduce((n, x) => n + x.m, 0);
+        const fmt = (m) => (m >= 120 ? `${(m / 60).toFixed(1)} 小时` : `${m} 分钟`);
+        return h("div", { class: "center-block" }, h("div", { class: "bh" }, "时间花在哪", h("span", { class: "muted" }, "最近 7 天，所有工作项在各环节等待的时间合计（来自交接记录）")),
+          table(["在等谁", "累计", "占比"], by.sort((a, b) => b.m - a.m).map((x) => row([WAIT_TO[x.to] || x.to, fmt(x.m), h("span", { class: "row", style: "gap:8px" }, bar(tot ? x.m / tot : 0, x.to === "human" ? "var(--failed)" : "var(--accent)"), pct(x.m, tot))]))));
+      })(),
       h("div", { class: "center-block" }, h("div", { class: "bh" }, "按模型", h("span", { class: "muted" }, "每次运行实际用的模型（含兜底和升级后的）")),
         table(["模型", "运行次数", "失败", "花费", "平均每次", "占比"], byModel.map((x) => row([x.m, x.n, x.failed ? `${x.failed}（${pct(x.failed, x.n)}）` : "0", usd(x.v), usd(x.n ? x.v / x.n : 0), h("span", { class: "row", style: "gap:8px" }, bar(total ? x.v / total : 0), pct(x.v, total))])))),
       h("div", { class: "center-block" }, h("div", { class: "bh" }, "花费最高的工作项"),

@@ -40,6 +40,9 @@ export function buildApi(s: Services) {
     knowledge: store.docList("knowledge"),
     costs: work.costs(),
     attention: work.attention(),
+    /** 等你处理（交接记录里在等人的）与最近 7 天时间花在等谁上 */
+    waiting: work.waiting(),
+    waitStats: work.waitStats(),
     health: work.health(),
     butler: assistant.conversation(),
     butlerProgress: assistant.progress,
