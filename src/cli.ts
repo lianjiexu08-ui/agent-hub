@@ -83,7 +83,7 @@ export class CliRunner implements CliExecutor {
    * 这次运行用哪个会话：同一张单同一轮固定一个会话 ID。resume = 之前用这个会话跑过（被中断了），
    * 这次带着原来的对话接着跑，而不是从头再来。返回 null 表示不管理会话。
    */
-  sessionFor: ((task: Task) => { id: string; resume: boolean } | null) | null = null;
+  sessionFor: ((task: Task, agent: Agent) => { id: string; resume: boolean; preamble?: string } | null) | null = null;
   /** 会话里已经有内容了（之后中断可以恢复） */
   onSessionStarted: ((task: Task, id: string) => void) | null = null;
   constructor(settings: Settings, opts: { tmpDir: string; hubUrl: () => string; cwdFor: (task: Task) => string | null; store?: Store; taskToken?: (taskId: string) => string; issueKeyFor?: (task: Task) => string | null }) {
@@ -221,13 +221,16 @@ export class CliRunner implements CliExecutor {
 
     // pi 的 MCP 工具藏在 codemode 后面，告诉它去哪找 Hub 的工具
     const system = agent.runtime === "pi" ? `${ctx.system}\n\n## Hub 工具\nreport_phase、comment_issue、load_skill 等 Hub 工具由 MCP 服务器「hub」提供，工具名形如 mcp__hub__report_phase。生命周期每个阶段完成后必须调用它汇报。` : ctx.system;
-    const finalPrompt = promptWithSystem(template, system, task.input);
+    // 会话：同一底座用主会话；兜底换了底座时，由 sessionFor 给出这张单在这个底座上的会话（没有就新开，并补上任务背景）
+    const sess = this.sessionFor?.(task, agent) ?? null;
+    const input = sess?.preamble ? `${sess.preamble}\n\n${task.input}` : task.input;
+    const finalPrompt = promptWithSystem(template, system, input);
     const vars: Record<string, string> = { prompt: finalPrompt, system, model: agent.cliModel, mcp_config: mcpFile };
     // 记录这次运行把哪些上下文交给了 CLI、以什么方式（只存元数据）
     if (this.store) {
       recordReceipt(this.store, cliReceipt({
         taskId: task.id, agent: agent.name, model: agent.cliModel || "（CLI 默认）", runtime: agent.runtime,
-        system: ctx.system, input: task.input,
+        system: ctx.system, input,
         systemDelivery: /\{system\}/.test(template) ? "system-param" : "prompt-inline",
         skills: (agent.skills ?? []).map((id) => ({ id, delivery: (skillsDir ? "native-file" : "catalog-tool") as "native-file" | "catalog-tool" })),
         tools: ["hub（MCP 桥：report_phase、comment_issue、load_skill 等）"],
@@ -240,7 +243,6 @@ export class CliRunner implements CliExecutor {
     args = args.map((a) => a.replace(/\{(prompt|system|model|mcp_config)\}/g, (_, k) => vars[k] ?? ""));
     // 会话：pi 用 --session-id（有就续、没有就建）；Claude Code 首次 --session-id、续跑 --resume
     // fresh：兜底换了底座，原会话属于另一个 CLI，不能续，开新会话
-    const sess = ctx.fresh ? null : this.sessionFor?.(task) ?? null;
     let sessMarked = false;
     if (sess && !args.some((a) => ["--session-id", "--resume", "-r", "--session", "--continue", "-c", "--no-session-persistence", "--no-session"].includes(a))) {
       if (agent.runtime === "pi") args.push("--session-id", sess.id);
@@ -250,7 +252,7 @@ export class CliRunner implements CliExecutor {
     if (agent.runtime === "pi" && !args.some((a) => a === "-a" || a === "--approve")) args.splice(1, 0, "-a");
     const [cmd, ...rest] = args;
 
-    const transcript: BetaMessageParam[] = [{ role: "user", content: task.input }];
+    const transcript: BetaMessageParam[] = [{ role: "user", content: input }];
     let result = "", cost: number | undefined, inTok = 0, outTok = 0, lastText = "", raw = "", stderr = "";
     /** pi 最近一次模型请求的错误；后续有成功的回复就清掉 */
     let piError: string | null = null;

@@ -57,7 +57,7 @@ export interface Issue {
    * 智能体会话：同一张单、同一负责人、同一轮用同一个会话。被中断（网络、重启）后带着原来的对话接着跑，
    * 而不是把这个阶段从头再做一遍。started = 会话里已经有内容；prevTask = 被中断的那次运行（内置底座从它恢复对话）
    */
-  session?: { id: string; agent: string; cycle: number; started: boolean; prevTask?: string | null; /** 会话所在的底座与模型：智能体换了底座 / 模型后旧会话接不上，要开新会话 */ rt?: string } | null;
+  session?: { id: string; agent: string; cycle: number; started: boolean; prevTask?: string | null; /** 会话所在的底座与模型：智能体换了底座 / 模型后旧会话接不上，要开新会话 */ rt?: string; /** 这次运行的输入是「接着做」的续跑提示（而不是完整的任务背景） */ continuing?: boolean } | null;
   /** 项目负责人正在代为确认需求（此时还不需要人处理） */ leadDeciding?: boolean;
   /** 项目负责人已确定的部分需求，人回答剩余问题时合并进去 */ leadDraft?: string | null;
   blocked: string[] | null; reqConfirmed?: boolean; budgetHold?: boolean; lifecycleDone?: boolean;
@@ -91,6 +91,11 @@ export interface Issue {
   precheck?: { sha: string; ok: boolean; at: string } | null;
   /** 自动恢复两次仍然卡住，已交给人（下次开始运行或有人处理时清掉） */
   stuck?: { at: string; reason: string } | null;
+  /**
+   * 兜底到其他底座时用的会话（按底座记）：同一张单、同一个智能体、同一轮里再兜底到同一个底座，接着之前的对话，
+   * 不用重新读背景。主会话见 session
+   */
+  altSessions?: Record<string, { id: string; started: boolean; agent: string; cycle: number; usedAt: string }>;
   /** 视觉评审要求修改、退回执行阶段的次数 */
   visualFixes?: number;
   /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
@@ -1958,6 +1963,8 @@ export class Work {
     const same = resume && cur0.session && cur0.session.agent === i.assignee && cur0.session.cycle === i.cycle && (!cur0.session.rt || cur0.session.rt === rt);
     cur0.session = same ? { ...cur0.session!, prevTask: prev?.id ?? null, rt } : { id: randomUUID(), agent: i.assignee!, cycle: i.cycle, started: false, prevTask: null, rt };
     const continuing = !!same && (cur0.session.started || this.builtinHasHistory(cur0.session.prevTask));
+    cur0.session.continuing = continuing;
+    if (!same) cur0.altSessions = {};
     this.save(cur0);
     const input = continuing ? this.continueInput(cur0) : this.buildInput(cur0, resume);
     const task = this.runtime.submit(i.assignee!, input, { source: "issue", issueId: i.id, hops: opts.hops ?? 0, priority: i.priority });
@@ -2004,12 +2011,32 @@ export class Work {
     this.notesSeen.set(task.id, fresh.at(-1)!.createdAt);
     return `\n\n---\n📨 你运行期间工作项里有新留言，请据此调整接下来的做法（与之前的指示冲突时以这里为准）：\n${fresh.map((c) => `[${c.author}] ${c.body.slice(0, 2000)}`).join("\n\n")}`;
   }
-  /** CLI 底座询问这次运行用哪个会话 */
-  sessionFor(task: Task): { id: string; resume: boolean } | null {
+  /**
+   * CLI 底座询问这次运行用哪个会话。agent 是这次实际用的底座和模型（兜底时与智能体自己的配置不同）。
+   * 同一个底座：用主会话（同底座换模型也能续）。兜底到别的底座：用这张单在那个底座上的会话，没有就开一个并记下；
+   * 新开的会话没有之前的过程，preamble 给它补上完整的任务背景。
+   */
+  sessionFor(task: Task, agent?: Pick<Agent, "runtime" | "cliModel">): { id: string; resume: boolean; preamble?: string } | null {
     if (task.issueId == null || task.parentId !== null || task.source !== "issue") return null;
-    const s = this.getIssue(task.issueId)?.session;
-    if (!s || s.agent !== task.agent || (s.rt && s.rt !== this.rtOf(task.agent, this.getIssue(task.issueId)))) return null;
-    return { id: s.id, resume: s.started };
+    const i = this.getIssue(task.issueId);
+    const s = i?.session;
+    if (!i || !s || s.agent !== task.agent || (s.rt && s.rt !== this.rtOf(task.agent, i))) return null;
+    const own = (s.rt || this.rtOf(task.agent, i)).split(" ")[0];
+    const rt = agent?.runtime ?? own;
+    if (rt === own) return { id: s.id, resume: s.started };
+    const alts = i.altSessions ?? {};
+    let a: (typeof alts)[string] | undefined = alts[rt];
+    if (a && (a.agent !== task.agent || a.cycle !== s.cycle)) a = undefined;
+    a ??= { id: randomUUID(), started: false, agent: task.agent, cycle: s.cycle, usedAt: now() };
+    a.usedAt = now();
+    i.altSessions = { ...Object.fromEntries(Object.entries(alts).filter(([, x]) => x.cycle === s.cycle)), [rt]: a };
+    this.save(i);
+    // 新会话：这次的输入如果是「接着做」的续跑提示，它看不懂，前面补上完整的任务背景
+    // 续上旧会话：它不知道期间在主底座上又做了什么，提醒先看工作目录现状
+    const preamble = !a.started
+      ? (s.continuing ? `${this.buildInput(i, true)}\n\n---\n（你是接手的：之前这张单由同一个角色在另一个模型上做，上面是任务背景。工作目录里已有之前的改动，先看 git log 和 git status 确认做到哪了，再按下面的提示继续。）` : undefined)
+      : "（这张单在你上次之后，又在别的模型上继续做过。工作目录以现在为准：先看 git log 和 git status 确认现状，再接着做。）";
+    return { id: a.id, resume: a.started, ...(preamble ? { preamble } : {}) };
   }
   /** 智能体当前的底座与模型（用来判断旧会话还能不能接上） */
   private rtOf(agent: string, i?: Issue): string {
@@ -2062,6 +2089,8 @@ export class Work {
   sessionStarted(task: Task, id: string) {
     const i = task.issueId != null ? this.getIssue(task.issueId) : undefined;
     if (i?.session?.id === id && !i.session.started) { i.session = { ...i.session, started: true }; this.save(i); }
+    const alt = i && Object.entries(i.altSessions ?? {}).find(([, a]) => a.id === id && !a.started);
+    if (i && alt) { i.altSessions = { ...i.altSessions, [alt[0]]: { ...alt[1], started: true } }; this.save(i); }
   }
   /** 内置底座续跑：把被中断那次运行的对话装回去（去掉末尾没有结果的工具调用），再接上新的一句 */
   resumeMessagesFor(task: Task): BetaMessageParam[] | null {
