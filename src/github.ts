@@ -124,6 +124,11 @@ export class GitHub {
   /** 重跑某次 workflow run 里失败的 job */
   rerunFailed(full: string, runId: string) { return this.req("POST", `/repos/${full}/actions/runs/${runId}/rerun-failed-jobs`); }
   mergePR(full: string, n: number) { return this.req("PUT", `/repos/${full}/pulls/${n}/merge`, { merge_method: "squash" }); }
+  /** 基线分支上最近一次工作流运行的结论（success / failure / … ；没有运行过为 null） */
+  async lastRunConclusion(full: string, branch: string): Promise<string | null> {
+    const d = await this.req<{ workflow_runs?: { conclusion: string | null; status: string }[] }>("GET", `/repos/${full}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=5`);
+    return d.workflow_runs?.find((r) => r.status === "completed")?.conclusion ?? null;
+  }
   /** 仓库是否配置了 GitHub Actions 工作流 */
   async hasWorkflows(full: string): Promise<boolean> {
     const d = await this.req<{ total_count: number }>("GET", `/repos/${full}/actions/workflows?per_page=1`);

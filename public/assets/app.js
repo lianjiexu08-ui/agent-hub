@@ -2444,6 +2444,7 @@ function renderProjectPage() {
       field("编号前缀", inp(d, "key", { upper: 1, style: "max-width:180px;text-transform:uppercase" }), "2–6 位大写字母或数字"),
       field("描述", inp(d, "description"))),
     section("GitHub 仓库", "一个项目对应一个仓库（一个仓库也只能绑定一个项目）。绑定是为了让智能体在这里改代码、推分支、提 PR；issue 是否从 GitHub 导入，由下面的「工作项来源」单独决定。", repoBlock),
+    p.repo ? section("仓库检查", "Hub 检查仓库，给出验证命令、测试门禁、受保护路径和项目知识的初稿，逐项采纳。新绑定仓库时自动做一次静态检查（不执行任何命令）。", onboardBlock(p)) : null,
     section("交付策略", "智能体改完的代码合到哪、怎么合。不同项目流程不同：有的开 PR 进主干，有的只合本地开发分支、再由人提测。提测与发版始终由人完成，Hub 不会触发。", (() => {
       const dv = d.delivery;
       const base = dv.baseBranch || p.repo?.defaultBranch || "main";
@@ -2657,6 +2658,53 @@ function checkboxP(checked, onchange, label, small) {
   const input = h("input", { type: "checkbox", onchange: (e) => onchange(e.target.checked) });
   input.checked = checked;
   return h("label", { class: "check" }, input, h("span", {}, label, small ? h("small", {}, small) : null));
+}
+
+/** 项目设置：仓库检查（自动接入） */
+const obState = {};
+function onboardBlock(p) {
+  const wrap = h("div", { class: "fields" }, h("span", { class: "muted" }, "读取中…"));
+  const busy = (k) => obState[p.id] === k;
+  const go = (k, method, okMsg) => async () => {
+    obState[p.id] = k; paint();
+    try { await rpc(method, p.id); toast(okMsg, "ok"); } catch (e) { fail(e); }
+    obState[p.id] = null; load();
+  };
+  let o = null;
+  const load = () => rpc("work.onboard", p.id).then((x) => { o = x; paint(); }).catch(() => {});
+  const paint = () => {
+    const btn = (k, label, method, okMsg, primary) => h("button", { class: primary ? "primary" : "", disabled: obState[p.id] ? "" : null, onclick: go(k, method, okMsg) }, busy(k) ? `${label}中…` : label);
+    const items = (o?.items ?? []).filter((x) => x.status === "pending");
+    const done = (o?.items ?? []).filter((x) => x.status !== "pending");
+    const item = (it) => {
+      const el = h("input", { style: "flex:1;min-width:200px;font-size:12.5px" }); el.value = it.kind === "knowledge" ? it.value.split("|").slice(1).join("|") : it.value;
+      const val = () => (it.kind === "knowledge" ? `${it.value.split("|")[0]}|${el.value}` : el.value);
+      return h("div", { class: "panel-box", style: "padding:10px 12px;display:grid;gap:6px" },
+        h("div", { class: "row", style: "gap:8px;align-items:baseline" }, h("b", { style: "font-size:13px" }, it.label.split("：")[0].split(" ")[0]), h("span", { class: "muted", style: "font-size:12px" }, it.why)),
+        h("div", { class: "row", style: "gap:8px" }, el,
+          h("button", { onclick: () => rpc("work.applyOnboard", p.id, it.id, false).then(load).catch(fail) }, "忽略"),
+          h("button", { class: "primary", onclick: () => rpc("work.applyOnboard", p.id, it.id, true, val() !== it.value ? val() : "").then(() => { toast("已采纳", "ok"); load(); }).catch(fail) }, "采纳")));
+    };
+    fill(wrap,
+      h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
+        btn("inspect", o ? "重新检查" : "检查仓库", "work.inspectRepo", "检查完成"),
+        o ? btn("trial", "试跑这些命令", "work.trialOnboard", "试跑完成", true) : null,
+        o ? btn("know", "起草项目知识", "work.draftKnowledge", "已起草项目知识") : null,
+        o ? h("span", { class: "muted", style: "font-size:12px" }, `上次检查：${ago(o.at)}`) : null),
+      o ? [
+        o.stack.length ? h("div", { style: "font-size:13px" }, h("span", { class: "muted" }, "技术栈："), o.stack.join("、")) : null,
+        o.commands.length ? h("div", {}, h("div", { class: "muted", style: "font-size:12.5px;margin-bottom:4px" }, o.status === "inspected" ? "试跑时会依次执行下面的命令（在接入用的独立工作目录里，写入隔离下）：" : "试跑结果："),
+          h("table", { class: "lc-table", style: "border:none;width:100%" }, h("tbody", {}, o.commands.map((c) => h("tr", {},
+            h("td", { style: "width:80px" }, c.ok === true ? h("span", { class: "ok-text" }, "✓ 通过") : c.ok === false ? h("span", { class: "err-text", title: c.tail }, "✕ 失败") : c.skipped ? h("span", { class: "muted", title: c.skipped }, "跳过") : h("span", { class: "muted" }, o.status === "trying" ? "…" : "待试跑")),
+            h("td", {}, h("code", { style: "font-size:12px" }, c.cmd), c.tail ? h("details", {}, h("summary", { class: "muted", style: "font-size:12px;cursor:pointer" }, "失败输出"), h("pre", { style: "white-space:pre-wrap;font-size:11.5px;max-height:220px;overflow:auto" }, c.tail)) : null),
+            h("td", { class: "muted", style: "font-size:12px" }, c.why), h("td", { class: "muted", style: "width:60px" }, c.secs != null ? `${c.secs} 秒` : "")))))) : null,
+        o.problems.length ? h("div", { class: "warn", style: "font-size:12.5px" }, o.problems.map((x) => h("div", {}, "· ", x))) : null,
+        items.length ? h("div", { style: "display:grid;gap:8px" }, h("div", { class: "muted", style: "font-size:12.5px" }, `${items.length} 项建议待处理（可以先改再采纳）：`), items.map(item)) : null,
+        done.length ? h("div", { class: "muted", style: "font-size:12px" }, `已处理 ${done.length} 项：`, done.map((x) => `${x.status === "applied" ? "✓" : "—"} ${x.label.slice(0, 40)}`).join("；")) : null,
+      ] : h("div", { class: "muted", style: "font-size:12.5px" }, "还没有检查过这个仓库。"));
+  };
+  load();
+  return wrap;
 }
 
 // ======================= 设置页：模型服务 / 模型 / GitHub =======================
