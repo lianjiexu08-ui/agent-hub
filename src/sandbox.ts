@@ -44,8 +44,8 @@ export function sandboxProfile(paths: string[], home = homedir()): string {
     "(allow default)",
     "(deny file-write* (subpath \"/\"))",
     `(allow file-write* ${paths.map((p) => `(subpath ${q(p)})`).join(" ")})`,
-    // Claude Code 的全局配置文件及其备份、原子写入的临时文件
-    `(allow file-write* (regex #"^${h}/\\.claude\\.json"))`,
+    // 命令行工具及其插件在 HOME 下的目录和文件：~/.claude*、~/.pi*（如 pi 插件 pi-lens 写 ~/.pi-lens）、~/.codex*、~/.gemini*
+    `(allow file-write* (regex #"^${h}/\\.(claude|pi|codex|gemini)[^/]*(/|$)"))`,
   ].join("\n");
 }
 
@@ -58,7 +58,7 @@ export function wrapInSandbox(cmd: string, args: string[], profile: string): [st
 export function deniedWrites(text: string): string[] {
   const out = new Set<string>();
   for (const m of text.matchAll(/(\/[^\s'"`:]+):\s*Operation not permitted/g)) out.add(m[1]);
-  for (const m of text.matchAll(/(?:EPERM|operation not permitted)[^\n]{0,40}?'(\/[^']+)'/gi)) out.add(m[1]);
+  for (const m of text.matchAll(/(?:EPERM|operation not permitted)[^\n]{0,60}?'(\/[^']+)'/gi)) out.add(m[1]);
   // zsh：operation not permitted: /path
   for (const m of text.matchAll(/operation not permitted: (\/[^\s'"`\\]+)/g)) out.add(m[1]);
   return [...out].slice(0, 10);

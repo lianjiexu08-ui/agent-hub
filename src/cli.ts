@@ -352,11 +352,12 @@ export class CliRunner implements CliExecutor {
       ctx.signal.addEventListener("abort", terminate, { once: true });
       });
     } finally {
+      // 成功失败都检查：越界写入常常就是失败的原因（被拦下后工具崩了）
+      if (sandboxed) { const denied = deniedWrites(`${stderr}\n${raw}\n${JSON.stringify(transcript)}`); if (denied.length) this.onSandboxDenied?.(task, denied); }
       if (skillsDir) this.cleanSkills(agent, cwd); // 技能目录只在那次运行期间存在
       for (const r of restoreFiles) r();
     }
     // pi 正常退出但最后一次请求仍是失败（没走到 agent_end）：按失败处理，交给 Hub 的网络重试
-    if (sandboxed) { const denied = deniedWrites(`${stderr}\n${JSON.stringify(transcript)}`); if (denied.length) this.onSandboxDenied?.(task, denied); }
     if (piError && !result) throw new Error(piError);
     const final = result || lastText || raw.trim().split("\n").slice(-20).join("\n");
     if (transcript.length === 1) transcript.push({ role: "assistant", content: [{ type: "text", text: final }] });

@@ -13,6 +13,7 @@ test("拦下的写入：从输出里认出路径", () => {
   assert.deepEqual(deniedWrites("/bin/sh: /Users/x/other/a.txt: Operation not permitted"), ["/Users/x/other/a.txt"]);
   assert.deepEqual(deniedWrites("Error: EPERM: operation not permitted, open '/Users/x/hub/data/agent-hub.db'"), ["/Users/x/hub/data/agent-hub.db"]);
   assert.deepEqual(deniedWrites("(eval):1: operation not permitted: /Users/x/other/c.txt"), ["/Users/x/other/c.txt"]);
+  assert.deepEqual(deniedWrites("Extension error (x.js): EPERM: operation not permitted, mkdir '/Users/x/.pi-lens/projects/a'"), ["/Users/x/.pi-lens/projects/a"]);
   assert.deepEqual(deniedWrites("all good"), []);
 });
 
@@ -26,6 +27,7 @@ test("规则：先禁止全部写入，再放开允许的目录；git 数据目�
   assert.ok(paths.includes("/Users/nobody/.claude"));
   const prof = sandboxProfile(paths, "/Users/nobody");
   assert.ok(prof.indexOf('(deny file-write* (subpath "/"))') < prof.indexOf("(allow file-write*"), "放开写在禁止之后");
+  assert.match(prof, /\\\.\(claude\|pi\|codex\|gemini\)/, "工具和插件在 HOME 下的目录（如 ~/.pi-lens）");
 });
 
 test("实际执行：工作项目录能写，另一个项目、Hub 数据目录不能写", { skip: !sandboxAvailable() && "只在 macOS 上有 sandbox-exec" }, () => {
