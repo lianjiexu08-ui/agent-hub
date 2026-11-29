@@ -2150,6 +2150,7 @@ function setProject(id, opts = {}) {
   renderProjectSwitch();
   renderBoard();
   if (viewActive("project")) renderProjectPage();
+  if (viewActive("testing")) renderTesting();
 }
 function renderProjectSwitch() {
   const p = curProject();
@@ -2157,7 +2158,7 @@ function renderProjectSwitch() {
   fill($("#projBtn"), p ? [pbadge(p), h("span", { class: "n" }, p.name), h("span", { class: "caret" }, "▾")] : h("span", {}, "选择项目"));
   fill($("#projMenu"),
     h("div", { class: "mh" }, "项目（工作空间）"),
-    issuesApi.projects().map((x) => h("div", { class: "mi", onclick: () => { closeMenu(); setProject(x.id); if (!viewActive("issues") && !viewActive("project")) showView("issues"); } },
+    issuesApi.projects().map((x) => h("div", { class: "mi", onclick: () => { closeMenu(); setProject(x.id); if (!PROJECT_VIEWS.some(viewActive)) showView("issues"); } },
       pbadge(x),
       h("div", { class: "meta" }, h("div", {}, h("b", {}, x.name), " ", h("span", { class: "muted", style: "font-size:12px" }, x.key)),
         h("div", { class: "s" }, x.repo ? [ghIcon(), " ", x.repo.fullName] : "未绑定仓库", ` · 进行中 ${x.counts.inProgress} · 未完成 ${x.counts.open}`)),
@@ -2166,6 +2167,8 @@ function renderProjectSwitch() {
     h("div", { class: "mi", onclick: () => { closeMenu(); showView("project"); } }, h("span", { class: "muted" }, "⚙"), "项目设置"),
     h("div", { class: "mi", onclick: () => { closeMenu(); openNewProject(); } }, h("span", { class: "muted" }, "+"), "新建项目"));
 }
+/** 按当前项目显示的页面：在这些页面上切换项目，留在原页面显示新项目的内容；其余页面切换后跳到工作项 */
+const PROJECT_VIEWS = ["issues", "project", "testing"];
 const closeMenu = () => $("#projMenu").classList.remove("open");
 $("#projBtn").addEventListener("click", (e) => { e.stopPropagation(); renderProjectSwitch(); $("#projMenu").classList.toggle("open"); });
 document.addEventListener("click", (e) => { if (!$("#projSwitch").contains(e.target)) closeMenu(); });
@@ -2459,6 +2462,9 @@ function renderProjectPage() {
         field("最终验收", select([["human", "由我验收：合并后等我确认完成"], ["lead", "负责人验收：测试、CI、评审都通过并已合并后直接完成，我事后抽查"]], p.lead?.acceptance ?? "human",
           (v) => issuesApi.setLead(p.id, { acceptance: v }).then(() => toast(v === "lead" ? "改为负责人验收" : "改为由你验收", "ok")).catch(fail), { style: "max-width:360px" }),
           "Hub 接管仓库时选「负责人验收」；需求确认、被护栏拦下的合并仍然要你处理"),
+        field("等你处理的期限", select([["30", "30 分钟后交给负责人代为决定"], ["60", "1 小时后交给负责人代为决定"], ["240", "4 小时后交给负责人代为决定"], ["0", "一直等我，不代为决定"]], String(p.lead?.humanWaitMin ?? 30),
+          (v) => issuesApi.setLead(p.id, { humanWaitMin: Number(v) }).then(() => toast(Number(v) ? `等你超过 ${v} 分钟交给负责人` : "改为一直等你", "ok")).catch(fail), { style: "max-width:360px" }),
+          "被拦下的合并、反复失败等停在你这里的事，超时后负责人看过再决定合并、退回、重试或继续等你。涉及受保护路径、测试或 CI 没过、需求不清楚的，永远等你"),
         mainWarn);
     })()),
     section("工作项来源", "工作项只能有一个权威来源，二选一：从 Linear 导入，或从 GitHub 的 issue 导入。两者互斥——同一件活在两边各有一份，改哪边算数就说不清了。绑定 GitHub 仓库只影响代码与 PR，不改变这里的选择。", (() => {
@@ -3392,7 +3398,7 @@ function shotSvg(run, c, s, n) {
 }
 
 // ======================= 测试板块 UI =======================
-const tq = { tab: "queue", project: "", showDone: false };
+const tq = { tab: "queue", histN: 15 };
 const RUN_STATUS = { queued: ["排队中", "s-pending"], running: ["执行中", "s-running"], passed: ["通过", "s-completed"], failed: ["未通过", "s-failed"], cancelled: ["已取消", "s-cancelled"] };
 const runBadge2 = (s) => h("span", { class: "badge " + RUN_STATUS[s][1] }, RUN_STATUS[s][0]);
 const caseCount = (r) => `${r.cases.filter((c) => c.status === "passed").length}/${r.cases.length}`;
@@ -3402,13 +3408,13 @@ async function renderTesting() {
   if (!viewActive("testing")) return;
   if (holdWhileEditing("#testingPage", renderTesting)) return;
   const S = qa.settings();
-  const runs = qa.runs(tq.project || undefined);
+  const runs = qa.runs(curProject()?.id);
   const queued = runs.filter((r) => r.status === "queued").sort((a, b) => prioOrder(a.priority) - prioOrder(b.priority) || Number(b.hotfix) - Number(a.hotfix) || a.queuedAt.localeCompare(b.queuedAt));
   const running = runs.filter((r) => r.status === "running");
   const done = runs.filter((r) => !["queued", "running"].includes(r.status)).sort((a, b) => (b.endedAt ?? "").localeCompare(a.endedAt ?? ""));
   const recent = done.slice(0, 30);
   const rate = recent.length ? Math.round((recent.filter((r) => r.status === "passed").length / recent.length) * 100) : 0;
-  const all = await issuesApi.list(tq.project || undefined);
+  const all = await issuesApi.list(curProject()?.id);
   const active = all.filter((i) => ["in_progress", "in_review", "todo"].includes(i.status));
   const qs = active.map((i) => [i, assessRequirement(i)]);
   const covered = qs.reduce((n, [i, q]) => n + q.criteria.filter((_, k) => qa.runsFor(i.key).some((r) => r.cases.some((c) => c.criterion === k && c.status === "passed"))).length, 0);
@@ -3425,7 +3431,7 @@ async function renderTesting() {
       tile(rate >= 80 ? "" : "bad", "近期通过率", `${rate}%`, `最近 ${recent.length} 次验收`),
       tile(totalCrit && covered / totalCrit < 0.7 ? "bad" : "", "验收标准覆盖", totalCrit ? `${Math.round((covered / totalCrit) * 100)}%` : "—", `${covered}/${totalCrit} 条标准已有通过的用例`),
       tile(qs.some(([, q]) => q.score < 60) ? "bad" : "", "需求待完善", qs.filter(([, q]) => q.score < 60).length, "评分低于 60 的进行中 / 待办工作项")),
-    tq.tab === "queue" ? queueView(queued, running, done, S)
+    tq.tab === "queue" ? [envStrip(running), queueView(queued, running, done, S)]
       : tq.tab === "coverage" ? coverageView(qs)
       : tq.tab === "quality" ? qualityView(qs)
       : envView(S));
@@ -3446,10 +3452,18 @@ function runCard(r) {
     h("div", { class: "ititle" }, r.title),
     h("div", { class: "imeta" },
       h("span", { class: "tag" }, `${r.cases.length} 个用例`),
-      r.env && r.env !== "CI" ? h("span", { class: "tag", title: r.env }, r.pr ? `预览 PR #${r.pr}` : "staging") : h("span", { class: "tag" }, "CI"),
+      r.previewUrl ? h("span", { class: "tag" }, envLink(r, `预览 ${r.previewUrl.replace(/^https?:\/\//, "")}`))
+        : r.env && r.env !== "CI" && r.env !== "preview" ? h("span", { class: "tag", title: r.env }, r.pr ? `预览 PR #${r.pr}` : r.env.replace(/^https?:\/\//, ""))
+        : h("span", { class: "tag" }, r.web === false || r.env === "CI" ? "代码层验收" : "CI"),
       r.account ? h("span", { class: "tag" }, r.account) : null,
       r.mutates.length ? h("span", { class: "tag", title: "会修改的数据" }, `写：${r.mutates.join(",")}`) : null),
     r.status === "queued" && r.wait ? h("div", { class: "qwait" }, "⏳ ", r.wait) : null,
+    r.previewError ? h("div", { class: "err-text", style: "font-size:12px;margin-top:4px", title: r.previewError }, "⚠ 预览没有启动成功：", r.previewError.slice(0, 90)) : null,
+    r.status === "failed" ? (() => {
+      const bad = r.cases.filter((c) => c.status === "failed");
+      return bad.length ? h("div", { style: "font-size:12px;margin-top:6px;display:grid;gap:2px" }, bad.slice(0, 3).map((c) => h("div", { class: "err-text", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: c.note ?? c.title }, "✕ ", c.title)),
+        bad.length > 3 ? h("div", { class: "muted" }, `还有 ${bad.length - 3} 条未通过`) : null) : null;
+    })() : null,
     r.status === "running" ? h("div", { class: "qlive" },
       last && r.simulated ? h("img", { class: "qthumb", src: shotSvg(r, last[0], last[1], r.cases.indexOf(last[0])), alt: "" }) : null,
       h("div", { style: "min-width:0;flex:1" },
@@ -3459,31 +3473,92 @@ function runCard(r) {
     ["passed", "failed"].includes(r.status) ? h("div", { class: "imeta" }, h("span", { class: r.status === "passed" ? "ok-text" : "err-text", style: "font-size:12px" }, `用例 ${caseCount(r)} 通过`), h("span", { class: "muted", style: "font-size:11.5px;margin-left:auto" }, `${runDur(r.startedAt, r.endedAt)} · ${ago(r.endedAt)}`)) : null);
 }
 
+/** 预览地址：运行中可以点开；验收结束后预览已关闭，只显示地址 */
+function envLink(r, label) {
+  if (!r.previewUrl) return null;
+  const live = r.status === "running";
+  return live
+    ? h("a", { class: "link", href: r.previewUrl, target: "_blank", rel: "noopener", title: "在新标签页打开这个分支的预览", onclick: (e) => e.stopPropagation() }, label ?? r.previewUrl, " ↗")
+    : h("span", { class: "muted", title: "验收结束后预览已关闭" }, label ?? r.previewUrl, "（已关闭）");
+}
+/** 测试环境：项目配置的地址 + 此刻正在运行的分支预览 */
+function envStrip(running) {
+  const p = curProject();
+  const env = p?.env ?? {};
+  const live = running.filter((r) => r.previewUrl || r.previewError);
+  const cfg = [
+    env.baseUrl ? ["测试地址", h("a", { class: "link", href: env.baseUrl, target: "_blank", rel: "noopener" }, env.baseUrl, " ↗")] : null,
+    env.preview ? ["PR 预览", h("code", {}, env.preview)] : null,
+    env.previewCmd ? ["本地预览命令", h("code", {}, env.previewCmd)] : null,
+    env.accounts?.length ? ["测试账号", env.accounts.join("、")] : null,
+  ].filter(Boolean);
+  const row = (r) => {
+    const c = r.cursor && r.cases[r.cursor.c];
+    return h("tr", { style: "cursor:pointer", onclick: () => openRun(r.id) },
+      h("td", {}, h("span", { class: "ikey" }, r.issueKey), " ", h("span", { class: "muted" }, r.title.slice(0, 40))),
+      h("td", {}, r.previewError ? h("span", { class: "err-text", title: r.previewError }, "预览没有启动成功：", r.previewError.slice(0, 80)) : envLink(r)),
+      h("td", { class: "muted" }, r.browser ? (r.browser === "local" ? "远程 Chrome" : `浏览器 ${r.browser}`) : "—"),
+      h("td", { class: "muted" }, c ? `用例 ${r.cursor.c + 1}/${r.cases.length}：${c.title.slice(0, 36)}` : "准备中"),
+      h("td", { class: "muted" }, r.startedAt ? `已运行 ${runDur(r.startedAt)}` : "—"));
+  };
+  return h("div", { class: "center-block", style: "margin-bottom:14px" },
+    h("div", { class: "bh" }, "测试环境", h("span", { class: "muted" }, p ? `${p.name} · 每次验收启动本分支的预览，验收结束自动关闭` : ""),
+      h("a", { class: "link", style: "margin-left:auto;font-size:12.5px;font-weight:400", onclick: () => { tq.tab = "env"; renderTesting(); } }, "配置 →")),
+    h("div", { class: "panel-box", style: "padding:12px 14px" },
+      cfg.length ? h("div", { class: "row", style: "gap:18px;flex-wrap:wrap;font-size:12.5px;margin-bottom:" + (live.length ? "10px" : "0") },
+        cfg.map(([k, v]) => h("span", {}, h("span", { class: "muted" }, k, "："), v)))
+        : h("div", { class: "muted", style: "font-size:12.5px;margin-bottom:" + (live.length ? "10px" : "0") }, "这个项目还没有配置测试地址或本地预览命令，验收只能做代码层检查。点右上角「配置」设置。"),
+      live.length
+        ? h("table", { class: "lc-table", style: "border:none;width:100%" },
+            h("thead", {}, h("tr", {}, ["工作项", "预览地址", "浏览器", "进度", "时长"].map((x) => h("th", {}, x)))),
+            h("tbody", {}, live.map(row)))
+        : cfg.length ? h("div", { class: "muted", style: "font-size:12.5px" }, running.length ? "正在执行的验收没有启动预览（代码层验收或使用固定的测试地址）" : "此刻没有运行中的预览环境") : null));
+}
+
+const TRIGGER = { lifecycle: "交付后", hotfix: "Hotfix", "post-merge": "合并后", manual: "手动", regression: "回归" };
 function queueView(queued, running, done, S) {
-  // 已完成的验收是历史记录：默认收起，避免看起来像任务仍停在测试阶段
-  const doneCol = !tq.showDone
-    ? h("div", { class: "bcol tq-done-collapsed" },
-        h("div", { class: "bcol-head" }, h("span", { class: "qdot q-review" }), "已完成（历史）", h("span", { class: "count" }, done.length),
-          h("button", { class: "icon-btn", style: "margin-left:auto;font-size:12px", onclick: () => { tq.showDone = true; renderTesting(); } }, "显示")),
-        h("div", { class: "bcol-body" }, h("div", { class: "bcol-empty" }, "验收通过后工作项会自动进入「评审」，这里只保留历史记录")))
-    : h("div", { class: "bcol" }, h("div", { class: "bcol-head" }, h("span", { class: "qdot q-review" }), "已完成（历史）", h("span", { class: "count" }, done.length),
-        h("button", { class: "icon-btn", style: "margin-left:auto;font-size:12px", onclick: () => { tq.showDone = false; renderTesting(); } }, "隐藏")),
-        h("div", { class: "bcol-body" }, done.length ? done.slice(0, 20).map(runCard) : h("div", { class: "bcol-empty" }, "暂无")));
   const lanes = S.browser === "local" ? ["local"] : Array.from({ length: S.maxParallel }, (_, n) => `b-${n + 1}`);
   const ci = running.filter((r) => !r.browser);
-  return h("div", { class: "tq" },
-    h("div", { class: "bcol" }, h("div", { class: "bcol-head" }, h("span", { class: "qdot q-understand" }), "排队中", h("span", { class: "count" }, queued.length)),
-      h("div", { class: "bcol-body" }, queued.length ? queued.map(runCard) : h("div", { class: "bcol-empty" }, "没有排队的验收"))),
-    h("div", { class: "bcol tq-running" }, h("div", { class: "bcol-head" }, h("span", { class: "qdot q-do" }), "执行中", h("span", { class: "count" }, running.length),
-        h("span", { class: "muted", style: "font-weight:400;font-size:12px;margin-left:auto" }, S.schedule === "auto" ? "互不冲突的验收并行执行" : "串行执行")),
-      h("div", { class: "bcol-body" },
-        lanes.map((b) => {
-          const r = running.find((x) => x.browser === b);
-          return h("div", { class: "lane" }, h("div", { class: "lane-head" }, h("span", { class: "busy-dot" + (r ? " on" : "") }), b === "local" ? "远程 Chrome（你的浏览器经 DevEye 扩展连接）" : `浏览器 ${b}${S.headless ? " · 无界面" : ""}`),
-            r ? runCard(r) : h("div", { class: "bcol-empty" }, "空闲"));
-        }),
-        ci.length ? h("div", { class: "lane" }, h("div", { class: "lane-head" }, h("span", { class: "busy-dot on" }), "CI（自动化测试，不占浏览器）"), ci.map(runCard)) : null)),
-    doneCol);
+  return [
+    h("div", { class: "tq tq2" },
+      h("div", { class: "bcol" }, h("div", { class: "bcol-head" }, h("span", { class: "qdot q-understand" }), "排队中", h("span", { class: "count" }, queued.length)),
+        h("div", { class: "bcol-body" }, queued.length ? queued.map(runCard) : h("div", { class: "bcol-empty" }, "没有排队的验收"))),
+      h("div", { class: "bcol tq-running" }, h("div", { class: "bcol-head" }, h("span", { class: "qdot q-do" }), "执行中", h("span", { class: "count" }, running.length),
+          h("span", { class: "muted", style: "font-weight:400;font-size:12px;margin-left:auto" }, S.schedule === "auto" ? "互不冲突的验收并行执行" : "串行执行")),
+        h("div", { class: "bcol-body tq-lanes" },
+          lanes.map((b) => {
+            const r = running.find((x) => x.browser === b);
+            return h("div", { class: "lane" }, h("div", { class: "lane-head" }, h("span", { class: "busy-dot" + (r ? " on" : "") }), b === "local" ? "远程 Chrome（你的浏览器经 DevEye 扩展连接）" : `浏览器 ${b}${S.headless ? " · 无界面" : ""}`),
+              r ? runCard(r) : h("div", { class: "bcol-empty" }, "空闲"));
+          }),
+          ci.length ? h("div", { class: "lane" }, h("div", { class: "lane-head" }, h("span", { class: "busy-dot on" }), "代码层验收（不占浏览器）"), ci.map(runCard)) : null))),
+    historyTable(done),
+  ];
+}
+
+/** 最近的验收：整宽表格，一行一次验收 */
+function historyTable(done) {
+  const n = tq.histN ?? 15;
+  const rows = done.slice(0, n).map((r) => {
+    const bad = r.cases.filter((c) => c.status === "failed");
+    const issue = (S.issues ?? []).find((i) => i.key === r.issueKey);
+    const stage = r.status === "passed" && issue ? ISSUE_STAGE[issue.status] : null;
+    return h("tr", { style: "cursor:pointer", onclick: () => openRun(r.id) },
+      h("td", {}, h("span", { class: "ikey" }, r.issueKey), " ", h("span", {}, r.title.slice(0, 36)), r.hotfix ? h("span", { class: "label hot", style: "margin-left:6px" }, "⚡") : null),
+      h("td", {}, runBadge2(r.status), stage ? h("span", { class: "badge " + stage[1], style: "margin-left:4px", title: `工作项当前：${stage[0]}` }, stage[0]) : null),
+      h("td", { class: r.status === "passed" ? "ok-text" : r.status === "failed" ? "err-text" : "muted" }, caseCount(r)),
+      h("td", { style: "max-width:260px" }, bad.length ? h("div", { class: "err-text", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: bad.map((c) => c.title).join("\n") }, bad.map((c) => c.title).join("；")) : h("span", { class: "muted" }, "—")),
+      h("td", { style: "max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, r.previewError ? h("span", { class: "err-text", title: r.previewError }, "预览启动失败") : r.previewUrl ? envLink(r, r.previewUrl.replace(/^https?:\/\//, "")) : h("span", { class: "muted" }, r.web === false || !r.browser ? "代码层" : r.env || "—")),
+      h("td", { class: "muted" }, TRIGGER[r.trigger] ?? r.trigger),
+      h("td", { class: "muted" }, runDur(r.startedAt, r.endedAt)),
+      h("td", { class: "muted" }, r.endedAt ? ago(r.endedAt) : "—"));
+  });
+  return h("div", { class: "center-block", style: "margin-top:14px" },
+    h("div", { class: "bh" }, "最近的验收", h("span", { class: "muted" }, `共 ${done.length} 次 · 点一行看用例、步骤和截图`)),
+    h("div", { class: "panel-box" }, h("table", { class: "lc-table", style: "border:none;width:100%" },
+      h("thead", {}, h("tr", {}, ["工作项", "结果", "用例", "未通过的用例", "测试环境", "触发", "时长", "结束"].map((x) => h("th", {}, x)))),
+      h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", { colspan: 8, class: "muted" }, "还没有验收记录")))),
+      done.length > n ? h("div", { style: "padding:8px 12px" }, h("a", { class: "link", onclick: () => { tq.histN = n + 30; renderTesting(); } }, `再显示 ${Math.min(30, done.length - n)} 条`)) : null));
 }
 
 function coverageView(qs) {
@@ -4012,6 +4087,7 @@ function sentinelView(A, health) {
         rule("heartbeat", "无心跳", "运行期间长时间没有任何输出或工具调用，视为卡住，直接重启当前阶段", h("label", {}, num(R.heartbeat.minutes, (v) => auto.setRule("heartbeat", { minutes: v })), " 分钟无心跳")),
         rule("queueWait", "测试排队过久", "验收在测试队列等待太久，自动提升优先级", h("label", {}, "排队超过 ", num(R.queueWait.minutes, (v) => auto.setRule("queueWait", { minutes: v })), " 分钟")),
         rule("retryFailed", "失败自动重试", "运行失败且不是需求问题（如模型过载、网络错误），自动重试", h("label", {}, "最多重试 ", num(R.retryFailed.times, (v) => auto.setRule("retryFailed", { times: v })), " 次")),
+        rule("watch", "交接检查", "每张未结束的工作项都要说得清在等谁：没人负责（孤儿）的按所在阶段接着推，到期没结果的按记录处理，一小时内最多自动恢复两次；等人超过项目设置的时间交给负责人代为决定（受保护路径、测试 / CI 没过、需求问题除外）。关掉后只记录、不处理"),
         rule("confirmReminder", "等你确认过久", "需求待确认太久，通过管家在首页提醒你（这是唯一会找你的规则）", h("label", {}, "超过 ", num(R.confirmReminder.hours, (v) => auto.setRule("confirmReminder", { hours: v })), " 小时")))),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "执行中的工作项", h("span", { class: "muted" }, "心跳与阶段耗时")),
       h("div", { class: "panel-box" }, health.length ? health.map((x) => {
@@ -4062,7 +4138,7 @@ function jobsView(A) {
     }))))];
 }
 function logView(A) {
-  const K = { nudge: "提醒", restart: "重启", reassign: "改派", escalate: "上报", boost: "提速", upgrade: "升级模型", retry: "重试", remind: "提醒你", job: "定时" };
+  const K = { nudge: "提醒", restart: "重启", reassign: "改派", escalate: "上报", boost: "提速", upgrade: "升级模型", retry: "重试", remind: "提醒你", watch: "交接检查", job: "定时" };
   return h("div", { class: "panel-box" }, A.log.length ? A.log.slice(0, 100).map((l) => h("div", { class: "feed-row" + (["reassign", "escalate"].includes(l.kind) ? " fail" : ""), onclick: () => { if (l.key) location.hash = "#issue=" + l.key; } },
     h("span", { class: "tag" }, K[l.kind] ?? l.kind), h("span", { class: "b", title: l.text }, l.text), h("span", { class: "time" }, ago(l.at))))
     : h("div", { class: "empty" }, "还没有记录"));

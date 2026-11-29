@@ -108,6 +108,13 @@ export class Store {
         model = (SELECT replace(json_extract(d.data, '$.model'), '（CLI 默认）', '') FROM docs d WHERE d.col = 'receipts' AND d.id = tasks.id) WHERE runtime IS NULL`);
     }
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_issue ON tasks(issue_id)`);
+    // 交接记录：每张工作项「现在在等谁」，一条未结束的是当前记录，其余是历史（见 docs/handoff-design.md）
+    this.db.exec(`CREATE TABLE IF NOT EXISTS handoffs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, issue_id INTEGER NOT NULL, seq INTEGER NOT NULL,
+        to_kind TEXT NOT NULL, owner TEXT NOT NULL, code TEXT NOT NULL, reason TEXT NOT NULL,
+        at TEXT NOT NULL, due TEXT, rescue TEXT, handled INTEGER NOT NULL DEFAULT 0, ended_at TEXT, outcome TEXT);
+      CREATE INDEX IF NOT EXISTS idx_handoffs_issue ON handoffs(issue_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_handoffs_open ON handoffs(ended_at);`);
   }
 
   // ---------- agents ----------
@@ -190,6 +197,42 @@ export class Store {
   }
   deleteMcpServer(name: string) {
     return this.deleteConfig("mcp_servers", name);
+  }
+
+  // ---------- 交接记录 ----------
+  handoffOpen(issueId: number): HandoffRow | undefined {
+    const r = this.db.prepare(`SELECT * FROM handoffs WHERE issue_id = ? AND ended_at IS NULL ORDER BY seq DESC LIMIT 1`).get(issueId) as any;
+    return r ? rowToHandoff(r) : undefined;
+  }
+  /** 结束当前记录（如果有）并写入新的一条，返回新记录 */
+  handoffPush(issueId: number, h: { to: string; owner: string; code: string; reason: string; due: string | null; rescue: string | null }, outcome = "moved"): HandoffRow {
+    const ts = now();
+    const last = this.db.prepare(`SELECT MAX(seq) AS s FROM handoffs WHERE issue_id = ?`).get(issueId) as { s: number | null };
+    this.db.prepare(`UPDATE handoffs SET ended_at = ?, outcome = COALESCE(outcome, ?) WHERE issue_id = ? AND ended_at IS NULL`).run(ts, outcome, issueId);
+    this.db.prepare(`INSERT INTO handoffs(issue_id, seq, to_kind, owner, code, reason, at, due, rescue) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(issueId, (last.s ?? 0) + 1, h.to, h.owner, h.code, h.reason, ts, h.due, h.rescue);
+    return this.handoffOpen(issueId)!;
+  }
+  handoffClose(issueId: number, outcome: string) {
+    this.db.prepare(`UPDATE handoffs SET ended_at = ?, outcome = ? WHERE issue_id = ? AND ended_at IS NULL`).run(now(), outcome, issueId);
+  }
+  handoffPatch(id: number, p: { handled?: number; outcome?: string; reason?: string }) {
+    if (p.handled !== undefined) this.db.prepare(`UPDATE handoffs SET handled = ? WHERE id = ?`).run(p.handled, id);
+    if (p.outcome !== undefined) this.db.prepare(`UPDATE handoffs SET outcome = ? WHERE id = ?`).run(p.outcome, id);
+    if (p.reason !== undefined) this.db.prepare(`UPDATE handoffs SET reason = ? WHERE id = ?`).run(p.reason, id);
+  }
+  handoffList(issueId: number, limit = 200): HandoffRow[] {
+    return (this.db.prepare(`SELECT * FROM handoffs WHERE issue_id = ? ORDER BY seq DESC LIMIT ?`).all(issueId, limit) as any[]).map(rowToHandoff).reverse();
+  }
+  /** 所有未结束的记录（每张工作项至多一条） */
+  handoffsOpen(): HandoffRow[] {
+    return (this.db.prepare(`SELECT * FROM handoffs WHERE ended_at IS NULL`).all() as any[]).map(rowToHandoff);
+  }
+  /** since 之后各张工作项、各类等待累计的分钟数（未结束的算到现在） */
+  handoffMinutes(since: string): { issueId: number; to: string; code: string; minutes: number; n: number }[] {
+    return this.db.prepare(`SELECT issue_id AS issueId, to_kind AS "to", code, COUNT(*) AS n,
+        SUM((julianday(COALESCE(ended_at, ?)) - julianday(at)) * 1440.0) AS minutes
+      FROM handoffs WHERE at >= ? GROUP BY issue_id, to_kind, code`).all(now(), since) as any[];
   }
 
   // ---------- tasks ----------
@@ -443,6 +486,10 @@ export class Store {
   }
 }
 
+export interface HandoffRow { id: number; issueId: number; seq: number; to: string; owner: string; code: string; reason: string; at: string; due: string | null; rescue: string | null; handled: number; endedAt: string | null; outcome: string | null }
+function rowToHandoff(r: any): HandoffRow {
+  return { id: r.id, issueId: r.issue_id, seq: r.seq, to: r.to_kind, owner: r.owner, code: r.code, reason: r.reason, at: r.at, due: r.due ?? null, rescue: r.rescue ?? null, handled: r.handled ?? 0, endedAt: r.ended_at ?? null, outcome: r.outcome ?? null };
+}
 function rowToTask(r: any): Task {
   return {
     id: r.id,

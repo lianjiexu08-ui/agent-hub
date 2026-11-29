@@ -15,6 +15,8 @@ import type { Agent, HubEvent, Task } from "./types.ts";
 import { assessRequirement } from "./quality.ts";
 import { byPriority, priorityRank } from "./priority.ts";
 import { pickDevRole } from "./roles.ts";
+import { classify, sameWait, type Facts, type Wait } from "./handoff.ts";
+import type { HandoffRow } from "./db.ts";
 import type { Notifier } from "./notify.ts";
 import type { Settings } from "./settings.ts";
 import { failureExcerpt, type CiStatus, type GitHub } from "./github.ts";
@@ -87,6 +89,8 @@ export interface Issue {
   waitingRestart?: boolean;
   /** 最近一次验收前的本地验证：在哪个提交上、是否通过（同一提交上合并门禁不再重跑） */
   precheck?: { sha: string; ok: boolean; at: string } | null;
+  /** 自动恢复两次仍然卡住，已交给人（下次开始运行或有人处理时清掉） */
+  stuck?: { at: string; reason: string } | null;
   /** 视觉评审要求修改、退回执行阶段的次数 */
   visualFixes?: number;
   /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
@@ -96,7 +100,7 @@ export interface Issue {
 export const modelLabel = (t: { runtime?: string | null; model?: string | null }): string | null =>
   t.runtime == null ? null : t.model ? t.model : t.runtime === "builtin" ? "内置" : `${t.runtime} 默认`;
 export interface Comment { id: number; issueId: number; author: string; kind: "user" | "agent" | "lead" | "system"; body: string; runId: string | null; createdAt: string }
-export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
+export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; /** 等人超过多少分钟后交给负责人代为决定（受保护路径、测试 / CI 没过、需求问题除外）；0 = 只等人。缺省 30 */ humanWaitMin?: number; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
 export interface LinearBinding {
   teamId: string; teamKey: string; teamName: string;
   mode: "two_way" | "import" | "push" | "off";
@@ -311,10 +315,211 @@ export class Work {
     this.snap = { at: t, issues, comments };
     return this.snap;
   }
-  private invalidate() { this.snap = null; }
+  private invalidate() { this.snap = null; this.waitCache = null; }
   private issues(): Issue[] { return this.snapshot().issues; }
   private getIssue(id: number): Issue | undefined { return this.store.docGet<Issue>("issues", id); }
-  private save(i: Issue) { i.updatedAt = now(); this.store.docPut("issues", i.id, i); this.invalidate(); }
+  private save(i: Issue) { i.updatedAt = now(); this.store.docPut("issues", i.id, i); this.invalidate(); this.queueTrack(i.id); }
+
+  // ======================= 交接记录：每张单「现在在等谁」 =======================
+  /** Hub 进程内正在为某张单做的事（等 CI、评审、合并…），栈顶是当前这一步 */
+  private hubOps = new Map<number, string[]>();
+  private async op<T>(issueId: number, name: string, fn: () => Promise<T>): Promise<T> {
+    const st = this.hubOps.get(issueId) ?? [];
+    st.push(name);
+    this.hubOps.set(issueId, st);
+    this.queueTrack(issueId);
+    try { return await fn(); }
+    finally {
+      st.splice(st.lastIndexOf(name), 1);
+      if (!st.length) this.hubOps.delete(issueId);
+      this.queueTrack(issueId);
+    }
+  }
+  private trackQueue = new Set<number>();
+  /** 状态可能变了：这一轮同步代码跑完后重新判定一次（合并同一轮里的多次保存，也避开改到一半的中间状态） */
+  private queueTrack(issueId: number) {
+    if (this.trackQueue.has(issueId)) return;
+    this.trackQueue.add(issueId);
+    setImmediate(() => { this.trackQueue.delete(issueId); try { this.track(issueId); } catch { /* 记录失败不影响主流程 */ } });
+  }
+  private facts(i: Issue): Facts {
+    const p = this.proj(i.projectId);
+    const runs = this.runsOf(i.id);
+    const run = runs.find((t) => !TERMINAL.has(t.status));
+    const last = runs.at(-1);
+    const L = this.leadOf(i);
+    const R = this.store.docGet<{ phaseTimeout?: { sla?: Record<string, number> }; retryFailed?: { on?: boolean; times?: number } }>("auto", "rules");
+    const qa = this.qa?.runsFor(this.key(i)).find((r) => r.status === "queued" || r.status === "running");
+    const quota = !run && last?.status === "failed" && i.status === "todo" ? quotaReset(last.error, new Date(last.updatedAt)) : null;
+    return {
+      status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, blocked: !!i.blocked?.length, leadDeciding: !!i.leadDeciding,
+      budgetHold: !!i.budgetHold, waitingDeps: !!i.waitingDeps, waitingRestart: !!i.waitingRestart,
+      quotaUntil: quota && quota.getTime() > Date.now() ? quota.toISOString() : null,
+      depsPending: i.status === "todo" || i.status === "backlog" ? this.depsPending(i).map((d) => this.key(d)) : [],
+      run: run ? { agent: run.agent, pending: run.status === "pending" } : null,
+      qa: qa ? { id: qa.id, status: qa.status } : null,
+      hubOp: this.hubOps.get(i.id)?.at(-1) ?? null,
+      lastRun: last ? { status: last.status, error: last.error } : null,
+      failStreak: this.failStreak(i, runs), retryLimit: R?.retryFailed?.on === false ? -1 : R?.retryFailed?.times ?? 1, canBoost: this.canBoost(i),
+      stuck: i.stuck?.reason ?? null,
+      pr: i.pr ? { number: i.pr.number, state: i.pr.state, guard: i.pr.guard ?? null, reviewed: !!i.pr.reviewed, local: !!i.pr.local, ciFailing: i.pr.ci?.state === "failing" || i.pr.checks === "failing" } : null,
+      seniorSkipped: !!i.seniorSkipped, hasRepo: !!p?.repo && !this.simulate,
+      lead: L?.agent ?? null, autoMerge: !!L && (L.mergePolicy === "auto" || !!i.mergeApproved || i.labels.includes("hotfix")), leadAccepts: this.leadAccepts(i),
+      sla: { understand: 15, plan: 15, do: 45, test: 30, review: 20, ...R?.phaseTimeout?.sla },
+      humanWaitMin: L ? L.humanWaitMin ?? 30 : 0,
+      preparing: this.preparing.has(i.id),
+    };
+  }
+  /**
+   * 重新判定这张单在等谁；和当前记录不是同一次交接就记一条新的。
+   * 孤儿判定只在巡检时落记录：平时保存瞬间看到的「没人负责」多半是两步之间的过渡。
+   */
+  private track(issueId: number, periodic = false): { h: HandoffRow; w: Wait } | null {
+    const i = this.getIssue(issueId);
+    if (!i) return null;
+    const w = classify(this.facts(i));
+    const open = this.store.handoffOpen(issueId);
+    if (open && sameWait(open, w)) return { h: open, w };
+    if (w.code === "closed") { if (open) { this.store.handoffClose(issueId, "closed"); this.waitCache = null; this.emit("issue"); } return null; }
+    if (w.orphan && !periodic) return open ? { h: open, w } : null;
+    const h = this.store.handoffPush(issueId, { to: w.to, owner: w.owner, code: w.code, reason: w.reason, due: w.dueMin != null ? new Date(Date.now() + w.dueMin * 60_000).toISOString() : null, rescue: w.rescue ?? null });
+    this.waitCache = null;
+    return { h, w };
+  }
+  private waitCache: Map<number, HandoffRow> | null = null;
+  /** 当前交接记录（给界面） */
+  private waitOf(issueId: number) {
+    this.waitCache ??= new Map(this.store.handoffsOpen().map((h) => [h.issueId, h]));
+    const h = this.waitCache.get(issueId);
+    return h ? { to: h.to, owner: h.owner, code: h.code, reason: h.reason, since: h.at, due: h.due } : null;
+  }
+  /**
+   * 巡检：逐张核对未结束的工作项。到期限还没结果、且记录里写了该怎么接着推的，推一步；
+   * 一小时内已经救过两次还卡住，就交给人并写明原因。只看状态，不调模型（交给负责人决定的那一步除外）。
+   */
+  async watch(act = true): Promise<number> {
+    let acted = 0;
+    for (const x of this.issues()) {
+      if ((x.status === "done" || x.status === "canceled") && !this.waitOf(x.id)) continue;
+      const t = this.track(x.id, true);
+      if (!act) continue;
+      if (!t || !t.h.rescue || t.h.handled || !t.h.due || Date.parse(t.h.due) > Date.now() || !sameWait(t.h, t.w)) continue;
+      this.store.handoffPatch(t.h.id, { handled: 1 });
+      try { if (await this.rescue(this.getIssue(x.id)!, t.h)) acted++; } catch (e) { this.addComment(x.id, "system", "system", `🧭 自动恢复失败：${(e as Error).message}`); }
+    }
+    this.waitCache = null;
+    return acted;
+  }
+  private async rescue(i: Issue, h: HandoffRow): Promise<boolean> {
+    const key = this.key(i);
+    if (h.rescue === "lead") return this.leadDecide(i, h);
+    const recent = this.store.handoffList(i.id, 40).filter((r) => r.outcome === "rescued" && Date.now() - Date.parse(r.at) < 60 * 60_000).length;
+    if (recent >= 2) {
+      i.stuck = { at: now(), reason: h.reason };
+      this.save(i);
+      this.addComment(i.id, "system", "system", `🧭 一小时内已经自动恢复 ${recent} 次，仍然卡住（${h.reason}）。不再自动处理，交给你`);
+      this.notify.push("review", `${key} 卡住了，需要你处理`, `${i.title}：${h.reason}。已自动恢复 ${recent} 次仍未解决。`, key);
+      this.emit("issue");
+      return true;
+    }
+    // 结束这条记录：推了之后还是没人负责，下一轮巡检会重新记一条，再到期就是第二次恢复（一小时内两次封顶）
+    this.store.handoffClose(i.id, "rescued");
+    this.waitCache = null;
+    if (h.rescue === "retry") return this.retryFailed(key);
+    if (h.rescue === "lead-accept") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，补做一次`); await this.leadAccept(i, "巡检补做"); return true; }
+    if (h.rescue === "deliver") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，重新进行`); await this.afterDeliver(i); return true; }
+    if (h.rescue === "start") {
+      if (!i.assignee || this.activeRun(i.id)) return false;
+      this.addComment(i.id, "system", "system", `🧭 ${h.reason}，接着推进`);
+      if (i.lifecycleDone && i.status !== "todo") { i.status = "in_review"; i.phase = null; this.save(i); await this.afterDeliver(i); return true; }
+      const act = i.phases.findLast((r) => r.result === "active" || r.result === "blocked");
+      if (act?.phase === "test") { act.result = "cancelled"; act.endedAt = now(); act.note = "验收中断，重新提交后重跑"; this.enterPhase(i, "do"); i.retest = true; }
+      i.blocked = null;
+      i.waitingRestart = false;
+      this.save(i);
+      await this.startRun(i, "巡检", { resume: i.status === "in_progress" && !!i.phase });
+      return true;
+    }
+    return false;
+  }
+  /** 等人超过期限：让项目负责人看一眼，代为决定。每次交接只问一次 */
+  private async leadDecide(i: Issue, h: HandoffRow): Promise<boolean> {
+    const L = this.leadOf(i), p = this.proj(i.projectId);
+    if (!L || !p || !this.store.getAgent(L.agent)) return false;
+    const key = this.key(i);
+    const mins = Math.round((Date.now() - Date.parse(h.at)) / 60000);
+    const canMerge = (h.code === "guard-size" || h.code === "guard-other") && i.pr?.state === "open";
+    const canReturn = h.code.startsWith("guard-") && !!i.assignee;
+    const canRetry = ["stuck", "run-failed", "no-pr"].includes(h.code) && !!i.assignee;
+    const choices = [canMerge ? "合并" : "", canReturn ? "退回" : "", canRetry ? "重试" : "", "等人"].filter(Boolean);
+    if (choices.length === 1) return false;
+    this.addComment(i.id, "system", "system", `🧭 已经等你 ${mins} 分钟（${h.reason}）。按项目设置交给 ${L.agent} 代为决定`);
+    this.emit("issue");
+    const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, key) : null;
+    const recent = this.comments(i.id).slice(-8).map((c) => `[${c.author}] ${c.body.slice(0, 600)}`).join("\n\n");
+    const input = [
+      `你是项目「${p.name}」的负责人。${key}「${i.title}」停在等人处理已经 ${mins} 分钟：${h.reason}。人暂时没有回应，请你代为决定下一步。`,
+      i.pr ? `PR #${i.pr.number}（分支 ${i.pr.branch}）。${dir ? `代码在 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD --stat\` 看改动范围，需要时再看具体文件。` : ""}只读，不要修改、提交或推送。` : "",
+      `需求与验收标准：\n${i.description.slice(0, 3000)}`,
+      `最近的记录：\n${recent}`,
+      `可选的决定：${choices.map((c) => `「${c}」`).join("、")}。\n- 合并：你确认这次改动符合需求、风险可接受，代替人放行（测试和 CI 仍然必须通过）。\n- 退回：有必须修改的问题，写清楚要改什么，交回开发。\n- 重试：问题是偶发的或已经解除，让智能体从中断处接着做。\n- 等人：这件事确实需要人来判断（拿不准、涉及产品方向或高风险改动），写明需要人看什么。`,
+      `拿不准就选「等人」。最后一行必须是「决定：${choices.join(" / ")}」之一，例如「决定：${choices[0]}」。`,
+    ].filter(Boolean).join("\n\n");
+    const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 20 * 60_000, priority: 1 }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
+    const text = (r.result ?? "").trim();
+    const pick = /决定[:：]\s*(合并|退回|重试|等人)/.exec(text.split("\n").filter((l) => l.trim()).at(-1) ?? "")?.[1];
+    const cur = this.getIssue(i.id)!;
+    // 等负责人的这段时间里人已经处理了（状态变了）：不再动
+    const now0 = classify(this.facts(cur));
+    if (now0.code !== h.code || now0.to !== "human") { this.addComment(cur.id, "system", "system", "🧭 负责人给出决定前这张单已经有了新进展，决定作废"); return false; }
+    if (r.status !== "completed" || !pick || !choices.includes(pick) || pick === "等人") {
+      this.addComment(cur.id, L.agent, "lead", pick === "等人" ? `🧭 负责人看过了，这件事需要你来决定\n\n${text.slice(-3000)}` : `🧭 负责人没有给出明确决定（${(r as { error?: string }).error ?? "最后一行不是「决定：…」"}），继续等你`);
+      this.notify.push("review", `${key} 需要你决定`, `${cur.title}：${h.reason}。负责人看过后认为需要人来判断。`, key);
+      this.leadLog(p, `${key} 等人超时，看过后仍需你决定`);
+      return true;
+    }
+    this.leadLog(p, `${key} 等人 ${mins} 分钟无回应，代为决定：${pick}`);
+    this.addComment(cur.id, L.agent, "lead", `🧭 代为决定：${pick}\n\n${text.slice(-4000)}`);
+    cur.stuck = null;
+    if (pick === "合并") {
+      cur.mergeApproved = { by: L.agent, at: now() };
+      if (cur.pr) { cur.pr.guard = null; cur.pr.reviewed = false; }
+      cur.seniorSkipped = false;
+      this.save(cur);
+      await this.afterDeliver(cur);
+    } else if (pick === "退回") {
+      if (cur.pr) cur.pr.guard = null;
+      cur.status = "todo"; cur.lifecycleDone = false; cur.resumeFrom = "do";
+      this.save(cur);
+      await this.syncStatusRemote(cur).catch(() => []);
+      await this.startRun(this.getIssue(cur.id)!, L.agent);
+    } else {
+      this.save(cur);
+      if (cur.status === "in_review" && cur.lifecycleDone) await this.afterDeliver(cur);
+      else await this.startRun(this.getIssue(cur.id)!, L.agent);
+    }
+    return true;
+  }
+  /** 等你处理的工作项，等得最久的在前 */
+  waiting() {
+    const its = new Map(this.issues().map((i) => [i.id, i]));
+    return this.store.handoffsOpen().filter((h) => h.to === "human" && its.has(h.issueId)).sort((a, b) => a.at.localeCompare(b.at))
+      .map((h) => { const i = its.get(h.issueId)!; return { key: this.key(i), title: i.title, projectId: i.projectId, code: h.code, reason: h.reason, since: h.at, due: h.due }; });
+  }
+  /** 最近 days 天，时间花在等谁上（分钟），按项目和去向汇总 */
+  waitStats(days = 7) {
+    const its = new Map(this.issues().map((i) => [i.id, i]));
+    const out = new Map<string, { projectId: string; to: string; minutes: number; n: number }>();
+    for (const r of this.store.handoffMinutes(new Date(Date.now() - days * 86400_000).toISOString())) {
+      const i = its.get(r.issueId);
+      if (!i || r.to === "none") continue;
+      const k = `${i.projectId}|${r.to}`;
+      const o = out.get(k) ?? { projectId: i.projectId, to: r.to, minutes: 0, n: 0 };
+      o.minutes += r.minutes; o.n += r.n;
+      out.set(k, o);
+    }
+    return [...out.values()].map((o) => ({ ...o, minutes: Math.round(o.minutes) }));
+  }
   key(i: Issue) { return `${this.proj(i.projectId)?.key ?? "?"}-${i.number}`; }
   private comments(issueId: number): Comment[] { return this.snapshot().comments.get(issueId) ?? []; }
   find(ref: string | number): Issue {
@@ -367,6 +572,8 @@ export class Work {
       runs: runs.length, activeRuns: runs.filter((r) => !TERMINAL.has(r.status)).length, failStreak: this.failStreak(i, runs),
       /** 这张单的运行实际用过哪些模型；canBoost：还能按质量信号升级一次 */
       models: [...new Set(runs.map(modelLabel).filter(Boolean))], canBoost: this.canBoost(i),
+      /** 现在在等谁（交接记录）：to 去向 · owner 具体是谁 · reason 原因 · since 从什么时候 · due 最晚什么时候该有结果 */
+      wait: this.waitOf(i.id),
       /** 上次运行因额度用完失败：预计恢复时间（之后哨兵自动续跑） */
       quotaUntil: last?.status === "failed" && i.status === "todo" ? quotaReset(last.error, new Date(last.updatedAt))?.toISOString() ?? null : null,
       /** 运行已提交但还在等并发槽位 */
@@ -1107,6 +1314,7 @@ export class Work {
     // 合并方式决定改动会不会不经人确认就进开发分支，改动必须留痕
     if (patch.mergePolicy && patch.mergePolicy !== beforeMerge) this.leadLog(p, `合并方式：${patch.mergePolicy === "manual" ? "手动" : "自动"}`);
     if (patch.acceptance && patch.acceptance !== beforeAccept) this.leadLog(p, `最终验收：${patch.acceptance === "lead" ? "负责人验收（人事后抽查）" : "由人验收"}`);
+    if (patch.humanWaitMin !== undefined) this.leadLog(p, patch.humanWaitMin > 0 ? `等人超过 ${patch.humanWaitMin} 分钟交给负责人代为决定` : "等人不设期限，只等人处理");
     this.saveProj(p);
     this.emit("project");
     // 改为负责人验收：已经合并、在等人验收的工作项按新规则处理
@@ -1125,7 +1333,8 @@ export class Work {
     return !!L && L.acceptance === "lead" && i.status === "in_review" && i.pr?.state === "merged" && !i.pr.local && !i.blocked
       && i.pr.checks !== "failing" && i.pr.ci?.state !== "failing";
   }
-  private async leadAccept(i: Issue, why: string) {
+  private leadAccept(i: Issue, why: string) { return this.op(i.id, "lead-accept", () => this.leadAcceptInner(i, why)); }
+  private async leadAcceptInner(i: Issue, why: string) {
     const cur = this.getIssue(i.id);
     if (!cur || !this.leadAccepts(cur)) return;
     const L = this.leadOf(cur)!;
@@ -1282,6 +1491,7 @@ export class Work {
       parent: i.parentId && this.getIssue(i.parentId) ? this.view(this.getIssue(i.parentId)!) : null,
       childList: this.issues().filter((x) => x.parentId === i.id).map((x) => this.view(x, true)),
       activity: this.comments(i.id),
+      handoffs: this.store.handoffList(i.id, 60),
       runList: this.runsOf(i.id).reverse().map((r) => ({ id: r.id, agent: r.agent, status: r.status === "pending" ? "running" : r.status, startedAt: r.createdAt, error: r.error, cost: this.runCost(r) })),
     };
   }
@@ -1702,6 +1912,7 @@ export class Work {
       return null;
     }
     i.budgetHold = false;
+    i.stuck = null;
     // 上次因基础设施原因中断：从中断的阶段继续，不新开一轮（轮次只留给「评审不通过、重来」）
     let resume = !!opts.resume;
     if (!resume && i.resumeFrom && i.cycle > 0) {
@@ -2203,7 +2414,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   }
 
   /** 交付后：项目负责人审核、护栏检查、按合并策略处理 PR、通知 */
-  private async afterDeliver(i: Issue) {
+  private afterDeliver(i: Issue) { return this.op(i.id, "deliver", () => this.afterDeliverInner(i)); }
+  private async afterDeliverInner(i: Issue) {
     // 兜底：执行阶段那次提交可能因为 git 锁等原因失败（错误只回给了智能体），
     // 导致工作目录里有提交却没登记为交付物 —— 不会合并、依赖它的单也永远等不到。这里再登记一次
     if (!i.pr) {
@@ -2367,7 +2579,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   /** 正在做资深评审的工作项（不需要人处理） */
   private seniorRunning = new Set<number>();
   /** 等 PR 最新提交的 CI 跑完（最多 timeoutMs），返回最终 / 最新的结果；查不到时返回 null（不阻塞流程） */
-  private async waitCi(i: Issue, timeoutMs = 15 * 60_000, everyMs = 30_000): Promise<CiStatus | null> {
+  private waitCi(i: Issue, timeoutMs = 15 * 60_000, everyMs = 30_000): Promise<CiStatus | null> { return this.op(i.id, "ci", () => this.waitCiInner(i, timeoutMs, everyMs)); }
+  private async waitCiInner(i: Issue, timeoutMs: number, everyMs: number): Promise<CiStatus | null> {
     const p = this.proj(i.projectId);
     const dv = p ? deliveryOf(p) : null;
     const cmd = dv?.testCmd?.trim();
@@ -2546,7 +2759,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
    * 资深评审：对整个 PR 做一次全面评审（被护栏拦下的大改动 / 受保护路径）。
    * pass：放行；returned：带着意见交回开发（已安排续跑）；skip：评审没给出结论或次数用完，交给人。
    */
-  private async seniorReview(i: Issue, why: string): Promise<"pass" | "returned" | "skip"> {
+  private seniorReview(i: Issue, why: string) { return this.op(i.id, "senior-review", () => this.seniorReviewInner(i, why)); }
+  private async seniorReviewInner(i: Issue, why: string): Promise<"pass" | "returned" | "skip"> {
     const R = this.settings.guard().reviewer;
     const p = this.proj(i.projectId);
     if (!R?.agent || !i.pr || !p || !this.store.getAgent(R.agent)) return "skip";
@@ -2602,7 +2816,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
    * 视觉评审：前端工作项的页面验收通过后，把验收截图交给能看图的智能体看成品。
    * 返回评审意见（需要修改）或 null（通过 / 不适用 / 没给出结论——都不拦）。
    */
-  private async visualReview(issueId: number, qaRun: string, runId: string): Promise<string | null> {
+  private visualReview(issueId: number, qaRun: string, runId: string) { return this.op(issueId, "visual-review", () => this.visualReviewInner(issueId, qaRun, runId)); }
+  private async visualReviewInner(issueId: number, qaRun: string, runId: string): Promise<string | null> {
     const V = this.settings.get().qa.visual;
     const i = this.getIssue(issueId);
     if (!V?.on || !V.agent || !i || !this.store.getAgent(V.agent) || V.agent === i.assignee) return null;

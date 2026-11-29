@@ -482,6 +482,10 @@ button.hotfix:hover { background: color-mix(in srgb, var(--failed) 8%, var(--pan
 .lane { border: 1px dashed var(--border-strong); border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
 .lane-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .lane .bcol-empty { padding: 10px 0; border: none; }
+.tq.tq2 { grid-template-columns: minmax(260px, 1fr) minmax(0, 2.4fr); min-height: 0; }
+.tq .bcol { max-width: none; }
+.tq.tq2 .bcol { min-height: 200px; }
+.tq-lanes { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px; align-content: start; }
 .qcard { cursor: pointer; }
 .qwait { font-size: 12px; color: var(--cancelled); margin-top: 6px; }
 .qlive { display: flex; gap: 10px; margin-top: 8px; align-items: center; }

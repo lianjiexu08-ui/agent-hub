@@ -18,6 +18,8 @@ export interface Rules {
   queueWait: { on: boolean; minutes: number };
   retryFailed: { on: boolean; times: number };
   confirmReminder: { on: boolean; hours: number };
+  /** 交接记录的自动处理总开关：关掉后只记录「在等谁」、不自动恢复、不交给负责人代为决定 */
+  watch: { on: boolean };
 }
 export interface Job { id: string; name: string; cron: string; action: "sentinel" | "sync" | "report" | "create" | "regression" | "lead"; system?: boolean; on: boolean; projectId?: string; params?: { title: string; description: string; assignee: string }; history: { at: string; ok: boolean; result: string; manual: boolean }[]; lastAt?: string; nextAt?: string | null }
 
@@ -27,6 +29,7 @@ const DEFAULT_RULES: Rules = {
   queueWait: { on: true, minutes: 15 },
   retryFailed: { on: true, times: 1 },
   confirmReminder: { on: true, hours: 4 },
+  watch: { on: true },
 };
 const DEFAULT_JOBS: Job[] = [
   { id: "j_sentinel", name: "哨兵巡检", cron: "* * * * *", action: "sentinel", system: true, on: true, history: [] },
@@ -143,6 +146,11 @@ export class Automation {
   async sentinel(): Promise<number> {
     const R = this.rules();
     let acted = 0;
+    // 交接记录：逐张核对「在等谁」，孤儿和超时的按记录接着推（总开关关掉时只记录）
+    try {
+      const n = await this.work.watch(R.watch?.on !== false);
+      if (n) { acted += n; this.addLog("watch", `交接检查处理了 ${n} 张卡住的工作项`); }
+    } catch { /* 交接检查出错不影响其余巡检 */ }
     for (const x of this.work.health() as NonNullable<ReturnType<Work["health"]>[number]>[]) {
       const st = this.state.get(x.key) ?? { level: 0 };
       this.state.set(x.key, st);
