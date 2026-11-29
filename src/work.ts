@@ -1960,16 +1960,20 @@ export class Work {
     this.maybeBoost(cur0);
     const prev = this.runsOf(i.id).at(-1);
     const rt = this.rtOf(i.assignee!, cur0);
-    const same = resume && cur0.session && cur0.session.agent === i.assignee && cur0.session.cycle === i.cycle && (!cur0.session.rt || cur0.session.rt === rt);
-    cur0.session = same ? { ...cur0.session!, prevTask: prev?.id ?? null, rt } : { id: randomUUID(), agent: i.assignee!, cycle: i.cycle, started: false, prevTask: null, rt };
-    const continuing = !!same && (cur0.session.started || this.builtinHasHistory(cur0.session.prevTask));
+    const sameAgent = !!cur0.session && cur0.session.agent === i.assignee && (!cur0.session.rt || cur0.session.rt === rt);
+    const same = resume && sameAgent && cur0.session!.cycle === i.cycle;
+    // 新开了一轮（评审不通过、验收连续不过……），负责的智能体和模型都没变：接着原来的会话，它记得上一轮试过什么
+    const carry = !same && sameAgent && cur0.session!.cycle < i.cycle;
+    cur0.session = same || carry ? { ...cur0.session!, cycle: i.cycle, prevTask: prev?.id ?? null, rt } : { id: randomUUID(), agent: i.assignee!, cycle: i.cycle, started: false, prevTask: null, rt };
+    const continuing = (same || carry) && (cur0.session.started || this.builtinHasHistory(cur0.session.prevTask));
     cur0.session.continuing = continuing;
     if (!same) cur0.altSessions = {};
     this.save(cur0);
-    const input = continuing ? this.continueInput(cur0) : this.buildInput(cur0, resume);
+    const input = continuing ? (carry && !resume ? this.newRoundInput(cur0) : this.continueInput(cur0)) : this.buildInput(cur0, resume);
     const task = this.runtime.submit(i.assignee!, input, { source: "issue", issueId: i.id, hops: opts.hops ?? 0, priority: i.priority });
     if (!resume) void this.linearHandoff(i.id, "start");
-    this.addComment(i.id, "system", "system", continuing ? `▶ ${i.assignee} 接着上次的进度继续「${PHASE_LABEL[(cur0.phase ?? cur0.resumeFrom ?? "do") as keyof typeof PHASE_LABEL]}」（由 ${by} 触发，保留之前的对话，第 ${i.cycle} 轮）`
+    this.addComment(i.id, "system", "system", continuing && carry && !resume ? `▶ ${i.assignee} 开始第 ${i.cycle} 轮（由 ${by} 触发，接着上一轮的对话，先说明上一轮错在哪）`
+      : continuing ? `▶ ${i.assignee} 接着上次的进度继续「${PHASE_LABEL[(cur0.phase ?? cur0.resumeFrom ?? "do") as keyof typeof PHASE_LABEL]}」（由 ${by} 触发，保留之前的对话，第 ${i.cycle} 轮）`
       : resume ? `▶ ${i.assignee} 从「${PHASE_LABEL[(cur0.phase ?? cur0.resumeFrom ?? "do") as keyof typeof PHASE_LABEL]}」继续（由 ${by} 触发，仍是第 ${i.cycle} 轮）` : `▶ ${i.assignee} 开始执行（由 ${by} 触发），第 ${i.cycle} 轮`, task.id);
     this.emit("issue");
     return task;
@@ -1984,6 +1988,19 @@ export class Work {
   }
 
   /** 带着原对话续跑时发的那一句：不重复整份需求，提醒它接着做、别重来 */
+  /** 新的一轮、接着原会话：说清上一轮为什么没通过，要求先指出错在哪再动手（会话可能被压缩过，原因要随消息带上） */
+  private newRoundInput(i: Issue): string {
+    const prevCycle = i.cycle - 1;
+    const fail = i.phases.filter((r) => r.cycle === prevCycle && r.result === "fail").at(-1);
+    const tf = this.testFailures(i).filter((x) => x.cycle === prevCycle).at(-1);
+    const notes = this.comments(i.id).filter((c) => (c.kind === "user" || c.kind === "lead") && c.createdAt >= (i.phases.find((r) => r.cycle === prevCycle)?.startedAt ?? "")).slice(-3);
+    return [
+      `${this.key(i)} 开始第 ${i.cycle} 轮。上一轮（第 ${prevCycle} 轮）没有通过${fail ? `，卡在「${PHASE_LABEL[fail.phase]}」：${fail.note}` : "。"}`,
+      tf ? `\n上一轮最后一次验收的完整记录：\n${tf.report.slice(0, 6000)}` : "",
+      notes.length ? `\n这期间的意见：\n${notes.map((c) => `[${c.author}] ${c.body.slice(0, 1500)}`).join("\n\n")}` : "",
+      "\n先用两三句话说明：上一轮错在哪、这一轮打算怎么改（不要重复上一轮已经证明不行的做法）。然后从「需求理解」开始重新走生命周期，每个阶段完成后照常调用 report_phase。工作目录里上一轮的改动都还在，按需要保留或修改。",
+    ].filter(Boolean).join("\n");
+  }
   private continueInput(i: Issue): string {
     if (i.retest && (i.phase ?? i.resumeFrom) === "do") return [
       `（服务重启打断了 Hub 对 ${this.key(i)} 的验收，不是你的问题。上面是你之前的完整过程，工作目录里的改动都还在。）`,
