@@ -169,6 +169,7 @@
     "effort": "high",
     "delegation": "none",
     "runtime": "claude-code",
+    "cliModel": "opus",
     "skills": [
       "ui-visual-design"
     ]
