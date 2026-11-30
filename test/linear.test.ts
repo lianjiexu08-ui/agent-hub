@@ -39,6 +39,8 @@ const creates: Record<string, unknown>[] = [];
 const comments: { issueId: string; body: string }[] = [];
 /** 下一次 issueUpdate 返回失败，用来验证失败会被记录下来 */
 let failUpdate = false;
+/** 下一次 issueCreate 返回失败，用来验证创建时推送失败会在下次同步时补推 */
+let failCreate = false;
 const issueQueries: { after?: string | null; filter?: { updatedAt?: { gt: string } } | null }[] = [];
 let seq = 100;
 const state = (id: string) => STATES.find((s) => s.id === id)!;
@@ -63,6 +65,7 @@ const server = createServer(async (req, res) => {
     return ok({ team: { issues: { nodes: page.map(toIssue), pageInfo: { hasNextPage: more, endCursor: more ? String(start + 100) : null } } } });
   }
   if (query.includes("issueCreate")) {
+    if (failCreate) { failCreate = false; res.statusCode = 502; return res.end("bad gateway"); }
     creates.push(variables.input);
     const n = ++seq;
     const r: Remote = { id: `lin-${n}`, identifier: `ENG-${n}`, title: variables.input.title, description: variables.input.description ?? "", priority: variables.input.priority ?? 0, url: `https://linear.app/x/issue/ENG-${n}`, updatedAt: new Date().toISOString(), stateId: "s-todo", labels: [] };
@@ -481,4 +484,29 @@ test("流转规则：做完可提测时按配置改 Linear 状态并指派给测
   assert.ok(updates.some((u) => u.input.stateId === "s-review"), "做完时改成配置的 In Review");
   assert.equal(updates.filter((u) => u.input.assigneeId).length, 1, "只改一次指派人");
   assert.ok(work.detail(v.key).activity.some((c) => /已指派给 QA（可以提测）/.test(c.body)));
+});
+
+test("没明确勾选的建单（本机 Claude Code 等拿令牌调接口）按项目开关推到 Linear；推送失败下次同步补推", async () => {
+  const { store, settings, work } = setup();
+  store.docPut("secrets", "global", { linearToken: "lin_api_test" });
+  const g = settings.get();
+  g.linear = { connected: true, viewer: "Tester", keyHint: "lin_…test", teams: [{ id: "team-1", key: "ENG", name: "Engineering" }], connectedAt: new Date().toISOString() };
+  store.docPut("settings", "global", { id: "global", ...g });
+  const p = work.saveProject({ name: "接口建单", key: "APIC" });
+  await work.connectLinear(p.id, "team-1");
+  creates.length = 0;
+  // 接口默认记成「我」，但没传 linear：按项目开关推
+  const a = await work.create({ projectId: p.id, title: "外部会话建的后续单", status: "backlog" });
+  assert.ok(work.find(a.key).linear, "没勾选也按项目开关推了");
+  assert.equal(creates.length, 1);
+  // 创建时推送失败：记下待补推，下次同步补上
+  failCreate = true;
+  const b = await work.create({ projectId: p.id, title: "建单时网络不通", status: "backlog" });
+  assert.equal(work.find(b.key).linear, null);
+  assert.equal(work.find(b.key).linearPending, true);
+  await work.syncLinear(p.id);
+  const fixed = work.find(b.key);
+  assert.ok(fixed.linear, "同步时补推了");
+  assert.equal(fixed.linearPending, undefined);
+  assert.match(work.detail(b.key).activity.map((x: { body: string }) => x.body).join("\n"), /补建了 Linear/);
 });

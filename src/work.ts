@@ -56,6 +56,7 @@ export interface Issue {
     /** 最近一次按流转规则交接的阶段与轮次，如 "deliver:1"（同一阶段同一轮只交接一次） */
     handedOff?: string } | null;
   pr: PR | null; phases: PhaseRec[]; cycle: number; phase: Phase | null;
+  /** 应该推到 Linear、但创建时推送失败（网络等）：下次 Linear 同步时重推 */ linearPending?: boolean;
   /** 因网络抖动自动续跑的次数（成功一次即清零） */ netRetries?: number;
   /**
    * 智能体会话：同一张单、同一负责人、同一轮用同一个会话。被中断（网络、重启）后带着原来的对话接着跑，
@@ -1301,6 +1302,16 @@ export class Work {
     // 来源不是 Linear 时不导入，但只要开了推送，已关联的工作项照样写回
     if (!this.canImportLinear(p) && !this.canPushLinear(p)) throw new WorkError(`工作项来源是「${this.sourceLabel(p)}」，且未开启推送到 Linear，没有可同步的内容`);
     let imported = 0, skipped = 0, pushed = 0, pulled = 0;
+    // 创建时没推成的（网络不通等）：先补推，免得一次失败就永远不在 Linear 上
+    if (this.canPushLinear(p)) for (const i of this.issues().filter((x) => x.projectId === id && x.linearPending && !x.linear)) {
+      const ln = await this.pushLinearNew(i).catch(() => null);
+      if (!ln) continue;
+      const cur = this.getIssue(i.id)!;
+      cur.linearPending = undefined;
+      this.save(cur);
+      this.addComment(i.id, "system", "system", `↗ 补建了 Linear ${ln}（创建时没推成）`);
+      pushed++;
+    }
     const mine = this.issues().filter((i) => i.projectId === id);
     const touched = new Set<number>();
     if (this.canImportLinear(p)) {
@@ -1755,10 +1766,15 @@ export class Work {
     }
     this.save(i);
     const n = (input.github ?? (actor !== ME && flowOf(this.proj(i.projectId)!).agentPush.github)) ? await this.pushNew(i).catch(() => null) : null;
-    // 人建单时按勾选决定；智能体建的（比如拆出来的子单）按项目「新建工作项时同时创建 Linear issue」的设置
+    // 界面建单会明确传勾选结果，按勾选决定；没传的（智能体、本机 Claude Code 等拿令牌调接口建的）
+    // 一律按项目「新建工作项时同时创建 Linear issue」的设置——不能因为接口默认记成「我」就漏推
     const fl = flowOf(this.proj(i.projectId)!);
-    const wantLinear = input.linear ?? (actor !== ME && fl.agentPush.linear);
-    const ln = wantLinear ? await this.pushLinearNew(i).catch((e) => { this.addComment(i.id, "system", "system", `⚠ 创建 Linear issue 失败：${(e as Error).message}`); return null; }) : null;
+    const wantLinear = input.linear ?? fl.agentPush.linear;
+    const ln = wantLinear ? await this.pushLinearNew(i).catch((e) => {
+      i.linearPending = true;
+      this.addComment(i.id, "system", "system", `⚠ 创建 Linear issue 失败：${(e as Error).message}\n下次 Linear 同步时会自动重试`);
+      return null;
+    }) : null;
     this.save(i);
     const depNote = i.dependsOn?.length ? `，依赖 ${i.dependsOn.map((d) => this.key(this.getIssue(d)!)).join("、")}` : "";
     this.addComment(i.id, "system", "system", `${actor} 创建了${input.hotfix ? " ⚡ Hotfix" : "工作项"}${depNote}${n ? `，并创建了 GitHub #${n}` : ""}${ln ? `，并创建了 Linear ${ln}` : ""}`);
