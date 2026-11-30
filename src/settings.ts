@@ -3,6 +3,7 @@
  * 密钥（Anthropic API Key、GitHub Token）单独存放，任何接口都只返回掩码。
  */
 import Anthropic from "@anthropic-ai/sdk";
+import { createHash } from "node:crypto";
 import type { Store } from "./db.ts";
 import { DEFAULT_NOTIFY, type NotifyConfig } from "./notify.ts";
 import { GitHub } from "./github.ts";
@@ -37,7 +38,7 @@ export interface Provider {
   models?: string[];
 }
 export interface ModelEntry { id: string; label: string; modelId: string; providerId: string; enabled: boolean; builtin?: boolean; desc?: string; price?: string; tag?: string; /** 每百万 tokens 的输入价格（美元） */ inputPrice?: number; /** 每百万 tokens 的输出价格（美元） */ outputPrice?: number }
-export interface GuardConfig { isolation: "worktree" | "container"; network: "allowlist" | "open"; protectedBranches: string[]; protectedPaths: string[]; maxDiff: number; requireTests: boolean;
+export interface GuardConfig { /** worktree = 独立工作目录（不限制写入）；sandbox = 独立工作目录 + 只能写所属工作项的目录（macOS 沙箱）。container 是旧值，按 sandbox 处理 */ isolation: "worktree" | "sandbox" | "container"; /** 写入隔离时额外允许写的目录 */ writeAllow?: string[]; network: "allowlist" | "open"; protectedBranches: string[]; protectedPaths: string[]; maxDiff: number; requireTests: boolean;
   /**
    * 资深评审代替人放行：只因「改动超过行数上限」或「涉及这些受保护路径」被拦时，交给 agent 对整个 PR 做一次评审，
    * 结论通过就照常自动合并，否则带着意见交回开发。测试 / CI 不过、涉及其余受保护路径仍然要人。
@@ -50,7 +51,12 @@ export interface QASettings { schedule: "auto" | "serial"; maxParallel: number; 
   /** 内置驱动用的 Chrome / Chromium 路径；不填则自动查找常见安装位置 */
   chromePath?: string;
   /** DevEye Chrome 扩展的 dist 目录（engine = deveye 时需要） */
-  deveyeExtension?: string }
+  deveyeExtension?: string;
+  /**
+   * 视觉评审：前端工作项页面验收通过后，把验收截图交给 agent 看成品（要用能读图片的底座，如 claude-code）。
+   * 需要修改就带着具体改法退回执行阶段，每张单最多退回 max 次；没有截图、智能体不存在时跳过。
+   */
+  visual?: { on: boolean; agent: string; max: number } }
 export interface LinearConfig {
   connected: boolean;
   viewer?: string;
@@ -74,6 +80,12 @@ export interface GlobalSettings {
    * model 为空表示用该 CLI 的默认模型。
    */
   fallback: { on: boolean; chain: { runtime: string; model: string }[]; /** 智能体自己的模型前面排队达到几个时，溢出到有空位的兜底模型；0 = 不溢出 */ overflow?: number };
+  /**
+   * 按质量信号升级：工作项返工达到 reworks 次、连续没跑完、或在理解 / 计划阶段拖了两倍时限，
+   * 之后这张单改用这里的底座和模型（角色、提示词、技能不变）。平时用便宜的模型，难啃的单才动用强模型。
+   * model 为空表示用该 CLI 的默认模型。
+   */
+  escalation: { on: boolean; runtime: string; model: string; reworks: number };
   budget: BudgetConfig;
   guard: GuardConfig;
   notify: NotifyConfig;
@@ -81,8 +93,8 @@ export interface GlobalSettings {
   github: { connected: boolean; method?: string; login?: string; scopes?: string[]; repos?: string[]; tokenHint?: string; connectedAt?: string; /** 「待审核」在 GitHub 上用哪个标签表示 */ reviewLabel?: string };
   linear: LinearConfig;
 }
-export interface Skill { id: string; name: string; description: string; instructions: string; createdBy: string; updatedAt: string }
-export interface Knowledge { id: number; projectId: string; kind: string; text: string; source: string; at: string; on: boolean }
+export interface Skill { id: string; name: string; description: string; instructions: string; createdBy: string; updatedAt: string; /** 常驻：挂载它的智能体每次都直接拿到正文，不靠它自己想起来 load_skill */ always?: boolean }
+export interface Knowledge { id: number; projectId: string; kind: string; text: string; source: string; at: string; on: boolean; /** 由哪些工作项的经历归纳出来（证据） */ evidence?: string[]; /** 被多少次经历印证 */ hits?: number; updatedAt?: string }
 
 const defaults = (): GlobalSettings => ({
   providers: [{ id: "anthropic", type: "anthropic", name: "Anthropic（官方）", baseUrl: "https://api.anthropic.com", method: "none", keyHint: null, verifiedAt: null }],
@@ -95,10 +107,11 @@ const defaults = (): GlobalSettings => ({
   concurrency: { model: Number(process.env.HUB_MAX_CONCURRENCY) || 8, issues: Number(process.env.HUB_MAX_ISSUES) || 10 },
   // 默认只兜底到 Claude Code（用它自己的默认模型）；pi 的供应商因机器而异，不写死，在设置里按本机检测到的模型添加
   fallback: { on: true, chain: [{ runtime: "claude-code", model: "" }] },
+  escalation: { on: true, runtime: "claude-code", model: "", reworks: 2 },
   budget: { daily: 50, perIssue: 10, perProject: {} },
   guard: { isolation: "worktree", network: "allowlist", protectedBranches: ["main", "release/*"], protectedPaths: [".github/**", "**/migrations/**", "infra/**", "**/auth/**", "**/payment/**"], maxDiff: 800, requireTests: true, access: "token", secrets: [] },
   notify: DEFAULT_NOTIFY,
-  qa: { schedule: "auto", maxParallel: 3, browser: "pool", headless: true, engine: "builtin" },
+  qa: { schedule: "auto", maxParallel: 3, browser: "pool", headless: true, engine: "builtin", visual: { on: true, agent: "ui-reviewer", max: 2 } },
   github: { connected: false, reviewLabel: "in-review" },
   linear: { connected: false },
 });
@@ -300,7 +313,7 @@ POST /api/…
 - 只写"用 Redis 缓存"，不写 key 设计、过期策略、击穿处理
 - 接口不给示例，开发时各自理解
 - 不提回滚，上线出问题只能干等` },
-  { id: "frontend-dev", name: "前端开发规范", description: "修改页面、组件、样式、交互时使用", instructions: `## 前端开发规范
+  { id: "frontend-dev", always: true, name: "前端开发规范", description: "修改页面、组件、样式、交互时使用", instructions: `## 前端开发规范
 
 ### 什么时候用
 修改页面的结构、样式、交互或前端数据流时。
@@ -328,6 +341,9 @@ POST /api/…
 - 数字用等宽数字字体对齐（\`font-variant-numeric: tabular-nums\`）
 - 深色模式：新增颜色要同时在浅色和深色下检查对比度
 
+### 视觉质量
+功能对、状态全只是及格线，页面还要**看起来像成熟的商业产品**。凡是改动用户能看到的界面，都按「界面视觉设计」（ui-visual-design；没有常驻时用 load_skill 加载）的做法设计，交付前截图自查，并把截图路径写进交付说明。
+
 ### 数据与安全
 - 密钥、内部地址、调试开关绝不进前端
 - 用户输入渲染前转义；富文本用白名单
@@ -343,12 +359,70 @@ POST /api/…
 - [ ] 深色模式下对比度正常
 - [ ] 没有把密钥或内部地址写进前端
 - [ ] 提交类操作防重复点击
+- [ ] 按「界面视觉设计」在 1440 宽度下截图自查过，截图路径写进了交付说明
 
 ### 常见错误
 - 只做"有数据"的路径，空和错的时候页面一片空白
 - 用 \`div\` 当按钮，鼠标能用、键盘不能
 - 硬编码颜色，深色模式下看不清
 - 错误提示直接弹 \`err.message\`（含堆栈或英文原文）` },
+  { id: "ui-visual-design", always: true, name: "界面视觉设计", description: "新建或修改任何用户能看到的页面、组件、样式时使用：让界面看起来像成熟的商业产品，而不是能用的原型", instructions: `## 界面视觉设计
+
+目标：做出来的页面看起来像一个**成熟的商业产品**，而不是「能用的原型」。功能对、状态全只是及格线（见前端开发规范），这份规范管的是「好不好看、专不专业」。
+
+### 什么时候用
+新建页面、改版页面、新增组件，或者任何会改变用户看到的东西的改动。哪怕只是加一个按钮，也要按这里检查它和周围是否协调。
+
+### 开工前：先读项目已有的视觉基础
+1. 找设计令牌（如 \`global.css\` 的 \`:root\`、\`tokens.*\`、主题配置）和组件库（Element Plus / Ant Design / shadcn 等）的主题覆盖。
+2. 打开 2～3 个已有页面截图看一眼，确认整体风格。
+3. **令牌不够用时先补令牌，再写页面**：比如缺语义色（成功 / 警告 / 危险 / 信息的浅底色与文字色）、缺阴影层级、缺字号阶梯，就先在令牌里补齐，所有页面一起受益。不要在单个组件里临时写色值。
+
+### 层次：一眼看出重点
+- 每个页面只有**一个**最主要的动作，用主按钮（实心品牌色）。次要动作用描边或文字按钮。同一区域不要出现两个实心主按钮。
+- 标题、正文、辅助信息三级要拉开：字号、字重、颜色至少有两项不同。常用阶梯：页面标题 20～24px/600，区块标题 16px/600，正文 14px/400，辅助 12～13px 次要色。
+- 关键数字（总数、成功率、耗时）放大显示（24～32px，等宽数字），配一行小字说明，比塞进表格里显眼得多。
+- 信息分组靠**留白和卡片**，不要靠到处画分割线。同组元素间距小（8～12px），组与组之间间距大（24～32px）。
+
+### 颜色：克制但有记忆点
+- 品牌色只用在主按钮、选中态、链接、关键强调上，面积不超过整页的 10%。
+- 背景分层：页面底色（极浅灰）→ 卡片（白）→ 卡片内的次级区块（更浅的品牌色或灰色浅底），层与层之间有可辨识的差别。
+- 状态一律用「浅底 + 深色文字」的标签（tag / badge），比如成功：浅绿底深绿字。不要用纯色大块，也不要只靠文字颜色。
+- 不用大面积渐变、霓虹色、纯黑（#000）文字。
+
+### 形状与质感
+- 卡片：白底、8～12px 圆角、极轻的阴影或 1px 浅边框，二选一，全站统一。
+- 圆角全站一致：小控件 6px，卡片 8～12px，标签 / 头像全圆角。
+- 阴影最多两级：卡片常态一级，浮层 / 弹窗一级。悬停可以略微加深，表示可点击。
+- 图标：用组件库自带的图标集（Element Plus 用 \`@element-plus/icons-vue\`），全站同一套，线性风格，16～18px。导航项、主要按钮、空状态、状态标签配图标，能显著提升完成度。**不要用 emoji 当图标。**
+
+### 常见模块的做法
+- **顶部导航**：左侧 Logo（图形标志 + 产品名），中间或左侧导航项带图标，选中态要明显（品牌色文字 + 底部指示条或浅底）；右侧用户头像加下拉菜单，不要只放一个「账号」文字按钮。
+- **列表 / 表格页**：顶部是标题、简短说明和主按钮；下面一行筛选条；然后是表格卡片。表格行高 48～56px，表头浅灰底，状态列用标签，操作列用文字按钮，数字右对齐。
+- **详情页**：顶部是标题区（标题、状态标签、关键元信息、操作按钮）；下面主栏加侧栏（约 2:1）；字段用「标签 / 值」两列网格，不要用只有两列的大表格。
+- **概览 / 仪表盘**：顶部一排统计卡（图标 + 大数字 + 说明 + 环比），下面是图表卡片。图表要有标题、单位、悬停提示。
+- **对话 / 聊天界面**：用户和 AI 气泡颜色不同（用户用品牌色浅底或实心，AI 用白底带边框），配头像或角色图标；消息之间有时间和轮次的轻提示；输入区固定在底部，输入框和发送按钮是一个整体；空会话给欢迎语和示例问题，不要留一大片空白。
+- **空状态**：图标或插画、一句说明、一个下一步按钮，垂直居中。不要只写一行灰字。
+- **表单**：标签在上或左，统一对齐；必填用星号；字段分组加小标题；底部操作区右对齐或固定吸底。
+
+### 交付前：截图自查（必须做）
+1. 有浏览器工具时，在 1440 宽度下打开改过的每个页面并截图，分别看有数据、空数据两种情况。没有浏览器时，启动本地预览后用 Playwright 截图。
+2. 对照截图逐条回答：
+   - 3 秒内能看出这页最重要的是什么吗？
+   - 有没有一大片空白或内容挤成一团？
+   - 颜色是不是只有灰白两种，完全没有层次？
+   - 主次按钮分得清吗？
+   - 状态是不是都用标签呈现？
+   - 和其他页面放在一起像不像同一个产品？
+3. 有任何一条回答「否」，改完再截一次图。把最终截图路径写进交付说明。
+
+### 常见错误
+- 只把功能堆上去：所有内容都是白卡片加灰字，没有主次。
+- 每个页面各写一套间距和颜色，放在一起不像同一个产品。
+- 用组件库默认的样子交差，导航、表格、按钮都没有按品牌调整。
+- 对话框和面板里大片留白，空状态只有一行字。
+- 为了「好看」加大面积渐变、阴影叠阴影、emoji 图标，显得廉价。
+- 改了样式不截图，凭想象交付。` },
   { id: "backend-dev", name: "后端开发规范", description: "修改接口、数据模型、服务端逻辑时使用", instructions: `## 后端开发规范
 
 ### 什么时候用
@@ -951,6 +1025,10 @@ POST /api/…
 - 失败用例只说"有问题"，不给复现步骤
 - 跳过回归，改动影响了别的功能却没测` },
 ];
+/** 内置技能历次版本正文的 sha256：数据库里的正文和其中某一版一致，说明用户没改过，可以升级到新版 */
+const PREV_SEED_HASHES: Record<string, string[]> = {
+  "frontend-dev": ["45df1f76f362a3fdbcd4c59ef1675ab473555685fef347f4ba2e10654b83094e"],
+};
 const hint = (k: string) => (k.length > 12 ? `${k.slice(0, 7)}…${k.slice(-4)}` : "••••");
 
 export class Settings {
@@ -968,11 +1046,12 @@ export class Settings {
     this.store.docPut("meta", "seed-skills", { id: "seed-skills", skills: [...seeded] });
     // 内置技能正文升级过一次（从几条要点扩成完整作业规范）。
     // 只覆盖「仍是旧模板」的行：旧模板最长不到 400 字，被用户改写过的一律保留。
-    const SEED_VERSION = 2;
+    const SEED_VERSION = 3;
     for (const s of DEFAULT_SKILLS) {
       const cur = this.store.docGet<Skill & { seedVersion?: number }>("skills", s.id);
       if (!cur || cur.seedVersion === SEED_VERSION) continue;
-      const untouched = cur.createdBy === "内置" && (cur.instructions ?? "").length < 400;
+      // 没被改过 = 最早的短模板，或者正文和之前某一版内置正文完全一致（按哈希比对）
+      const untouched = cur.createdBy === "内置" && ((cur.instructions ?? "").length < 400 || (PREV_SEED_HASHES[s.id] ?? []).includes(createHash("sha256").update(cur.instructions ?? "").digest("hex")));
       if (untouched) this.store.docPut("skills", s.id, { ...s, createdBy: "内置", seedVersion: SEED_VERSION, updatedAt: new Date().toISOString() });
       else this.store.docPut("skills", s.id, { ...cur, seedVersion: SEED_VERSION });
     }
@@ -980,14 +1059,14 @@ export class Settings {
   get(): GlobalSettings {
     const d = defaults();
     const s = this.store.docGet<GlobalSettings>("settings", "global") ?? d;
-    return { ...d, ...s, notify: { ...d.notify, ...s.notify }, guard: { ...d.guard, ...s.guard }, budget: { ...d.budget, ...s.budget }, qa: { ...d.qa, ...s.qa }, runtimes: { ...d.runtimes, ...s.runtimes }, concurrency: { ...d.concurrency, ...s.concurrency }, fallback: { ...d.fallback, ...s.fallback } };
+    return { ...d, ...s, notify: { ...d.notify, ...s.notify }, guard: { ...d.guard, ...s.guard }, budget: { ...d.budget, ...s.budget }, qa: { ...d.qa, ...s.qa }, runtimes: { ...d.runtimes, ...s.runtimes }, concurrency: { ...d.concurrency, ...s.concurrency }, fallback: { ...d.fallback, ...s.fallback }, escalation: { ...d.escalation, ...s.escalation } };
   }
   private put(s: GlobalSettings) { this.store.docPut("settings", "global", { id: "global", ...s }); }
   /** 允许前端修改的部分（不含密钥） */
-  patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback">>) {
+  patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback" | "escalation">>) {
     const s = this.get();
     for (const k of ["defaultModel", "defaultEffort", "models", "assistantModel"] as const) if (p[k] !== undefined) (s as any)[k] = p[k];
-    for (const k of ["runtimes", "budget", "guard", "notify", "qa", "concurrency", "fallback"] as const) if (p[k]) (s as any)[k] = { ...(s as any)[k], ...p[k] };
+    for (const k of ["runtimes", "budget", "guard", "notify", "qa", "concurrency", "fallback", "escalation"] as const) if (p[k]) (s as any)[k] = { ...(s as any)[k], ...p[k] };
     this.put(s);
   }
   private secrets(): Record<string, string> { return this.store.docGet("secrets", "global") ?? {}; }
@@ -1190,6 +1269,22 @@ export class Settings {
     if (!text.trim() || this.knowledge(projectId).some((k) => k.text === text)) return;
     const id = this.store.nextSeq("knowledge");
     this.store.docPut("knowledge", id, { id, projectId, kind, text: text.trim(), source, at: new Date().toISOString(), on: true });
+  }
+  /** 新经历印证了已有经验：记下证据、计数，必要时改写成更准确的表述 */
+  reinforceKnowledge(id: number, key: string, text?: string) {
+    const k = this.store.docGet<Knowledge>("knowledge", id);
+    if (!k) return null;
+    const evidence = [...new Set([...(k.evidence ?? []), key])].slice(-20);
+    const v = { ...k, evidence, hits: (k.hits ?? 1) + 1, text: text?.trim() || k.text, updatedAt: new Date().toISOString() };
+    this.store.docPut("knowledge", id, v);
+    return v;
+  }
+  addLearned(projectId: string, kind: string, text: string, key: string) {
+    if (!text.trim() || this.knowledge(projectId).some((k) => k.text === text.trim())) return null;
+    const id = this.store.nextSeq("knowledge");
+    const v = { id, projectId, kind, text: text.trim(), source: "自动沉淀", at: new Date().toISOString(), on: true, evidence: [key], hits: 1 };
+    this.store.docPut("knowledge", id, v);
+    return v;
   }
   toggleKnowledge(id: number, on: boolean) { const k = this.store.docGet<Knowledge>("knowledge", id); if (k) this.store.docPut("knowledge", id, { ...k, on }); }
   removeKnowledge(id: number) { this.store.docDelete("knowledge", id); }

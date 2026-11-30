@@ -1,0 +1,167 @@
+/**
+ * 交接记录：每张未结束的工作项都说得清「在等谁」；没人负责的（孤儿）按记录接着推，
+ * 一小时内最多自动恢复两次；等人超时交给负责人代为决定，红线内的永远等人。
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { Store } from "../src/db.ts";
+import { Runtime } from "../src/runtime.ts";
+import { Settings } from "../src/settings.ts";
+import { Notifier } from "../src/notify.ts";
+import { GitHub } from "../src/github.ts";
+import { Linear } from "../src/linear.ts";
+import { Workspace } from "../src/workspace.ts";
+import { Work } from "../src/work.ts";
+import { simulatedLLM } from "../src/simulate.ts";
+import { AgentSchema } from "../src/types.ts";
+import { classify, guardCode, type Facts } from "../src/handoff.ts";
+
+const base: Facts = {
+  status: "todo", assignee: "developer", phase: null, lifecycleDone: false, blocked: false, leadDeciding: false, budgetHold: false, waitingDeps: false, waitingRestart: false,
+  quotaUntil: null, depsPending: [], run: null, qa: null, hubOp: null, lastRun: null, failStreak: 0, retryLimit: 1, canBoost: false, stuck: null, pr: null,
+  seniorSkipped: false, hasRepo: true, lead: "project-lead", autoMerge: true, leadAccepts: false, sla: { do: 45 }, humanWaitMin: 30, preparing: false,
+};
+const f = (o: Partial<Facts>): Facts => ({ ...base, ...o });
+const pr = (o: Partial<NonNullable<Facts["pr"]>> = {}) => ({ number: 7, state: "open", guard: null, reviewed: true, local: false, ciFailing: false, ...o });
+
+test("判定：六种去向", () => {
+  assert.equal(classify(f({ status: "in_progress", phase: "do", run: { agent: "developer", pending: false } })).to, "agent");
+  assert.equal(classify(f({ status: "in_progress", run: { agent: "developer", pending: false }, qa: { id: "qr_1", status: "running" } })).to, "qa");
+  assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ reviewed: false }), hubOp: "ci" })).to, "hub");
+  assert.equal(classify(f({ depsPending: ["S-1"] })).to, "deps");
+  assert.equal(classify(f({ budgetHold: true })).to, "timer");
+  assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }) })).to, "human");
+  assert.equal(classify(f({ status: "done" })).code, "closed");
+  assert.equal(classify(f({ status: "backlog", assignee: null })).to, "none");
+});
+
+test("判定：没有任何人负责的就是孤儿，并写明怎么接着推", () => {
+  const a = classify(f({ status: "in_progress", phase: "do" }));
+  assert.equal(a.orphan, true); assert.equal(a.rescue, "start");
+  const b = classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ reviewed: false }) }));
+  assert.equal(b.orphan, true); assert.equal(b.rescue, "deliver");
+  const c = classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ state: "merged" }), leadAccepts: true }));
+  assert.equal(c.rescue, "lead-accept");
+  assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ reviewed: false }), hubOp: "deliver" })).orphan, undefined, "收尾正在进行就不是孤儿");
+});
+
+test("等人：30 分钟后交给负责人；红线（受保护路径、测试 / CI 没过、需求问题）永远等人", () => {
+  const size = classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }) }));
+  assert.deepEqual([size.dueMin, size.rescue], [30, "lead"]);
+  for (const g of ["改动涉及受保护路径 **/auth/**", "改动可能涉及受保护路径 **/migrations/**", "测试未通过", "CI 未通过（backend）"]) {
+    const w = classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: g }) }));
+    assert.equal(w.to, "human"); assert.equal(w.rescue, null, g); assert.equal(w.dueMin, null, g);
+  }
+  const req = classify(f({ status: "in_progress", blocked: true, run: { agent: "developer", pending: false } }));
+  assert.equal(req.code, "need-requirement"); assert.equal(req.rescue, null);
+  assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }), humanWaitMin: 0 })).rescue, null, "项目设为一直等人");
+  assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }), lead: null })).rescue, null, "没有负责人");
+  assert.equal(guardCode("CI 没能启动（GitHub：spending limit）"), "guard-ci");
+});
+
+function setup() {
+  const store = new Store(":memory:");
+  for (const n of ["developer", "project-lead"]) store.upsertAgent(AgentSchema.parse({ name: n, description: n, delegation: n === "project-lead" ? "any" : "none" }));
+  const settings = new Settings(store);
+  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5, 15], reviewFailRate: 0 }), { maxConcurrency: 4, maxDepth: 2, maxHops: 2 });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: true });
+  const p = work.saveProject({ name: "演示", key: "HO" });
+  work.setLead(p.id, { mode: "on_demand", mergePolicy: "manual" });
+  return { store, runtime, work, p };
+}
+const tick = () => new Promise((r) => setTimeout(r, 5));
+/** 把当前交接记录的期限改到过去（模拟时间流逝） */
+const expire = (s: ReturnType<typeof setup>, id: number) => s.store["db"].prepare(`UPDATE handoffs SET due = ? WHERE issue_id = ? AND ended_at IS NULL`).run(new Date(Date.now() - 1000).toISOString(), id);
+
+test("记录：状态变化时自动写一条交接记录，界面能读到当前在等谁", async () => {
+  const s = setup();
+  const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });
+  await tick();
+  const i = s.work.find(v.key);
+  i.status = "in_review"; i.lifecycleDone = true; i.pr = { number: 3, branch: "b", state: "open", checks: "passing", tests: null, reviewed: true, guard: "改动 900 行，超过自动合并上限 800 行", simulated: true } as never;
+  s.work["save"](i);
+  await tick();
+  const w = s.work.view(s.work.find(v.key)).wait!;
+  assert.equal(w.to, "human");
+  assert.match(w.reason, /超过自动合并上限/);
+  assert.ok(w.due, "等人有期限");
+  assert.ok(s.work.waiting().some((x) => x.key === v.key), "出现在「等你处理」");
+});
+
+test("孤儿：巡检先记下，期限到了接着推；一小时内恢复两次后交给人", async () => {
+  const s = setup();
+  const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });
+  const i = s.work.find(v.key);
+  // 显示进行中，但没有任何运行：被重启打断、恢复又失败了的样子
+  i.status = "in_progress"; i.assignee = "developer"; i.reqConfirmed = true; i.cycle = 1; i.phases = [{ cycle: 1, phase: "do", result: "active", note: "", startedAt: new Date().toISOString(), endedAt: null }] as never; i.phase = "do";
+  s.store.docPut("issues", i.id, i);
+  const started: string[] = [];
+  s.work.startRun = (async (x: { id: number }) => { started.push(String(x.id)); const c = s.work.find(v.key); c.status = "in_progress"; s.store.docPut("issues", c.id, c); return null; }) as never;
+  assert.equal(await s.work.watch(), 0, "第一次只记下孤儿");
+  assert.equal(s.work.view(s.work.find(v.key)).wait?.code, "orphan-start");
+  expire(s, i.id);
+  assert.equal(await s.work.watch(), 1);
+  assert.equal(started.length, 1);
+  assert.match(s.work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n"), /🧭 显示进行中，但没有任何运行或验收在进行，接着推进/);
+  // 推了还是孤儿：再记一条，期限到了第二次恢复
+  await s.work.watch(); expire(s, i.id); await s.work.watch();
+  assert.equal(started.length, 2);
+  await s.work.watch(); expire(s, i.id); await s.work.watch();
+  assert.equal(started.length, 2, "第三次不再自动恢复");
+  assert.ok(s.work.find(v.key).stuck, "交给人");
+  await tick();
+  assert.equal(s.work.view(s.work.find(v.key)).wait?.code, "stuck");
+});
+
+test("总开关关掉：只记录，不处理", async () => {
+  const s = setup();
+  const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });
+  const i = s.work.find(v.key);
+  i.status = "in_progress"; i.assignee = "developer"; i.phase = "do";
+  s.store.docPut("issues", i.id, i);
+  let n = 0;
+  s.work.startRun = (async () => { n++; return null; }) as never;
+  await s.work.watch(false); expire(s, i.id);
+  assert.equal(await s.work.watch(false), 0);
+  assert.equal(n, 0);
+  assert.equal(s.work.view(s.work.find(v.key)).wait?.code, "orphan-start");
+});
+
+test("等人超时：交给负责人代为决定；负责人说等人就继续等，并通知人", async () => {
+  const s = setup();
+  const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });
+  const i = s.work.find(v.key);
+  i.status = "in_review"; i.lifecycleDone = true; i.assignee = "developer";
+  i.pr = { number: 3, branch: "b", state: "open", checks: "passing", tests: null, reviewed: true, guard: "改动 900 行，超过自动合并上限 800 行", simulated: true } as never;
+  s.store.docPut("issues", i.id, i);
+  const asked: string[] = [];
+  s.runtime.callAgent = (async (_a: string, q: string) => { asked.push(q); return { taskId: "t", status: "completed", result: "改动集中在导入模块，但我拿不准迁移是否安全。\n决定：等人", error: null, timedOut: false }; }) as never;
+  await s.work.watch(); expire(s, i.id);
+  assert.equal(await s.work.watch(), 1);
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], /已经等你|停在等人处理已经/);
+  assert.match(asked[0], /「合并」、「退回」、「等人」/);
+  const log = s.work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n");
+  assert.match(log, /按项目设置交给 project-lead 代为决定/);
+  assert.match(log, /负责人看过了，这件事需要你来决定/);
+  await s.work.watch(); expire(s, i.id); await s.work.watch();
+  assert.equal(asked.length, 1, "同一条交接只问一次");
+});
+
+test("等人超时：负责人决定退回，交回开发", async () => {
+  const s = setup();
+  const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });
+  const i = s.work.find(v.key);
+  i.status = "in_review"; i.lifecycleDone = true; i.assignee = "developer"; i.cycle = 1;
+  i.pr = { number: 3, branch: "b", state: "open", checks: "passing", tests: null, reviewed: true, guard: "改动 900 行，超过自动合并上限 800 行", simulated: true } as never;
+  s.store.docPut("issues", i.id, i);
+  s.runtime.callAgent = (async () => ({ taskId: "t", status: "completed", result: "导入没有做行数上限。\n决定：退回", error: null, timedOut: false })) as never;
+  let started = 0;
+  s.work.startRun = (async () => { started++; return null; }) as never;
+  await s.work.watch(); expire(s, i.id); await s.work.watch();
+  const cur = s.work.find(v.key);
+  assert.equal(started, 1);
+  assert.equal(cur.status, "todo");
+  assert.equal(cur.resumeFrom, "do");
+  assert.equal(cur.pr?.guard, null);
+});

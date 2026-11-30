@@ -157,6 +157,10 @@ export interface Task {
   outputTokens: number;
   /** 估算花费（美元） */
   cost: number;
+  /** 这次运行实际用的底座（builtin / pi / claude-code…）；老数据为空 */
+  runtime?: string | null;
+  /** 这次运行实际用的模型；CLI 底座留空表示用了该 CLI 的默认模型 */
+  model?: string | null;
   createdAt: string;
   updatedAt: string;
 }

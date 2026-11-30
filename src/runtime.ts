@@ -44,6 +44,8 @@ export interface RuntimeHooks {
   systemExtra?(task: Task, agent: Agent): string;
   /** 某个底座 + 模型被判为暂时用不了（until 之前避开）；鉴权类问题要人处理 */
   modelDown?(key: string, reason: string, until: number): void;
+  /** 这次运行换一套底座 / 模型来跑（例如返工多次后升级到更强的模型）；返回 null 表示照智能体自己的配置 */
+  agentFor?(task: Task, agent: Agent): Agent | null;
   /** CLI 底座兜底换了模型（from → to），reason 是原来那个的报错 */
   fallback?(task: Task, from: string, to: string, reason: string): void;
   /** 网络抖动，等一会儿用同一个模型重试（第 n 次，等 waitMs 毫秒） */
@@ -358,8 +360,9 @@ export class Runtime {
   private async execute(id: string) {
     const task = this.store.getTask(id);
     if (!task || task.status !== "pending") return;
-    const agent = this.store.getAgent(task.agent);
-    if (!agent) return this.finish(id, { status: "failed", error: `agent ${task.agent} was deleted` });
+    const base = this.store.getAgent(task.agent);
+    if (!base) return this.finish(id, { status: "failed", error: `agent ${task.agent} was deleted` });
+    const agent = this.hooks.agentFor?.(task, base) ?? base;
 
     const controller = new AbortController();
     this.controllers.set(id, controller);
@@ -391,7 +394,7 @@ export class Runtime {
         reacquire: async () => { if (!releaseCli) releaseCli = await cli.acquire!(eff.runtime, 1, controller.signal, eff.cliModel); },
       });
     }
-    this.emitTask(this.store.updateTask(id, { status: "running" }));
+    this.emitTask(this.store.updateTask(id, { status: "running", runtime: viaCli ? eff.runtime : "builtin", model: viaCli ? eff.cliModel ?? "" : agent.model }));
 
     const system = this.systemFor(agent) + (this.hooks.systemExtra?.(task, agent) ?? "");
     let inputTokens = 0;
@@ -460,6 +463,7 @@ export class Runtime {
             releaseCli?.(); releaseCli = null;
             const from = `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`;
             eff = next;
+            this.store.updateTask(id, { runtime: eff.runtime, model: eff.cliModel ?? "" });
             this.hooks.fallback?.(this.store.getTask(id)!, from, `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`, msg);
             netRetry = 0;
             releaseCli = await this.cli.acquire?.(eff.runtime, 1, controller.signal, eff.cliModel) ?? null;
@@ -467,8 +471,34 @@ export class Runtime {
           }
         }
         if (controller.signal.aborted) return;
-        if (out.transcript) this.store.saveMessages(id, out.transcript);
-        this.store.updateTask(id, { inputTokens: base.inputTokens + (out.inputTokens ?? 0), outputTokens: base.outputTokens + (out.outputTokens ?? 0), cost: base.cost + (out.cost ?? 0), turns: 1 });
+        // 第一轮跑完：用量并进 base（续催还用同一个 usage 回调边跑边记，不能让它重复记账）
+        base.cost += out.cost ?? 0; base.inputTokens += out.inputTokens ?? 0; base.outputTokens += out.outputTokens ?? 0;
+        // 命令行底座跑完一次就退出：生命周期还没走完（常见是写完计划就收工）时，在同一个会话里接着催，
+        // 不必结束运行、等哨兵重新排队装上下文。兜底换了底座的运行用这张单在那个底座上的会话，同样可以续催
+        let turns = 1;
+        let transcript = out.transcript ?? null;
+        while (!controller.signal.aborted) {
+          const more = this.hooks.continuation?.(this.store.getTask(id)!, out.result ?? "");
+          if (!more) break;
+          const sofar = transcript;
+          last = { cost: 0, inputTokens: 0, outputTokens: 0 };
+          let next: typeof out;
+          try {
+            next = await this.cli.run({ ...task, input: more }, eff, { system, signal: controller.signal, heartbeat: () => this.touch(id), progress: (t) => progress([...(sofar ?? []), ...t]), usage }).finally(() => { if (timer) clearTimeout(timer); });
+          } catch (err) {
+            if (controller.signal.aborted) return;
+            // 续跑失败就按原来的结果收尾，交给哨兵；这一轮已经花掉的照记
+            base.cost += last.cost; base.inputTokens += last.inputTokens; base.outputTokens += last.outputTokens;
+            break;
+          }
+          out = next;
+          turns++;
+          transcript = [...(sofar ?? []), ...(next.transcript ?? [{ role: "user", content: more }])];
+          base.cost += next.cost ?? 0; base.inputTokens += next.inputTokens ?? 0; base.outputTokens += next.outputTokens ?? 0;
+        }
+        if (controller.signal.aborted) return;
+        if (transcript) this.store.saveMessages(id, transcript);
+        this.store.updateTask(id, { inputTokens: base.inputTokens, outputTokens: base.outputTokens, cost: base.cost, turns });
         return this.finish(id, { status: "completed", result: out.result });
       } catch (err) {
         if (controller.signal.aborted || this.shuttingDown) return;

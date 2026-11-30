@@ -145,6 +145,18 @@ test("智能体只能把状态推进到待审核", async () => {
   await assert.rejects(() => work.update(v.key, { status: "done" }, "developer"), /最多推进到 in_review/);
 });
 
+test("智能体可以取消自己建、还没开工的重复单（要写原因），别人建的不行", async () => {
+  const { work } = setup();
+  const p = work.saveProject({ name: "演示", key: "DEMO" });
+  const mine = await work.create({ projectId: p.id, title: "重复的跟进", status: "backlog" }, "architect");
+  const human = await work.create({ projectId: p.id, title: "人建的", status: "backlog" });
+  await assert.rejects(() => work.update(mine.key, { status: "canceled" }, "architect"), /写明原因/);
+  await assert.rejects(() => work.update(human.key, { status: "canceled", reason: "重复" }, "architect"), /只能取消自己建的/);
+  await work.update(mine.key, { status: "canceled", reason: "与 DEMO-9 重复" }, "architect");
+  assert.equal(work.find(mine.key).status, "canceled");
+  assert.match(work.detail(mine.key).activity.map((a: { body: string }) => a.body).join("\n"), /原因：与 DEMO-9 重复/);
+});
+
 test("cron：下次运行时间", () => {
   const n = nextRun("0 9 * * *", new Date("2026-11-24T08:30:00"))!;
   assert.equal(n.getHours(), 9);

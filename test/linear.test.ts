@@ -474,6 +474,8 @@ test("流转规则：做完可提测时按配置改 Linear 状态并指派给测
   const v = await work.create({ projectId: p.id, title: "做完转测试", description: "验收标准：\n- 支持四列\n- 错误行给出行号\n- 最多 500 行", assignee: "developer", linear: true });
   await until(() => work.list(p.id).find((i) => i.key === v.key)!.status === "in_review");
   await until(() => updates.some((u) => u.input.assigneeId === "u-qa"));
+  // 请求发出后，Hub 要等 Linear 返回才写本地记录：等本地也更新了再检查（机器忙时这段间隔会变长）
+  await until(() => work.list(p.id).find((i) => i.key === v.key)!.linear!.assignee?.name === "QA");
   const lin = work.list(p.id).find((i) => i.key === v.key)!.linear!;
   assert.equal(lin.assignee?.name, "QA");
   assert.ok(updates.some((u) => u.input.stateId === "s-review"), "做完时改成配置的 In Review");

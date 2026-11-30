@@ -18,8 +18,10 @@ export interface Rules {
   queueWait: { on: boolean; minutes: number };
   retryFailed: { on: boolean; times: number };
   confirmReminder: { on: boolean; hours: number };
+  /** 交接记录的自动处理总开关：关掉后只记录「在等谁」、不自动恢复、不交给负责人代为决定 */
+  watch: { on: boolean };
 }
-export interface Job { id: string; name: string; cron: string; action: "sentinel" | "sync" | "report" | "create" | "regression" | "lead"; system?: boolean; on: boolean; projectId?: string; params?: { title: string; description: string; assignee: string }; history: { at: string; ok: boolean; result: string; manual: boolean }[]; lastAt?: string; nextAt?: string | null }
+export interface Job { id: string; name: string; cron: string; action: "sentinel" | "sync" | "report" | "create" | "regression" | "lead" | "retro"; system?: boolean; on: boolean; projectId?: string; params?: { title: string; description: string; assignee: string }; history: { at: string; ok: boolean; result: string; manual: boolean }[]; lastAt?: string; nextAt?: string | null }
 
 const DEFAULT_RULES: Rules = {
   phaseTimeout: { on: true, sla: { understand: 15, plan: 15, do: 45, test: 30, review: 20 }, chain: ["nudge", "restart", "reassign", "escalate"] },
@@ -27,12 +29,14 @@ const DEFAULT_RULES: Rules = {
   queueWait: { on: true, minutes: 15 },
   retryFailed: { on: true, times: 1 },
   confirmReminder: { on: true, hours: 4 },
+  watch: { on: true },
 };
 const DEFAULT_JOBS: Job[] = [
   { id: "j_sentinel", name: "哨兵巡检", cron: "* * * * *", action: "sentinel", system: true, on: true, history: [] },
   { id: "j_lead", name: "项目负责人巡检", cron: "*/5 * * * *", action: "lead", system: true, on: true, history: [] },
   { id: "j_sync", name: "同步 GitHub / Linear", cron: "*/5 * * * *", action: "sync", on: true, history: [] },
   { id: "j_morning", name: "管家晨报", cron: "0 9 * * *", action: "report", on: true, history: [] },
+  { id: "j_retro", name: "每周复盘", cron: "0 9 * * 1", action: "retro", on: true, history: [] },
 ];
 
 // ---------- cron：分 时 日 月 周（* / 数字 / */N / 逗号列表） ----------
@@ -119,6 +123,14 @@ export class Automation {
         if (errs.length) ok = false;
       }
       if (j.action === "report") { this.assistant.postReport(); result = "已推送到首页"; }
+      if (j.action === "retro") {
+        const out: string[] = [];
+        for (const p of this.work.projectsRaw().filter((x) => x.lead.mode !== "off" && (!j.projectId || x.id === j.projectId))) {
+          const r = await this.work.runRetro(p.id).catch((e) => ({ status: "failed", error: (e as Error).message, proposals: [], events: 0 }) as never as { status: string; error?: string; proposals: unknown[]; events: number });
+          out.push(`${p.name}：${r.status === "skipped" ? "没有返工" : r.status === "done" ? `${r.events} 条返工，${r.proposals.length} 条修改待批准` : `失败（${r.error}）`}`);
+        }
+        result = out.join("；") || "没有启用负责人的项目";
+      }
       if (j.action === "create" && j.projectId && j.params) {
         const v = await this.work.create({ projectId: j.projectId, title: j.params.title.replace("{date}", new Date().toLocaleDateString("zh-CN")), description: j.params.description, assignee: j.params.assignee || null, priority: 3 }, `定时任务「${j.name}」`);
         result = `已创建 ${v.key}`;
@@ -143,6 +155,11 @@ export class Automation {
   async sentinel(): Promise<number> {
     const R = this.rules();
     let acted = 0;
+    // 交接记录：逐张核对「在等谁」，孤儿和超时的按记录接着推（总开关关掉时只记录）
+    try {
+      const n = await this.work.watch(R.watch?.on !== false);
+      if (n) { acted += n; this.addLog("watch", `交接检查处理了 ${n} 张卡住的工作项`); }
+    } catch { /* 交接检查出错不影响其余巡检 */ }
     for (const x of this.work.health() as NonNullable<ReturnType<Work["health"]>[number]>[]) {
       const st = this.state.get(x.key) ?? { level: 0 };
       this.state.set(x.key, st);
@@ -163,6 +180,13 @@ export class Automation {
       // 只超时、心跳正常 = 还在干活，只是慢：只提醒和上报，不重启 / 改派（会打断正在写的代码）；
       // 两步之间至少隔半个时限，走完一遍就不再重复。没有心跳才是真卡住，走完整的处理链
       const alive = !noBeat;
+      // 活着但在理解 / 计划阶段拖到两倍时限：多半是模型在原地打转，换强模型从这个阶段重来（每张单只做一次）
+      if (alive && overSla && (x.phase === "understand" || x.phase === "plan") && x.phaseMin >= sla * 2 && x.canBoost) {
+        await this.work.sentinelAct(x.key, "boost", { minutes: Math.round(x.phaseMin) });
+        this.addLog("upgrade", `${x.key} 「${x.phase}」已 ${Math.round(x.phaseMin)} 分钟（时限 ${sla} 分钟）→ 换用升级模型重来`, x.key);
+        acted++;
+        continue;
+      }
       let chain = noBeat && st.level === 0 ? ["restart", ...R.phaseTimeout.chain.filter((a) => a !== "restart" && a !== "nudge")] : R.phaseTimeout.chain;
       if (alive) {
         chain = chain.filter((a) => a === "nudge" || a === "escalate");
@@ -194,7 +218,8 @@ export class Automation {
       this.retried.add(i.lastRun!.id);
       const tries = i.runs;
       // 按最近连续失败次数限流（见 Work.failStreak）；以前用总运行次数，跑过几轮的工作项就再也不会被重试
-      if (/需求|预算|轮仍未通过/.test(i.lastRun!.error ?? "") || (i.failStreak ?? tries) > R.retryFailed.times) continue;
+      // 重试次数用完：还能升级模型的再给一次机会（startRun 里会按「连续没跑完」升级），升级过的就交给人
+      if (/需求|预算|轮仍未通过/.test(i.lastRun!.error ?? "") || ((i.failStreak ?? tries) > R.retryFailed.times && !i.canBoost)) continue;
       if (await this.work.retryFailed(i.key)) { this.addLog("retry", `${i.key} 运行失败（${(i.lastRun!.error ?? "").slice(0, 40)}），自动重试`, i.key); acted++; }
     }
     // 因预算熔断暂停的工作项：跨天额度重置、或预算被调高后自动继续

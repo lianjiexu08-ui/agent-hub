@@ -801,6 +801,17 @@ async function renderBoard() {
     return col;
   }));
 }
+const WAIT_TO = { agent: "智能体", qa: "验收", hub: "Hub", deps: "依赖", timer: "定时", human: "你", none: "" };
+/** 交接记录：在等谁 · 等了多久 · 到期时间（等人时提示多久后交给负责人） */
+function waitLine(w, opts = {}) {
+  if (!w || w.to === "none" && !w.code.startsWith("orphan")) return null;
+  const orphan = w.code.startsWith("orphan");
+  const who = orphan ? "没人负责" : w.to === "agent" || w.to === "hub" ? `在等 ${w.owner === "你" ? "你" : w.to === "hub" ? "Hub" : w.owner}` : `在等${WAIT_TO[w.to]}`;
+  const left = w.due ? Math.round((Date.parse(w.due) - Date.now()) / 60000) : null;
+  const dueText = w.to === "human" && left != null ? (left > 0 ? ` · ${left} 分钟后交给负责人` : " · 已交给负责人") : "";
+  return h("div", { class: "iwait" + (w.to === "human" ? " human" : orphan ? " orphan" : ""), title: `${who}：${w.reason}${dueText}`, style: opts.style ?? "" },
+    h("b", {}, who), h("span", { class: "act" }, w.reason), h("span", { class: "el", "data-since": w.since }, elapsed(w.since)), dueText ? h("span", { class: "muted" }, dueText) : null);
+}
 function issueCard(i) {
   return h("div", {
       class: `icard${i.live?.tone === "run" ? " running" : ""}${i.status === "done" ? " done" : ""}${ui.openKey === i.key ? " sel" : ""}`,
@@ -816,7 +827,7 @@ function issueCard(i) {
     h("div", { class: "ititle" }, i.title),
     i.now ? h("div", { class: "inow", title: `${i.now.who}${i.now.step ? ` · ${i.now.step}` : ""}\n${i.now.action}` },
       h("span", { class: "spin" }), h("b", {}, i.now.who), h("span", { class: "act" }, i.now.action),
-      h("span", { class: "el", "data-since": i.now.since }, elapsed(i.now.since))) : null,
+      h("span", { class: "el", "data-since": i.now.since }, elapsed(i.now.since))) : i.status !== "done" && i.status !== "canceled" && i.wait?.to !== "agent" ? waitLine(i.wait) : null,
     h("div", { class: "imeta" },
       i.labels.map((l) => h("span", { class: "label" + (l === "hotfix" ? " hot" : "") }, l === "hotfix" ? "⚡ HOTFIX" : l)),
       i.children.total ? h("span", { class: "tag", title: "子工作项完成度" }, `◫ ${i.children.done}/${i.children.total}`) : null,
@@ -919,6 +930,10 @@ async function renderDrawer(force = false) {
       d.pr?.state === "open"
         ? h("button", { class: "primary", disabled: d.pr.checks === "passing" ? null : "", onclick: () => issuesApi.mergePR(d.key).then(() => toast(`已合并 ${prName(d.pr)}，${d.key} 完成`, "ok")).catch(fail) }, d.pr.local === "local" ? "✓ 验收并合并到本地" : `✓ 验收并合并 ${prName(d.pr)}`)
         : h("button", { class: "primary", onclick: () => set({ status: "done" }) }, "✓ 最终验收通过"),
+      d.pr?.state === "open" && d.pr.guard && !/测试未通过|CI /.test(d.pr.guard) && S.settings?.guard?.reviewer?.agent
+        ? h("button", { title: "让资深评审再看一次整个 PR：通过就自动合并，需要修改就交回开发", onclick: () => act("work.reReview", d.key).then(() => toast(`已请 ${S.settings.guard.reviewer.agent} 重新评审`, "ok")).catch(fail) }, "🔍 重新资深评审") : null,
+      d.pr?.state === "open" && d.pr.ci?.state === "failing" && !d.pr.local
+        ? h("button", { title: d.pr.ci.infra ? "CI 没能启动（GitHub 账户原因）：处理好之后在 GitHub 上重跑失败的 job，通过后照常评审、合并" : "在 GitHub 上重跑失败的 job（比如偶发失败），通过后照常评审、合并", onclick: () => act("work.rerunCi", d.key).then(() => toast("已在 GitHub 上重跑 CI", "ok")).catch(fail) }, "↻ 重跑 CI") : null,
       h("button", { onclick: () => { ui.feedbackOpen = !ui.feedbackOpen; renderDrawer(); } }, "↩ 退回修改"),
       ui.feedbackOpen ? [fb, h("div", { class: "row", style: "width:100%;justify-content:flex-end" },
         h("button", { class: "primary", onclick: sendBack }, d.assignee ? "退回并重新执行" : "退回"))] : null);
@@ -1020,6 +1035,12 @@ async function renderDrawer(force = false) {
       sicon(c.status), h("span", { class: "ikey" }, c.key), h("span", { class: "t" }, c.title),
       c.activeRuns ? h("span", { class: "live" }, "执行中") : null, avatar(c.assignee)))),
     h("div", { class: "row", style: "margin-top:4px" }, h("a", { class: "link", onclick: () => openCreate({ parent: d.key, assignee: "" }) }, "+ 添加子工作项")),
+    d.wait && !["done", "canceled"].includes(d.status) ? [h("div", { class: "section-title" }, "现在在等谁"), waitLine(d.wait, { style: "margin:0" })] : null,
+    d.handoffs?.length ? h("details", { class: "handoffs" }, h("summary", { class: "section-title", style: "cursor:pointer" }, `交接记录 ${d.handoffs.length}`),
+      h("div", { class: "timeline" }, d.handoffs.slice().reverse().map((x) => h("div", { class: "ev-sys" },
+        h("span", {}, h("b", {}, x.to === "none" ? (x.code.startsWith("orphan") ? "没人负责" : "—") : `${WAIT_TO[x.to]}${x.to === "agent" || x.to === "hub" ? ` ${x.owner}` : ""}`), " · ", x.reason,
+          h("span", { class: "muted" }, ` · ${x.endedAt ? runDur(x.at, x.endedAt) : "进行中"}${x.outcome === "rescued" ? " · 已自动恢复" : ""}`)),
+        time(x.at))))) : null,
     h("div", {}, d.runList.length ? [h("div", { class: "section-title" }, `运行记录 ${d.runList.length}`),
       d.runList.map((r) => h("div", { class: "run-row", title: "查看这次运行的调用树和对话记录", onclick: () => { closeDrawer(); location.hash = "#task=" + r.id; } },
         runBadge(r.status), h("span", { class: "who" }, avatar(r.agent), r.agent), h("code", { class: "muted" }, r.id),
@@ -1439,7 +1460,8 @@ function skillEditor() {
     section("基本信息", "「何时使用」决定智能体在什么情况下加载这个技能，写得越具体越准。",
       field("名称", textIn(d, "name", { placeholder: "如 周报模板" })),
       field("标识", textIn(d, "id", { placeholder: "如 weekly-report" }), "英文标识，智能体通过它加载技能"),
-      field("何时使用", textIn(d, "description", { placeholder: "如 生成周报、月报等定期汇报时使用" }))),
+      field("何时使用", textIn(d, "description", { placeholder: "如 生成周报、月报等定期汇报时使用" })),
+      checkbox(!!d.always, (v) => { d.always = v; }, "常驻", "挂载它的智能体每次都直接拿到正文，不用自己加载。适合必须遵守的规范；正文会占用提示长度")),
     section("指令", "加载技能后智能体会读到的完整内容，支持 Markdown。可以写步骤、模板、检查清单、示例。",
       textIn(d, "instructions", { multiline: true, class: "prompt-area", placeholder: "## 步骤\n\n1. …\n2. …" })),
     !isNew ? section("使用者", "在智能体的「技能」里添加或移除。",
@@ -1901,7 +1923,7 @@ const settings = {
   patch(p = {}) {
     Object.assign(S.settings, p);
     const x = S.settings;
-    return act("settings.patch", { defaultModel: x.defaultModel, defaultEffort: x.defaultEffort, models: x.models, runtimes: x.runtimes, budget: x.budget, guard: x.guard, notify: x.notify, qa: x.qa, concurrency: x.concurrency, fallback: x.fallback }).catch(fail);
+    return act("settings.patch", { defaultModel: x.defaultModel, defaultEffort: x.defaultEffort, models: x.models, runtimes: x.runtimes, budget: x.budget, guard: x.guard, notify: x.notify, qa: x.qa, concurrency: x.concurrency, fallback: x.fallback, escalation: x.escalation }).catch(fail);
   },
   verifyProvider: (id, f) => act("settings.verifyProvider", id ?? null, f),
   removeProvider: (id) => act("settings.removeProvider", id),
@@ -2151,6 +2173,7 @@ function setProject(id, opts = {}) {
   renderProjectSwitch();
   renderBoard();
   if (viewActive("project")) renderProjectPage();
+  if (viewActive("testing")) renderTesting();
 }
 function renderProjectSwitch() {
   const p = curProject();
@@ -2158,7 +2181,7 @@ function renderProjectSwitch() {
   fill($("#projBtn"), p ? [pbadge(p), h("span", { class: "n" }, p.name), h("span", { class: "caret" }, "▾")] : h("span", {}, "选择项目"));
   fill($("#projMenu"),
     h("div", { class: "mh" }, "项目（工作空间）"),
-    issuesApi.projects().map((x) => h("div", { class: "mi", onclick: () => { closeMenu(); setProject(x.id); if (!viewActive("issues") && !viewActive("project")) showView("issues"); } },
+    issuesApi.projects().map((x) => h("div", { class: "mi", onclick: () => { closeMenu(); setProject(x.id); if (!PROJECT_VIEWS.some(viewActive)) showView("issues"); } },
       pbadge(x),
       h("div", { class: "meta" }, h("div", {}, h("b", {}, x.name), " ", h("span", { class: "muted", style: "font-size:12px" }, x.key)),
         h("div", { class: "s" }, x.repo ? [ghIcon(), " ", x.repo.fullName] : "未绑定仓库", ` · 进行中 ${x.counts.inProgress} · 未完成 ${x.counts.open}`)),
@@ -2167,6 +2190,8 @@ function renderProjectSwitch() {
     h("div", { class: "mi", onclick: () => { closeMenu(); showView("project"); } }, h("span", { class: "muted" }, "⚙"), "项目设置"),
     h("div", { class: "mi", onclick: () => { closeMenu(); openNewProject(); } }, h("span", { class: "muted" }, "+"), "新建项目"));
 }
+/** 按当前项目显示的页面：在这些页面上切换项目，留在原页面显示新项目的内容；其余页面切换后跳到工作项 */
+const PROJECT_VIEWS = ["issues", "project", "testing"];
 const closeMenu = () => $("#projMenu").classList.remove("open");
 $("#projBtn").addEventListener("click", (e) => { e.stopPropagation(); renderProjectSwitch(); $("#projMenu").classList.toggle("open"); });
 document.addEventListener("click", (e) => { if (!$("#projSwitch").contains(e.target)) closeMenu(); });
@@ -2425,6 +2450,7 @@ function renderProjectPage() {
       field("编号前缀", inp(d, "key", { upper: 1, style: "max-width:180px;text-transform:uppercase" }), "2–6 位大写字母或数字"),
       field("描述", inp(d, "description"))),
     section("GitHub 仓库", "一个项目对应一个仓库（一个仓库也只能绑定一个项目）。绑定是为了让智能体在这里改代码、推分支、提 PR；issue 是否从 GitHub 导入，由下面的「工作项来源」单独决定。", repoBlock),
+    p.repo ? section("仓库检查", "Hub 检查仓库，给出验证命令、测试门禁、受保护路径和项目知识的初稿，逐项采纳。新绑定仓库时自动做一次静态检查（不执行任何命令）。", onboardBlock(p)) : null,
     section("交付策略", "智能体改完的代码合到哪、怎么合。不同项目流程不同：有的开 PR 进主干，有的只合本地开发分支、再由人提测。提测与发版始终由人完成，Hub 不会触发。", (() => {
       const dv = d.delivery;
       const base = dv.baseBranch || p.repo?.defaultBranch || "main";
@@ -2450,9 +2476,19 @@ function renderProjectPage() {
             }, { requireGit: true, title: "选择本机仓库目录" }) }, "选择…")),
           `合并进这个目录当前检出的 ${base} 分支；目录必须正停在 ${base} 上，否则拒绝合并。有冲突会自动撤销，不留半合并状态`) : null,
         dv.mode === "local" ? field("合并后执行", inp(dv, "afterMerge", { placeholder: "可选，如 pm2 restart opscenter；dev 服务热加载可留空" }), "在本机仓库目录里执行") : null,
+        dv.mode !== "local" ? field("测试门禁", select([["github", "GitHub CI（跑不起来时改用本地验证）"], ["local", "只用本地验证，不等 GitHub CI"]], dv.ci ?? "github", (v) => { dv.ci = v; touchP(); renderProjectPage(); }, { style: "max-width:360px" }),
+          "合并前必须通过的测试。GitHub Actions 额度用完、付款失败导致 CI 没启动时，配置了下面的本地验证命令就自动改用本地验证") : null,
+        field("本地验证命令", inp(dv, "testCmd", { placeholder: "如 make lint test；留空则只认 GitHub CI" }), "在工作项的工作目录里执行，退出码 0 即通过（最多 30 分钟），失败日志交回开发修复"),
+        dv.testCmd?.trim() ? checkboxP(dv.precheck !== false, (on) => { dv.precheck = on; touchP(); }, "验收前先跑本地验证", "不通过就直接退回开发，不启动验收（省一次模型验收）；通过后合并门禁在同一个提交上不再重跑") : null,
         field("合并方式", select([["manual", "手动：验收通过后由我确认合并"], ["auto", "自动：测试与评审通过后直接合并"]], p.lead?.mergePolicy ?? "auto",
           (v) => issuesApi.setLead(p.id, { mergePolicy: v }).then(() => toast(v === "manual" ? "改为手动合并" : "改为自动合并", "ok")).catch(fail), { style: "max-width:360px" }),
           "立即生效，不需要点保存"),
+        field("最终验收", select([["human", "由我验收：合并后等我确认完成"], ["lead", "负责人验收：测试、CI、评审都通过并已合并后直接完成，我事后抽查"]], p.lead?.acceptance ?? "human",
+          (v) => issuesApi.setLead(p.id, { acceptance: v }).then(() => toast(v === "lead" ? "改为负责人验收" : "改为由你验收", "ok")).catch(fail), { style: "max-width:360px" }),
+          "Hub 接管仓库时选「负责人验收」；需求确认、被护栏拦下的合并仍然要你处理"),
+        field("等你处理的期限", select([["30", "30 分钟后交给负责人代为决定"], ["60", "1 小时后交给负责人代为决定"], ["240", "4 小时后交给负责人代为决定"], ["0", "一直等我，不代为决定"]], String(p.lead?.humanWaitMin ?? 30),
+          (v) => issuesApi.setLead(p.id, { humanWaitMin: Number(v) }).then(() => toast(Number(v) ? `等你超过 ${v} 分钟交给负责人` : "改为一直等你", "ok")).catch(fail), { style: "max-width:360px" }),
+          "被拦下的合并、反复失败等停在你这里的事，超时后负责人看过再决定合并、退回、重试或继续等你。涉及受保护路径、测试或 CI 没过、需求不清楚的，永远等你"),
         mainWarn);
     })()),
     section("工作项来源", "工作项只能有一个权威来源，二选一：从 Linear 导入，或从 GitHub 的 issue 导入。两者互斥——同一件活在两边各有一份，改哪边算数就说不清了。绑定 GitHub 仓库只影响代码与 PR，不改变这里的选择。", (() => {
@@ -2628,6 +2664,53 @@ function checkboxP(checked, onchange, label, small) {
   const input = h("input", { type: "checkbox", onchange: (e) => onchange(e.target.checked) });
   input.checked = checked;
   return h("label", { class: "check" }, input, h("span", {}, label, small ? h("small", {}, small) : null));
+}
+
+/** 项目设置：仓库检查（自动接入） */
+const obState = {};
+function onboardBlock(p) {
+  const wrap = h("div", { class: "fields" }, h("span", { class: "muted" }, "读取中…"));
+  const busy = (k) => obState[p.id] === k;
+  const go = (k, method, okMsg) => async () => {
+    obState[p.id] = k; paint();
+    try { await rpc(method, p.id); toast(okMsg, "ok"); } catch (e) { fail(e); }
+    obState[p.id] = null; load();
+  };
+  let o = null;
+  const load = () => rpc("work.onboard", p.id).then((x) => { o = x; paint(); }).catch(() => {});
+  const paint = () => {
+    const btn = (k, label, method, okMsg, primary) => h("button", { class: primary ? "primary" : "", disabled: obState[p.id] ? "" : null, onclick: go(k, method, okMsg) }, busy(k) ? `${label}中…` : label);
+    const items = (o?.items ?? []).filter((x) => x.status === "pending");
+    const done = (o?.items ?? []).filter((x) => x.status !== "pending");
+    const item = (it) => {
+      const el = h("input", { style: "flex:1;min-width:200px;font-size:12.5px" }); el.value = it.kind === "knowledge" ? it.value.split("|").slice(1).join("|") : it.value;
+      const val = () => (it.kind === "knowledge" ? `${it.value.split("|")[0]}|${el.value}` : el.value);
+      return h("div", { class: "panel-box", style: "padding:10px 12px;display:grid;gap:6px" },
+        h("div", { class: "row", style: "gap:8px;align-items:baseline" }, h("b", { style: "font-size:13px" }, it.label.split("：")[0].split(" ")[0]), h("span", { class: "muted", style: "font-size:12px" }, it.why)),
+        h("div", { class: "row", style: "gap:8px" }, el,
+          h("button", { onclick: () => rpc("work.applyOnboard", p.id, it.id, false).then(load).catch(fail) }, "忽略"),
+          h("button", { class: "primary", onclick: () => rpc("work.applyOnboard", p.id, it.id, true, val() !== it.value ? val() : "").then(() => { toast("已采纳", "ok"); load(); }).catch(fail) }, "采纳")));
+    };
+    fill(wrap,
+      h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
+        btn("inspect", o ? "重新检查" : "检查仓库", "work.inspectRepo", "检查完成"),
+        o ? btn("trial", "试跑这些命令", "work.trialOnboard", "试跑完成", true) : null,
+        o ? btn("know", "起草项目知识", "work.draftKnowledge", "已起草项目知识") : null,
+        o ? h("span", { class: "muted", style: "font-size:12px" }, `上次检查：${ago(o.at)}`) : null),
+      o ? [
+        o.stack.length ? h("div", { style: "font-size:13px" }, h("span", { class: "muted" }, "技术栈："), o.stack.join("、")) : null,
+        o.commands.length ? h("div", {}, h("div", { class: "muted", style: "font-size:12.5px;margin-bottom:4px" }, o.status === "inspected" ? "试跑时会依次执行下面的命令（在接入用的独立工作目录里，写入隔离下）：" : "试跑结果："),
+          h("table", { class: "lc-table", style: "border:none;width:100%" }, h("tbody", {}, o.commands.map((c) => h("tr", {},
+            h("td", { style: "width:80px" }, c.ok === true ? h("span", { class: "ok-text" }, "✓ 通过") : c.ok === false ? h("span", { class: "err-text", title: c.tail }, "✕ 失败") : c.skipped ? h("span", { class: "muted", title: c.skipped }, "跳过") : h("span", { class: "muted" }, o.status === "trying" ? "…" : "待试跑")),
+            h("td", {}, h("code", { style: "font-size:12px" }, c.cmd), c.tail ? h("details", {}, h("summary", { class: "muted", style: "font-size:12px;cursor:pointer" }, "失败输出"), h("pre", { style: "white-space:pre-wrap;font-size:11.5px;max-height:220px;overflow:auto" }, c.tail)) : null),
+            h("td", { class: "muted", style: "font-size:12px" }, c.why), h("td", { class: "muted", style: "width:60px" }, c.secs != null ? `${c.secs} 秒` : "")))))) : null,
+        o.problems.length ? h("div", { class: "warn", style: "font-size:12.5px" }, o.problems.map((x) => h("div", {}, "· ", x))) : null,
+        items.length ? h("div", { style: "display:grid;gap:8px" }, h("div", { class: "muted", style: "font-size:12.5px" }, `${items.length} 项建议待处理（可以先改再采纳）：`), items.map(item)) : null,
+        done.length ? h("div", { class: "muted", style: "font-size:12px" }, `已处理 ${done.length} 项：`, done.map((x) => `${x.status === "applied" ? "✓" : "—"} ${x.label.slice(0, 40)}`).join("；")) : null,
+      ] : h("div", { class: "muted", style: "font-size:12.5px" }, "还没有检查过这个仓库。"));
+  };
+  load();
+  return wrap;
 }
 
 // ======================= 设置页：模型服务 / 模型 / GitHub =======================
@@ -3386,7 +3469,7 @@ function shotSvg(run, c, s, n) {
 }
 
 // ======================= 测试板块 UI =======================
-const tq = { tab: "queue", project: "", showDone: false };
+const tq = { tab: "queue", histN: 15 };
 const RUN_STATUS = { queued: ["排队中", "s-pending"], running: ["执行中", "s-running"], passed: ["通过", "s-completed"], failed: ["未通过", "s-failed"], cancelled: ["已取消", "s-cancelled"] };
 const runBadge2 = (s) => h("span", { class: "badge " + RUN_STATUS[s][1] }, RUN_STATUS[s][0]);
 const caseCount = (r) => `${r.cases.filter((c) => c.status === "passed").length}/${r.cases.length}`;
@@ -3396,13 +3479,13 @@ async function renderTesting() {
   if (!viewActive("testing")) return;
   if (holdWhileEditing("#testingPage", renderTesting)) return;
   const S = qa.settings();
-  const runs = qa.runs(tq.project || undefined);
+  const runs = qa.runs(curProject()?.id);
   const queued = runs.filter((r) => r.status === "queued").sort((a, b) => prioOrder(a.priority) - prioOrder(b.priority) || Number(b.hotfix) - Number(a.hotfix) || a.queuedAt.localeCompare(b.queuedAt));
   const running = runs.filter((r) => r.status === "running");
   const done = runs.filter((r) => !["queued", "running"].includes(r.status)).sort((a, b) => (b.endedAt ?? "").localeCompare(a.endedAt ?? ""));
   const recent = done.slice(0, 30);
   const rate = recent.length ? Math.round((recent.filter((r) => r.status === "passed").length / recent.length) * 100) : 0;
-  const all = await issuesApi.list(tq.project || undefined);
+  const all = await issuesApi.list(curProject()?.id);
   const active = all.filter((i) => ["in_progress", "in_review", "todo"].includes(i.status));
   const qs = active.map((i) => [i, assessRequirement(i)]);
   const covered = qs.reduce((n, [i, q]) => n + q.criteria.filter((_, k) => qa.runsFor(i.key).some((r) => r.cases.some((c) => c.criterion === k && c.status === "passed"))).length, 0);
@@ -3419,7 +3502,7 @@ async function renderTesting() {
       tile(rate >= 80 ? "" : "bad", "近期通过率", `${rate}%`, `最近 ${recent.length} 次验收`),
       tile(totalCrit && covered / totalCrit < 0.7 ? "bad" : "", "验收标准覆盖", totalCrit ? `${Math.round((covered / totalCrit) * 100)}%` : "—", `${covered}/${totalCrit} 条标准已有通过的用例`),
       tile(qs.some(([, q]) => q.score < 60) ? "bad" : "", "需求待完善", qs.filter(([, q]) => q.score < 60).length, "评分低于 60 的进行中 / 待办工作项")),
-    tq.tab === "queue" ? queueView(queued, running, done, S)
+    tq.tab === "queue" ? [envStrip(running), queueView(queued, running, done, S)]
       : tq.tab === "coverage" ? coverageView(qs)
       : tq.tab === "quality" ? qualityView(qs)
       : envView(S));
@@ -3440,10 +3523,18 @@ function runCard(r) {
     h("div", { class: "ititle" }, r.title),
     h("div", { class: "imeta" },
       h("span", { class: "tag" }, `${r.cases.length} 个用例`),
-      r.env && r.env !== "CI" ? h("span", { class: "tag", title: r.env }, r.pr ? `预览 PR #${r.pr}` : "staging") : h("span", { class: "tag" }, "CI"),
+      r.previewUrl ? h("span", { class: "tag" }, envLink(r, `预览 ${r.previewUrl.replace(/^https?:\/\//, "")}`))
+        : r.env && r.env !== "CI" && r.env !== "preview" ? h("span", { class: "tag", title: r.env }, r.pr ? `预览 PR #${r.pr}` : r.env.replace(/^https?:\/\//, ""))
+        : h("span", { class: "tag" }, r.web === false || r.env === "CI" ? "代码层验收" : "CI"),
       r.account ? h("span", { class: "tag" }, r.account) : null,
       r.mutates.length ? h("span", { class: "tag", title: "会修改的数据" }, `写：${r.mutates.join(",")}`) : null),
     r.status === "queued" && r.wait ? h("div", { class: "qwait" }, "⏳ ", r.wait) : null,
+    r.previewError ? h("div", { class: "err-text", style: "font-size:12px;margin-top:4px", title: r.previewError }, "⚠ 预览没有启动成功：", r.previewError.slice(0, 90)) : null,
+    r.status === "failed" ? (() => {
+      const bad = r.cases.filter((c) => c.status === "failed");
+      return bad.length ? h("div", { style: "font-size:12px;margin-top:6px;display:grid;gap:2px" }, bad.slice(0, 3).map((c) => h("div", { class: "err-text", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: c.note ?? c.title }, "✕ ", c.title)),
+        bad.length > 3 ? h("div", { class: "muted" }, `还有 ${bad.length - 3} 条未通过`) : null) : null;
+    })() : null,
     r.status === "running" ? h("div", { class: "qlive" },
       last && r.simulated ? h("img", { class: "qthumb", src: shotSvg(r, last[0], last[1], r.cases.indexOf(last[0])), alt: "" }) : null,
       h("div", { style: "min-width:0;flex:1" },
@@ -3453,31 +3544,92 @@ function runCard(r) {
     ["passed", "failed"].includes(r.status) ? h("div", { class: "imeta" }, h("span", { class: r.status === "passed" ? "ok-text" : "err-text", style: "font-size:12px" }, `用例 ${caseCount(r)} 通过`), h("span", { class: "muted", style: "font-size:11.5px;margin-left:auto" }, `${runDur(r.startedAt, r.endedAt)} · ${ago(r.endedAt)}`)) : null);
 }
 
+/** 预览地址：运行中可以点开；验收结束后预览已关闭，只显示地址 */
+function envLink(r, label) {
+  if (!r.previewUrl) return null;
+  const live = r.status === "running";
+  return live
+    ? h("a", { class: "link", href: r.previewUrl, target: "_blank", rel: "noopener", title: "在新标签页打开这个分支的预览", onclick: (e) => e.stopPropagation() }, label ?? r.previewUrl, " ↗")
+    : h("span", { class: "muted", title: "验收结束后预览已关闭" }, label ?? r.previewUrl, "（已关闭）");
+}
+/** 测试环境：项目配置的地址 + 此刻正在运行的分支预览 */
+function envStrip(running) {
+  const p = curProject();
+  const env = p?.env ?? {};
+  const live = running.filter((r) => r.previewUrl || r.previewError);
+  const cfg = [
+    env.baseUrl ? ["测试地址", h("a", { class: "link", href: env.baseUrl, target: "_blank", rel: "noopener" }, env.baseUrl, " ↗")] : null,
+    env.preview ? ["PR 预览", h("code", {}, env.preview)] : null,
+    env.previewCmd ? ["本地预览命令", h("code", {}, env.previewCmd)] : null,
+    env.accounts?.length ? ["测试账号", env.accounts.join("、")] : null,
+  ].filter(Boolean);
+  const row = (r) => {
+    const c = r.cursor && r.cases[r.cursor.c];
+    return h("tr", { style: "cursor:pointer", onclick: () => openRun(r.id) },
+      h("td", {}, h("span", { class: "ikey" }, r.issueKey), " ", h("span", { class: "muted" }, r.title.slice(0, 40))),
+      h("td", {}, r.previewError ? h("span", { class: "err-text", title: r.previewError }, "预览没有启动成功：", r.previewError.slice(0, 80)) : envLink(r)),
+      h("td", { class: "muted" }, r.browser ? (r.browser === "local" ? "远程 Chrome" : `浏览器 ${r.browser}`) : "—"),
+      h("td", { class: "muted" }, c ? `用例 ${r.cursor.c + 1}/${r.cases.length}：${c.title.slice(0, 36)}` : "准备中"),
+      h("td", { class: "muted" }, r.startedAt ? `已运行 ${runDur(r.startedAt)}` : "—"));
+  };
+  return h("div", { class: "center-block", style: "margin-bottom:14px" },
+    h("div", { class: "bh" }, "测试环境", h("span", { class: "muted" }, p ? `${p.name} · 每次验收启动本分支的预览，验收结束自动关闭` : ""),
+      h("a", { class: "link", style: "margin-left:auto;font-size:12.5px;font-weight:400", onclick: () => { tq.tab = "env"; renderTesting(); } }, "配置 →")),
+    h("div", { class: "panel-box", style: "padding:12px 14px" },
+      cfg.length ? h("div", { class: "row", style: "gap:18px;flex-wrap:wrap;font-size:12.5px;margin-bottom:" + (live.length ? "10px" : "0") },
+        cfg.map(([k, v]) => h("span", {}, h("span", { class: "muted" }, k, "："), v)))
+        : h("div", { class: "muted", style: "font-size:12.5px;margin-bottom:" + (live.length ? "10px" : "0") }, "这个项目还没有配置测试地址或本地预览命令，验收只能做代码层检查。点右上角「配置」设置。"),
+      live.length
+        ? h("table", { class: "lc-table", style: "border:none;width:100%" },
+            h("thead", {}, h("tr", {}, ["工作项", "预览地址", "浏览器", "进度", "时长"].map((x) => h("th", {}, x)))),
+            h("tbody", {}, live.map(row)))
+        : cfg.length ? h("div", { class: "muted", style: "font-size:12.5px" }, running.length ? "正在执行的验收没有启动预览（代码层验收或使用固定的测试地址）" : "此刻没有运行中的预览环境") : null));
+}
+
+const TRIGGER = { lifecycle: "交付后", hotfix: "Hotfix", "post-merge": "合并后", manual: "手动", regression: "回归" };
 function queueView(queued, running, done, S) {
-  // 已完成的验收是历史记录：默认收起，避免看起来像任务仍停在测试阶段
-  const doneCol = !tq.showDone
-    ? h("div", { class: "bcol tq-done-collapsed" },
-        h("div", { class: "bcol-head" }, h("span", { class: "qdot q-review" }), "已完成（历史）", h("span", { class: "count" }, done.length),
-          h("button", { class: "icon-btn", style: "margin-left:auto;font-size:12px", onclick: () => { tq.showDone = true; renderTesting(); } }, "显示")),
-        h("div", { class: "bcol-body" }, h("div", { class: "bcol-empty" }, "验收通过后工作项会自动进入「评审」，这里只保留历史记录")))
-    : h("div", { class: "bcol" }, h("div", { class: "bcol-head" }, h("span", { class: "qdot q-review" }), "已完成（历史）", h("span", { class: "count" }, done.length),
-        h("button", { class: "icon-btn", style: "margin-left:auto;font-size:12px", onclick: () => { tq.showDone = false; renderTesting(); } }, "隐藏")),
-        h("div", { class: "bcol-body" }, done.length ? done.slice(0, 20).map(runCard) : h("div", { class: "bcol-empty" }, "暂无")));
   const lanes = S.browser === "local" ? ["local"] : Array.from({ length: S.maxParallel }, (_, n) => `b-${n + 1}`);
   const ci = running.filter((r) => !r.browser);
-  return h("div", { class: "tq" },
-    h("div", { class: "bcol" }, h("div", { class: "bcol-head" }, h("span", { class: "qdot q-understand" }), "排队中", h("span", { class: "count" }, queued.length)),
-      h("div", { class: "bcol-body" }, queued.length ? queued.map(runCard) : h("div", { class: "bcol-empty" }, "没有排队的验收"))),
-    h("div", { class: "bcol tq-running" }, h("div", { class: "bcol-head" }, h("span", { class: "qdot q-do" }), "执行中", h("span", { class: "count" }, running.length),
-        h("span", { class: "muted", style: "font-weight:400;font-size:12px;margin-left:auto" }, S.schedule === "auto" ? "互不冲突的验收并行执行" : "串行执行")),
-      h("div", { class: "bcol-body" },
-        lanes.map((b) => {
-          const r = running.find((x) => x.browser === b);
-          return h("div", { class: "lane" }, h("div", { class: "lane-head" }, h("span", { class: "busy-dot" + (r ? " on" : "") }), b === "local" ? "远程 Chrome（你的浏览器经 DevEye 扩展连接）" : `浏览器 ${b}${S.headless ? " · 无界面" : ""}`),
-            r ? runCard(r) : h("div", { class: "bcol-empty" }, "空闲"));
-        }),
-        ci.length ? h("div", { class: "lane" }, h("div", { class: "lane-head" }, h("span", { class: "busy-dot on" }), "CI（自动化测试，不占浏览器）"), ci.map(runCard)) : null)),
-    doneCol);
+  return [
+    h("div", { class: "tq tq2" },
+      h("div", { class: "bcol" }, h("div", { class: "bcol-head" }, h("span", { class: "qdot q-understand" }), "排队中", h("span", { class: "count" }, queued.length)),
+        h("div", { class: "bcol-body" }, queued.length ? queued.map(runCard) : h("div", { class: "bcol-empty" }, "没有排队的验收"))),
+      h("div", { class: "bcol tq-running" }, h("div", { class: "bcol-head" }, h("span", { class: "qdot q-do" }), "执行中", h("span", { class: "count" }, running.length),
+          h("span", { class: "muted", style: "font-weight:400;font-size:12px;margin-left:auto" }, S.schedule === "auto" ? "互不冲突的验收并行执行" : "串行执行")),
+        h("div", { class: "bcol-body tq-lanes" },
+          lanes.map((b) => {
+            const r = running.find((x) => x.browser === b);
+            return h("div", { class: "lane" }, h("div", { class: "lane-head" }, h("span", { class: "busy-dot" + (r ? " on" : "") }), b === "local" ? "远程 Chrome（你的浏览器经 DevEye 扩展连接）" : `浏览器 ${b}${S.headless ? " · 无界面" : ""}`),
+              r ? runCard(r) : h("div", { class: "bcol-empty" }, "空闲"));
+          }),
+          ci.length ? h("div", { class: "lane" }, h("div", { class: "lane-head" }, h("span", { class: "busy-dot on" }), "代码层验收（不占浏览器）"), ci.map(runCard)) : null))),
+    historyTable(done),
+  ];
+}
+
+/** 最近的验收：整宽表格，一行一次验收 */
+function historyTable(done) {
+  const n = tq.histN ?? 15;
+  const rows = done.slice(0, n).map((r) => {
+    const bad = r.cases.filter((c) => c.status === "failed");
+    const issue = (S.issues ?? []).find((i) => i.key === r.issueKey);
+    const stage = r.status === "passed" && issue ? ISSUE_STAGE[issue.status] : null;
+    return h("tr", { style: "cursor:pointer", onclick: () => openRun(r.id) },
+      h("td", {}, h("span", { class: "ikey" }, r.issueKey), " ", h("span", {}, r.title.slice(0, 36)), r.hotfix ? h("span", { class: "label hot", style: "margin-left:6px" }, "⚡") : null),
+      h("td", {}, runBadge2(r.status), stage ? h("span", { class: "badge " + stage[1], style: "margin-left:4px", title: `工作项当前：${stage[0]}` }, stage[0]) : null),
+      h("td", { class: r.status === "passed" ? "ok-text" : r.status === "failed" ? "err-text" : "muted" }, caseCount(r)),
+      h("td", { style: "max-width:260px" }, bad.length ? h("div", { class: "err-text", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: bad.map((c) => c.title).join("\n") }, bad.map((c) => c.title).join("；")) : h("span", { class: "muted" }, "—")),
+      h("td", { style: "max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, r.previewError ? h("span", { class: "err-text", title: r.previewError }, "预览启动失败") : r.previewUrl ? envLink(r, r.previewUrl.replace(/^https?:\/\//, "")) : h("span", { class: "muted" }, r.web === false || !r.browser ? "代码层" : r.env || "—")),
+      h("td", { class: "muted" }, TRIGGER[r.trigger] ?? r.trigger),
+      h("td", { class: "muted" }, runDur(r.startedAt, r.endedAt)),
+      h("td", { class: "muted" }, r.endedAt ? ago(r.endedAt) : "—"));
+  });
+  return h("div", { class: "center-block", style: "margin-top:14px" },
+    h("div", { class: "bh" }, "最近的验收", h("span", { class: "muted" }, `共 ${done.length} 次 · 点一行看用例、步骤和截图`)),
+    h("div", { class: "panel-box" }, h("table", { class: "lc-table", style: "border:none;width:100%" },
+      h("thead", {}, h("tr", {}, ["工作项", "结果", "用例", "未通过的用例", "测试环境", "触发", "时长", "结束"].map((x) => h("th", {}, x)))),
+      h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", { colspan: 8, class: "muted" }, "还没有验收记录")))),
+      done.length > n ? h("div", { style: "padding:8px 12px" }, h("a", { class: "link", onclick: () => { tq.histN = n + 30; renderTesting(); } }, `再显示 ${Math.min(30, done.length - n)} 条`)) : null));
 }
 
 function coverageView(qs) {
@@ -3537,6 +3689,18 @@ function envView(S) {
         ] : h("div", { class: "callout" }, h("span", { class: "busy-dot on" }), db.deveyeInstalled ? "服务器上已安装 DevEye" : "服务器上未检测到 DevEye（deveye 命令）", h("span", { class: "muted", style: "font-size:12.5px" }, "在 DevEye 扩展里填写服务器地址（ws://<服务器>:9888）和令牌")),
         field("调度方式", select([["auto", "自动：互不冲突的验收并行执行"], ["serial", "串行：一次只执行一个"]], S.schedule, (v) => set({ schedule: v }), { style: "max-width:360px" }), "冲突判断：同一环境下测试账号相同，或会修改同一类数据（订单、登录会话、内容）"),
         S.browser === "pool" ? field("实例", db.browsers.length ? h("div", { class: "chips" }, db.browsers.map((b) => h("span", { class: "tag" }, `${b.id} · ${b.status === "busy" ? "执行中" : "空闲"}`))) : h("span", { class: "muted", style: "font-size:12.5px" }, "按需创建，空闲超时后自动回收")) : null))),
+    h("div", { class: "center-block" }, h("div", { class: "bh" }, "视觉评审", h("span", { class: "muted" }, "前端工作项页面验收通过后，再看一眼成品")),
+      h("div", { class: "panel-box", style: "padding:14px" }, h("div", { class: "fields" }, (() => {
+        const V = S.visual ?? { on: true, agent: "ui-reviewer", max: 2 };
+        const setV = (p) => set({ visual: { ...V, ...p } });
+        const agent = h("input", { style: "max-width:220px", placeholder: "ui-reviewer", onchange: (e) => setV({ agent: e.target.value.trim() }) }); agent.value = V.agent ?? "";
+        const max = h("input", { type: "number", min: 1, max: 5, style: "max-width:100px", onchange: (e) => setV({ max: Math.max(1, Math.min(5, Number(e.target.value) || 2)) }) }); max.value = V.max ?? 2;
+        return [
+          checkboxP(V.on, (on) => setV({ on }), "开启视觉评审", "把验收时的页面截图交给评审智能体，看层次、间距、一致性、溢出等成品问题；要改就带着具体改法退回开发"),
+          field("评审智能体", agent, "要用能读图片的运行底座（如 Claude Code）；智能体不存在、或这次验收没有截图时自动跳过"),
+          field("最多退回几次", max, "超过后不再拦，照常进入评审"),
+        ];
+      })()))),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "测试环境", h("span", { class: "muted" }, "按项目配置")),
       h("div", { class: "panel-box" }, issuesApi.projects().map((p) => {
         const e = db.envs[p.id] ?? { baseUrl: "", preview: "", accounts: [] };
@@ -3833,10 +3997,35 @@ function runtimesSection(customService) {
       h("span", { class: "muted", style: "font-size:12.5px" }, "已安装的直接可用；智能体选用哪个底座，就用哪个底座的模型")),
     h("div", {}, RUNTIME_DEFS.map(card)),
     fallbackBlock(),
+    escalationBlock(),
     h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin:16px 0 6px" },
       h("b", { style: "font-size:13px" }, "自定义模型服务"),
       h("span", { class: "muted", style: "font-size:12.5px" }, "没有可用底座、或想用别的服务商时在这里配置；内置运行底座的智能体使用这里的模型")),
     customService);
+}
+
+/** 按质量信号升级到强模型 */
+function escalationBlock() {
+  const S = settings.get();
+  S.escalation ??= { on: true, runtime: "claude-code", model: "", reworks: 2 };
+  const E = S.escalation;
+  const target = h("input", { style: "max-width:320px;font-family:var(--mono, monospace);font-size:12.5px", placeholder: "底座 模型，如 claude-code opus（模型留空 = 该 CLI 默认）" });
+  target.value = `${E.runtime} ${E.model ?? ""}`.trim();
+  target.onchange = () => {
+    const [runtime, ...m] = target.value.trim().split(/\s+/);
+    if (!runtime || !S.runtimes?.[runtime]) return toast(`没有这个运行底座：${runtime || "（空）"}`, "err");
+    E.runtime = runtime; E.model = m.join(" ");
+    settings.patch(); toast("升级模型已保存", "ok");
+  };
+  const n = h("input", { type: "number", min: 1, max: 10, style: "width:70px", onchange: (e) => { E.reworks = Math.max(1, Number(e.target.value) || 2); settings.patch(); } });
+  n.value = E.reworks ?? 2;
+  return h("div", { style: "margin:16px 0 6px" },
+    h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px" },
+      h("b", { style: "font-size:13px" }, "难啃的单升级到强模型"),
+      h("span", { class: "muted", style: "font-size:12.5px" }, "平时用智能体自己配置的模型；工作项出现质量信号后，这张单之后的运行改用下面的模型，角色、提示词和技能不变，并在工作项里留言")),
+    h("div", { class: "checks" }, checkboxP(E.on, (on) => { E.on = on; settings.patch(); }, "开启升级", "关闭后一直用智能体自己的模型，返工次数用完交给人")),
+    field("升级到", target, "本来就在用这个底座和模型的智能体不受影响"),
+    field("返工几次后升级", h("div", { class: "row" }, n, h("span", { class: "muted", style: "font-size:12.5px" }, "次（测试 / 评审未通过、CI 修复、资深评审退回合计）")), "另外两种情况也会升级：连续 2 次运行没有跑完；在需求理解或计划阶段拖到两倍时限还没有结论"));
 }
 
 /** 兜底换模型 + 按厂商限并发（CLI 底座） */
@@ -3845,7 +4034,7 @@ function fallbackBlock() {
   S.fallback ??= { on: true, chain: [] };
   const F = S.fallback;
   const toLines = () => F.chain.map((c) => `${c.runtime} ${c.model}`.trim()).join("\n");
-  const chain = h("textarea", { rows: 4, style: "max-width:420px;font-family:var(--mono, monospace);font-size:12.5px", placeholder: "每行：底座 模型（模型留空 = 该 CLI 默认）\npi zai/glm-5.4\npi kimi-coding/k3.1-pro\nclaude-code" });
+  const chain = h("textarea", { rows: 4, style: "max-width:420px;font-family:var(--mono, monospace);font-size:12.5px", placeholder: "每行：底座 模型（模型留空 = 该 CLI 默认）\npi kimi-coding/k3.1-pro\nclaude-code sonnet" });
   chain.value = toLines();
   chain.onchange = () => {
     F.chain = chain.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => { const [runtime, ...m] = l.split(/\s+/); return { runtime, model: m.join(" ") }; });
@@ -3946,7 +4135,7 @@ const auto = (() => {
 
 // ======================= 自动化页面 =======================
 const au = { tab: "sentinel", edit: null };
-const ACTIONS = [["create", "创建工作项"], ["regression", "回归测试（测试板块）"], ["sync", "同步 GitHub / Linear"], ["report", "管家汇总进展"], ["sentinel", "哨兵巡检"], ["lead", "项目负责人巡检"]];
+const ACTIONS = [["create", "创建工作项"], ["regression", "回归测试（测试板块）"], ["sync", "同步 GitHub / Linear"], ["report", "管家汇总进展"], ["sentinel", "哨兵巡检"], ["lead", "项目负责人巡检"], ["retro", "每周复盘（返工归类、起草技能修改）"]];
 const CRON_PRESETS = [["*/5 * * * *", "每 5 分钟"], ["0 * * * *", "每小时"], ["0 9 * * *", "每天 09:00"], ["0 18 * * 1-5".replace("1-5", "1,2,3,4,5"), "工作日 18:00"], ["0 10 * * 1", "每周一 10:00"]];
 function renderAutomation() {
   if (holdWhileEditing("#automationPage", renderAutomation)) return;
@@ -3983,6 +4172,7 @@ function sentinelView(A, health) {
         rule("heartbeat", "无心跳", "运行期间长时间没有任何输出或工具调用，视为卡住，直接重启当前阶段", h("label", {}, num(R.heartbeat.minutes, (v) => auto.setRule("heartbeat", { minutes: v })), " 分钟无心跳")),
         rule("queueWait", "测试排队过久", "验收在测试队列等待太久，自动提升优先级", h("label", {}, "排队超过 ", num(R.queueWait.minutes, (v) => auto.setRule("queueWait", { minutes: v })), " 分钟")),
         rule("retryFailed", "失败自动重试", "运行失败且不是需求问题（如模型过载、网络错误），自动重试", h("label", {}, "最多重试 ", num(R.retryFailed.times, (v) => auto.setRule("retryFailed", { times: v })), " 次")),
+        rule("watch", "交接检查", "每张未结束的工作项都要说得清在等谁：没人负责（孤儿）的按所在阶段接着推，到期没结果的按记录处理，一小时内最多自动恢复两次；等人超过项目设置的时间交给负责人代为决定（受保护路径、测试 / CI 没过、需求问题除外）。关掉后只记录、不处理"),
         rule("confirmReminder", "等你确认过久", "需求待确认太久，通过管家在首页提醒你（这是唯一会找你的规则）", h("label", {}, "超过 ", num(R.confirmReminder.hours, (v) => auto.setRule("confirmReminder", { hours: v })), " 小时")))),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "执行中的工作项", h("span", { class: "muted" }, "心跳与阶段耗时")),
       h("div", { class: "panel-box" }, health.length ? health.map((x) => {
@@ -4033,7 +4223,7 @@ function jobsView(A) {
     }))))];
 }
 function logView(A) {
-  const K = { nudge: "提醒", restart: "重启", reassign: "改派", escalate: "上报", boost: "提速", retry: "重试", remind: "提醒你", job: "定时" };
+  const K = { nudge: "提醒", restart: "重启", reassign: "改派", escalate: "上报", boost: "提速", upgrade: "升级模型", retry: "重试", remind: "提醒你", watch: "交接检查", job: "定时" };
   return h("div", { class: "panel-box" }, A.log.length ? A.log.slice(0, 100).map((l) => h("div", { class: "feed-row" + (["reassign", "escalate"].includes(l.kind) ? " fail" : ""), onclick: () => { if (l.key) location.hash = "#issue=" + l.key; } },
     h("span", { class: "tag" }, K[l.kind] ?? l.kind), h("span", { class: "b", title: l.text }, l.text), h("span", { class: "time" }, ago(l.at))))
     : h("div", { class: "empty" }, "还没有记录"));
@@ -4125,9 +4315,12 @@ function guardSection() {
   const val = h("input", { type: "password", autocomplete: "off", placeholder: "值（只保存在服务端）", style: "max-width:240px" });
   return section("安全护栏", "智能体在服务器上自主执行命令、修改代码并合并 PR，这些规则限定它能做到哪一步。",
     field("执行隔离", h("div", { class: "radio-row" },
-      [["worktree", "独立工作目录", "每个任务在仓库的独立 worktree 中执行，互不干扰，开销小"], ["container", "容器沙箱", "每个任务在一次性容器中执行，文件系统与网络隔离，更安全"]].map(([v, t, d]) =>
-        h("div", { class: "radio-card" + (G.isolation === v ? " sel" : ""), onclick: () => { G.isolation = v; guard.save(); renderSettings(); } }, h("b", {}, t), h("span", {}, d))))),
-    field("网络访问", select([["allowlist", "仅允许访问白名单域名（GitHub、包管理源、测试环境）"], ["open", "不限制"]], G.network, (v) => { G.network = v; guard.save(); }, { style: "max-width:420px" })),
+      [["worktree", "独立工作目录", "每个工作项在仓库的独立 worktree 中执行，互不干扰；但智能体能写本机上任何你有权限的文件"], ["sandbox", "独立工作目录 + 写入限制", "智能体只能修改所属工作项的目录（以及 git 数据、临时目录、工具缓存），其他项目和 Hub 自己的数据不可写。目前只支持 macOS"]].map(([v, t, d]) => {
+        const sel = (G.isolation === "container" ? "sandbox" : G.isolation) === v;
+        return h("div", { class: "radio-card" + (sel ? " sel" : ""), onclick: () => { G.isolation = v; guard.save(); renderSettings(); } }, h("b", {}, t), h("span", {}, d));
+      })), "只限制写入，不限制读取；越界写入被拦下时会在工作项里留记录"),
+    (G.isolation === "sandbox" || G.isolation === "container") ? field("额外允许写入的目录", listEditor(G.writeAllow ?? (G.writeAllow = []), guard.save, "每行一个绝对路径"), "默认已放开：工作项目录、git 数据、临时目录、~/.claude ~/.pi ~/.npm ~/.cache ~/Library/Caches 等工具状态和缓存") : null,
+    field("网络访问", select([["open", "不限制"], ["allowlist", "仅允许访问白名单域名（尚未实现，选了也不生效）"]], G.network === "allowlist" ? "allowlist" : "open", (v) => { G.network = v; guard.save(); }, { style: "max-width:420px" }), "网络白名单还没有实现，目前智能体的网络访问不受限制"),
     field("密钥", h("div", { class: "fields", style: "gap:6px" },
       G.secrets.map((s) => h("div", { class: "row" }, h("code", {}, s.name), h("span", { class: "muted", style: "font-size:12.5px" }, `${s.scope} · ••••••••`),
         h("a", { class: "link", style: "font-size:12.5px;color:var(--failed);margin-left:auto", onclick: () => act("settings.removeSecret", s.name).then(renderSettings).catch(fail) }, "移除"))),
@@ -4169,12 +4362,12 @@ renderProjectPage = function () {
   if (!p || !bar) return;
   const items = knowledge.list(p.id);
   const ta = h("textarea", { placeholder: "一条约定、架构说明或教训…", style: "min-height:60px", oninput: (e) => (kg.text = e.target.value) }, kg.text);
-  const sec = section("项目知识", "这个项目的长期上下文。智能体每次执行都会带上已启用的条目；评审未通过的原因会自动沉淀为「教训」，避免重复犯错。",
+  const sec = section("项目知识", "这个项目的长期上下文。智能体每次执行都会带上已启用的条目。评审不通过、资深评审要求修改、CI 失败、与主干冲突时，负责人会把经过归纳成一条可推广的「教训」（同类问题合并计数、记下来源），只和某张单有关的不记。",
     h("div", { class: "panel-box" }, items.length ? items.map((k) => {
       const on = h("input", { type: "checkbox", onchange: (e) => knowledge.toggle(p.id, k.id, e.target.checked) });
       on.checked = k.on;
       return h("div", { class: "kn-row" }, on, h("span", { class: "tag kn-" + k.kind }, k.kind),
-        h("div", { style: "flex:1;min-width:0" }, h("div", {}, k.text), h("div", { class: "muted", style: "font-size:11.5px;margin-top:2px" }, `${k.source} · ${ago(k.at)}`)),
+        h("div", { style: "flex:1;min-width:0" }, h("div", {}, k.text), h("div", { class: "muted", style: "font-size:11.5px;margin-top:2px" }, `${k.source} · ${ago(k.updatedAt ?? k.at)}${k.hits > 1 ? ` · 被 ${k.hits} 次经历印证` : ""}${k.evidence?.length ? ` · 来自 ${k.evidence.slice(-6).join("、")}` : ""}`)),
         h("a", { class: "link", style: "font-size:12.5px;color:var(--muted)", onclick: () => { knowledge.remove(p.id, k.id); renderProjectPage(); } }, "删除"));
     }) : h("div", { class: "empty", style: "padding:20px" }, "还没有项目知识")),
     h("div", { class: "row", style: "align-items:flex-start;flex-wrap:nowrap" }, select([["约定", "约定"], ["架构", "架构"], ["教训", "教训"]], kg.kind, (v) => (kg.kind = v), { style: "width:auto" }), ta,
@@ -4229,6 +4422,54 @@ renderDrawer = async function () {
 };
 
 // ======================= 洞察：度量与复盘 / 成本 =======================
+/** 每周复盘：返工归类 + 待批准的技能修改 */
+function retroView(list) {
+  const p = curProject();
+  const run = async (e) => {
+    const b = e.currentTarget; b.disabled = true; b.textContent = "复盘中…（负责人在归纳，可能要几分钟）";
+    try { const r = await rpc("work.runRetro", p.id, 7); toast(r.status === "skipped" ? "最近 7 天没有返工" : r.status === "done" ? `复盘完成：${r.proposals.length} 条修改待批准` : `复盘失败：${r.error}`, r.status === "failed" ? "err" : "ok"); }
+    catch (err) { fail(err); }
+    renderInsights();
+  };
+  const decide = async (r, pp, ok, edited) => {
+    try { await rpc("work.decideProposal", r.id, pp.id, ok, edited ?? ""); toast(ok ? `已更新技能 ${pp.skill}` : "已驳回", "ok"); renderInsights(); } catch (err) { fail(err); }
+  };
+  const proposal = (r, pp) => {
+    const ta = h("textarea", { rows: 14, style: "width:100%;font-family:var(--mono, monospace);font-size:12px" });
+    ta.value = pp.after;
+    return h("div", { class: "panel-box", style: "padding:12px 14px;margin-top:8px" },
+      h("div", { class: "row", style: "gap:8px;flex-wrap:wrap;align-items:baseline" },
+        h("b", {}, pp.isNew ? `新建技能 ${pp.name || pp.skill}` : `修改技能 ${pp.skill}`), h("span", { class: "tag" }, pp.category),
+        pp.status !== "pending" ? h("span", { class: "badge " + (pp.status === "approved" ? "s-completed" : "s-cancelled") }, pp.status === "approved" ? "已批准" : "已驳回") : null,
+        h("span", { class: "muted", style: "font-size:12px;margin-left:auto" }, `${pp.after.length} 字`)),
+      h("div", { style: "font-size:13px;margin:6px 0" }, pp.reason),
+      pp.before && pp.status === "pending" ? h("details", {}, h("summary", { class: "muted", style: "cursor:pointer;font-size:12.5px" }, "改动前的全文"), h("pre", { style: "white-space:pre-wrap;font-size:12px;max-height:260px;overflow:auto" }, pp.before)) : null,
+      pp.status === "pending" ? [h("div", { class: "muted", style: "font-size:12.5px;margin:6px 0 4px" }, "改后的全文（可以直接修改后再批准）："), ta,
+        h("div", { class: "row", style: "justify-content:flex-end;gap:8px;margin-top:8px" },
+          h("button", { onclick: () => decide(r, pp, false) }, "驳回"),
+          h("button", { class: "primary", onclick: () => decide(r, pp, true, ta.value !== pp.after ? ta.value : undefined) }, "批准并更新技能"))]
+        : null,
+      pp.isNew && pp.status === "approved" ? h("div", { class: "muted", style: "font-size:12.5px" }, "新技能还没有挂到任何智能体上，去「智能体与工具」里挂载。") : null);
+  };
+  const card = (r) => h("div", { class: "center-block" },
+    h("div", { class: "bh" }, `复盘 ${r.at.slice(0, 16).replace("T", " ")}`, h("span", { class: "muted" }, `${r.since.slice(0, 10)} 以来 ${r.events} 条返工`),
+      h("span", { class: "badge " + ({ done: "s-completed", skipped: "s-cancelled", failed: "s-failed", running: "s-running" }[r.status]), style: "margin-left:auto" }, { done: "完成", skipped: "跳过", failed: "失败", running: "进行中" }[r.status])),
+    h("div", { class: "panel-box", style: "padding:12px 14px" },
+      r.summary ? h("div", { style: "font-size:13.5px" }, r.summary) : null,
+      r.error ? h("div", { class: "err-text", style: "font-size:13px" }, r.error) : null,
+      r.categories.length ? h("table", { class: "lc-table", style: "border:none;width:100%;margin-top:8px" },
+        h("thead", {}, h("tr", {}, ["类别", "次数", "工作项", "角色 / 模型", "用技能解决", "说明"].map((x) => h("th", {}, x)))),
+        h("tbody", {}, r.categories.map((c) => h("tr", {}, h("td", {}, c.name), h("td", {}, c.count), h("td", { class: "muted" }, c.keys.join("、")),
+          h("td", { class: "muted" }, [...c.agents, ...c.models].join("、")), h("td", {}, c.skillFit ? "适合" : h("span", { class: "muted" }, "不适合")), h("td", { class: "muted", style: "max-width:320px" }, c.note))))) : null,
+      r.followUp?.length ? h("div", { style: "font-size:12.5px;margin-top:8px" }, h("b", {}, "上次修改的效果："), r.followUp.map((f) => `「${f.category}」这次又出现 ${f.count} 次`).join("；")) : null,
+      r.proposals.map((pp) => proposal(r, pp))));
+  return [
+    h("div", { class: "row", style: "margin-bottom:14px;gap:10px;align-items:center" },
+      h("button", { class: "primary", disabled: p ? null : "", onclick: run }, "立即复盘最近 7 天"),
+      h("span", { class: "muted", style: "font-size:12.5px" }, `每周一 9:00 自动复盘（自动化页可以调整）。没有返工的项目跳过，不调模型。只对出现 2 次以上、适合用技能解决的问题起草修改，批准后才生效。`)),
+    list.length ? list.slice(0, 10).map(card) : h("div", { class: "panel-box" }, h("div", { class: "empty" }, "还没有复盘记录")),
+  ];
+}
 const ins = { tab: "metrics" };
 async function renderInsights() {
   if (holdWhileEditing("#insightsPage", renderInsights)) return;
@@ -4241,6 +4482,7 @@ async function renderInsights() {
   const row = (cells, key) => h("tr", { style: key ? "" : "cursor:default", onclick: key ? () => { location.hash = "#issue=" + key; } : null }, cells.map((c) => h("td", {}, c)));
 
   const disk = ins.tab === "disk" ? await rpc("work.diskUsage") : null;
+  const retros = ins.tab === "retro" ? await rpc("work.retros", curProject()?.id ?? "") : null;
   let body;
   if (ins.tab === "metrics") {
     const fin = all.filter((i) => i.phases.length && ["in_review", "done"].includes(i.status));
@@ -4249,6 +4491,7 @@ async function renderInsights() {
     const avg = (arr, f) => (arr.length ? arr.reduce((s, x) => s + f(x), 0) / arr.length : 0);
     const fails = all.flatMap((i) => i.phases.filter((p) => p.result === "fail").map((p) => ({ i, p })));
     const agents = [...new Set(fin.map((i) => i.assignee).filter(Boolean))].map((a) => { const its = fin.filter((i) => i.assignee === a); return { a, n: its.length, first: its.filter(clean).length, cyc: avg(its, (i) => i.cycle), cost: avg(its, (i) => i.cost) }; }).sort((x, y) => y.n - x.n);
+    const models = [...new Set(fin.flatMap((i) => i.models ?? []))].map((m) => { const its = fin.filter((i) => (i.models ?? []).includes(m)); return { m, n: its.length, first: its.filter(clean).length, cyc: avg(its, (i) => i.cycle), cost: avg(its, (i) => i.cost), boosted: its.filter((i) => i.boost).length }; }).sort((x, y) => y.n - x.n);
     const buckets = [["低于 60", (s) => s < 60], ["60 – 79", (s) => s >= 60 && s < 80], ["80 以上", (s) => s >= 80]].map(([label, f]) => { const its = fin.filter((i) => f(assessRequirement(i).score)); return { label, n: its.length, first: its.filter(clean).length, cyc: avg(its, (i) => i.cycle) }; });
     body = [
       h("div", { class: "tiles" },
@@ -4261,6 +4504,8 @@ async function renderInsights() {
           table(["需求评分", "工作项", "一次通过率", "平均轮数"], buckets.map((b) => row([b.label, b.n, h("span", { class: "row", style: "gap:8px" }, bar(b.n ? b.first / b.n : 0, "var(--completed)"), pct(b.first, b.n)), b.n ? b.cyc.toFixed(1) : "—"])))),
         h("div", { class: "center-block" }, h("div", { class: "bh" }, "智能体表现"),
           table(["智能体", "交付", "一次通过率", "平均轮数", "平均花费"], agents.map((x) => row([h("span", { class: "who" }, avatar(x.a), x.a), x.n, h("span", { class: "row", style: "gap:8px" }, bar(x.first / x.n, "var(--completed)"), pct(x.first, x.n)), x.cyc.toFixed(1), usd(x.cost)]))))),
+      h("div", { class: "center-block" }, h("div", { class: "bh" }, "模型表现", h("span", { class: "muted" }, "按工作项实际用过的模型统计；一张单用过多个模型（兜底、升级）时每个都计入")),
+        table(["模型", "交付", "一次通过率", "平均轮数", "平均花费", "升级过"], models.map((x) => row([x.m, x.n, h("span", { class: "row", style: "gap:8px" }, bar(x.first / x.n, "var(--completed)"), pct(x.first, x.n)), x.cyc.toFixed(1), usd(x.cost), x.boosted || "—"])))),
       h("div", { class: "center-block" }, h("div", { class: "bh" }, "复盘：未通过的原因", h("span", { class: "muted" }, "评审未通过的原因会自动沉淀到项目知识")),
         table(["工作项", "阶段", "原因", "轮次"], fails.slice(-12).reverse().map(({ i, p }) => row([h("span", {}, h("span", { class: "ikey" }, i.key), " ", i.title), phaseLabel(p.phase), h("span", { class: "err-text" }, p.note), `第 ${p.cycle} 轮`], i.key)))),
     ];
@@ -4270,6 +4515,7 @@ async function renderInsights() {
     const total = sum(costs);
     const byProj = issuesApi.projects().map((p) => ({ p, v: sum(costs.filter((c) => c.projectId === p.id)), cap: budget.db.perProject[p.id] ?? 0, today: budget.spent(p.id) }));
     const byAgent = [...new Set(costs.map((c) => c.agent))].map((a) => ({ a, v: sum(costs.filter((c) => c.agent === a)), n: costs.filter((c) => c.agent === a).length })).sort((x, y) => y.v - x.v);
+    const byModel = [...new Set(costs.map((c) => c.model ?? "未记录"))].map((m) => { const cs = costs.filter((c) => (c.model ?? "未记录") === m); return { m, v: sum(cs), n: cs.length, failed: cs.filter((c) => c.status === "failed").length }; }).sort((x, y) => y.v - x.v);
     const top = all.slice().sort((a, b) => b.cost - a.cost).slice(0, 8);
     const today = budget.spent();
     body = [
@@ -4283,9 +4529,21 @@ async function renderInsights() {
           table(["项目", "累计", "今日 / 预算"], byProj.map((x) => row([x.p.name, usd(x.v), h("span", { class: "row", style: "gap:8px" }, bar(x.cap ? x.today / x.cap : 0, x.cap && x.today / x.cap > 0.85 ? "var(--failed)" : "var(--accent)"), `${usd(x.today)}${x.cap ? ` / ${usd(x.cap)}` : ""}`)])))),
         h("div", { class: "center-block" }, h("div", { class: "bh" }, "按智能体"),
           table(["智能体", "运行次数", "花费", "占比"], byAgent.map((x) => row([h("span", { class: "who" }, avatar(x.a), x.a), x.n, usd(x.v), h("span", { class: "row", style: "gap:8px" }, bar(total ? x.v / total : 0), pct(x.v, total))]))))),
+      (() => {
+        const ws = S.waitStats ?? [];
+        const by = ["agent", "qa", "hub", "deps", "timer", "human"].map((to) => ({ to, m: ws.filter((x) => x.to === to).reduce((n, x) => n + x.minutes, 0) })).filter((x) => x.m > 0);
+        const tot = by.reduce((n, x) => n + x.m, 0);
+        const fmt = (m) => (m >= 120 ? `${(m / 60).toFixed(1)} 小时` : `${m} 分钟`);
+        return h("div", { class: "center-block" }, h("div", { class: "bh" }, "时间花在哪", h("span", { class: "muted" }, "最近 7 天，所有工作项在各环节等待的时间合计（来自交接记录）")),
+          table(["在等谁", "累计", "占比"], by.sort((a, b) => b.m - a.m).map((x) => row([WAIT_TO[x.to] || x.to, fmt(x.m), h("span", { class: "row", style: "gap:8px" }, bar(tot ? x.m / tot : 0, x.to === "human" ? "var(--failed)" : "var(--accent)"), pct(x.m, tot))]))));
+      })(),
+      h("div", { class: "center-block" }, h("div", { class: "bh" }, "按模型", h("span", { class: "muted" }, "每次运行实际用的模型（含兜底和升级后的）")),
+        table(["模型", "运行次数", "失败", "花费", "平均每次", "占比"], byModel.map((x) => row([x.m, x.n, x.failed ? `${x.failed}（${pct(x.failed, x.n)}）` : "0", usd(x.v), usd(x.n ? x.v / x.n : 0), h("span", { class: "row", style: "gap:8px" }, bar(total ? x.v / total : 0), pct(x.v, total))])))),
       h("div", { class: "center-block" }, h("div", { class: "bh" }, "花费最高的工作项"),
         table(["工作项", "状态", "轮次", "运行", "花费"], top.filter((i) => i.cost > 0).map((i) => row([h("span", {}, h("span", { class: "ikey" }, i.key), " ", i.title), statusOf(i.status).label, i.cycle || "—", i.runs, usd(i.cost)], i.key)))),
     ];
+  } else if (ins.tab === "retro") {
+    body = retroView(retros ?? []);
   } else {
     const size = (n) => (!n ? "0" : n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(1)} GB` : n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
     const items = (disk?.projects ?? []).flatMap((p) => p.items.map((x) => ({ ...x, p })));
@@ -4323,7 +4581,7 @@ async function renderInsights() {
   }
   fill($("#insightsPage"),
     h("div", { class: "center-head" }, h("h2", {}, "洞察"),
-      h("div", { class: "seg" }, [["metrics", "度量与复盘"], ["cost", "成本"], ["disk", "磁盘"]].map(([v, l]) => h("button", { class: ins.tab === v ? "on" : "", onclick: () => { ins.tab = v; renderInsights(); } }, l))),
+      h("div", { class: "seg" }, [["metrics", "度量"], ["retro", "复盘"], ["cost", "成本"], ["disk", "磁盘"]].map(([v, l]) => h("button", { class: ins.tab === v ? "on" : "", onclick: () => { ins.tab = v; renderInsights(); } }, l))),
       demoFlag()),
     body);
 }
