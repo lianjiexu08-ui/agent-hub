@@ -245,7 +245,7 @@ const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lea
 export interface QAPort {
   enqueue(issue: ReturnType<Work["view"]>, trigger: string, opts?: { web?: boolean; others?: string[]; stage?: "check" }): string;
   wait(runId: string, signal?: AbortSignal): Promise<{ passed: boolean; note: string; cases: number; /** 没有一条是「验过不符合预期」，只是有几条没验完 */ onlyUnverified?: boolean; unverified?: string[] }>;
-  runsFor(key: string): { id: string; status: string; cases: { status: string | null }[] }[];
+  runsFor(key: string): { id: string; status: string; trigger?: string; cases: { status: string | null }[] }[];
   /** 一次验收的完整失败报告（返工上下文） */
   failureReport?(id: string, shotDir?: string): string;
   /** 一次验收里通过的浏览器用例留下的截图文件名 */
@@ -3419,6 +3419,22 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       this.addComment(id, "system", "system", `🧹 回收了智能体运行结束后留下的 ${xs.length} 个进程（约 ${mb} MB）${big.length ? `：\n${big.slice(0, 5).map((x) => `- \`${x.cmd.slice(0, 120)}\`（${x.rssMb} MB）`).join("\n")}` : ""}\n自己起的开发服务、测试用完请关掉。`);
     }
     return done;
+  }
+  /**
+   * 启动时（接好验收队列之后）调用：合并后的页面验收被重启打断——验收队列启动时会把没人接的验收取消——
+   * 就没人再等它的结果，单子会一直停在待审核。已合并本地 dev、最近一次合并后验收是被取消的，重新排一次。
+   * 不能放进 reconcile：那时 this.qa 还没接上。
+   */
+  resumePostMergeQa(): number {
+    let n = 0;
+    for (const i of this.issues().filter((x) => x.status === "in_review" && x.pr?.local === "local" && x.pr.state === "merged" && !this.leadAccepts(x))) {
+      const last = this.qa?.runsFor(this.hubKey(i)).find((r) => r.trigger === "post-merge");
+      if (last?.status !== "cancelled") continue;
+      this.addComment(i.id, "system", "system", "服务重启打断了合并后的页面验收，重新排队");
+      // 浏览器验收一次一个，排着就行；错开一点，免得同一时刻全挤进队列
+      setTimeout(() => this.postMergeQa(i.id), 2000 + n++ * 500);
+    }
+    return n;
   }
   postMergeQa(id: number) {
     const i = this.getIssue(id);

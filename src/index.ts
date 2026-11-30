@@ -134,6 +134,7 @@ qa.worktreeFor = (key) => {
   return existsSync(dir) ? dir : null;
 };
 work.qa = qa;
+{ const n = work.resumePostMergeQa(); if (n) console.log(`[系统] ${n} 个被重启打断的合并后页面验收重新排队`); }
 void detectDevEye().then((ok) => { qa.cliDevEye = ok; });
 const cliRunner = new CliRunner(settings, {
   store,

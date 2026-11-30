@@ -45,7 +45,7 @@ export interface GuardConfig { /** worktree = 独立工作目录（不限制写�
    */
   reviewer?: { agent: string; size: boolean; paths: string[] } | null; access: "token" | "password" | "sso"; secrets: { name: string; scope: string }[] }
 export interface BudgetConfig { daily: number; perIssue: number; perProject: Record<string, number> }
-export interface QASettings { schedule: "auto" | "serial"; /** 同时跑的浏览器验收数（页面验收，要开浏览器） */ maxParallel: number; /** 同时跑的 CI 验收数（不开浏览器：合并前检查、代码层验收）。不填沿用 maxParallel */ ciParallel?: number; browser: "pool" | "local"; headless: boolean;
+export interface QASettings { schedule: "auto" | "serial"; /** 同时跑的浏览器验收数（页面验收，要开浏览器） */ maxParallel: number; /** 同时跑的 CI 验收数（不开浏览器：合并前检查、代码层验收）。不填沿用 maxParallel */ ciParallel?: number; /** 一次验收最长多少分钟（超时停掉，没汇报的用例记为没验完）。默认 40 */ timeoutMin?: number; browser: "pool" | "local"; headless: boolean;
   /** 浏览器验收用哪个驱动：builtin = Hub 内置（playwright-core + 本机 Chrome，默认）；deveye = 外部 DevEye（需单独安装） */
   engine?: "builtin" | "deveye";
   /** 内置驱动用的 Chrome / Chromium 路径；不填则自动查找常见安装位置 */

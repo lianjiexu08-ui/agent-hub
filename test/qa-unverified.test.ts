@@ -81,3 +81,19 @@ test("合并后的页面验收不能报 deferred：这是最后一道", async ()
   assert.equal(out.isError, true);
   assert.match(out.content, /只能在合并前检查里用/);
 });
+
+test("验收超时：Hub 停掉测试任务，没汇报的用例记为没验完（不是缺陷），可以补验", async () => {
+  const { qa, store, id } = run(CASES("passed", null), "qr_to");
+  const r = qa.run(id)!;
+  r.taskId = "t-timeout"; r.startedAt = new Date(Date.now() - 41 * 60_000).toISOString();
+  store.docPut("qa_runs", id, r);
+  const cancelled: string[] = [];
+  (qa as unknown as { runtime: { cancel: (id: string) => void } }).runtime.cancel = (tid) => { cancelled.push(tid); };
+  qa.tick();
+  assert.deepEqual(cancelled, ["t-timeout"]);
+  assert.equal(qa.run(id)!.timedOut, true);
+  qa["finishReal"](qa.run(id)!, { status: "cancelled", error: "cancelled" } as never);
+  const res = await qa.wait(id);
+  assert.equal(res.onlyUnverified, true, "超时不算发现缺陷");
+  assert.match(res.note, /验收超过 40 分钟还没做完/);
+});

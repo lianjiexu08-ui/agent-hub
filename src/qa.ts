@@ -21,6 +21,8 @@ export interface QARun {
   status: "queued" | "running" | "passed" | "failed" | "cancelled"; trigger: string; browser: string | null; env: string; account: string | null;
   mutates: string[]; cases: Case[]; queuedAt: string; others?: string[]; startedAt?: string; endedAt?: string; wait: string | null; cursor: { c: number; s: number } | null;
   simulated: boolean; taskId?: string; failAt?: number; boosted?: boolean;
+  /** 超过验收时限被 Hub 停掉的：没汇报的用例记为没验完（不是缺陷） */
+  timedOut?: boolean;
   /**
    * check = 本地交付合并前的代码层检查（测试阶段的一步，不是「验收」）：不开浏览器，只能在页面上验证的标准
    * 报 deferred 留给合并后的页面验收。「验收」板块不显示它，显示在工作项详情的「合并前检查」里
@@ -252,6 +254,15 @@ export class QA implements QAPort {
     const queued = this.runs()
       .filter((r) => r.status === "queued")
       .sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority) || Number(b.hotfix) - Number(a.hotfix) || a.queuedAt.localeCompare(b.queuedAt));
+    // 验收时限：tester 会做长时间观察（sleep 七八分钟盯数据库），一次验收占着浏览器一两个小时，后面全堵住。
+    // 超时就停掉，没汇报的用例记为没验完——没发现缺陷，补验即可，不退回开发
+    const limit = Math.max(5, s.timeoutMin ?? 40) * 60_000;
+    for (const r of running) {
+      if (r.simulated || r.timedOut || !r.taskId || !r.startedAt || Date.now() - Date.parse(r.startedAt) < limit) continue;
+      r.timedOut = true;
+      this.save(r);
+      this.runtime.cancel(r.taskId);
+    }
     for (const r of queued) {
       const prev = r.wait;
       const ci = this.envFor(r) === "CI";
@@ -352,6 +363,7 @@ export class QA implements QAPort {
       "页面类标准涉及的后端接口、数据和计算逻辑，仍然要在这次验掉。只有「页面上看起来对不对」这一层可以留到合并后。",
     ].join("\n"));
     else parts.push("当前没有可用的浏览器，请根据交付内容和代码做检查型验收。");
+    parts.push(`时间：一次验收最多 ${Math.max(5, this.settings.get().qa.timeoutMin ?? 40)} 分钟，超时没汇报的用例记为没验完。**不要做长时间观察**（sleep 超过 1 分钟、连续盯几分钟看数据会不会变）：需要观察一段时间才能下结论的，用代码 / 测试 / 日志论证，做不到就报 unverified 写明要怎么观察。每验完一条就立刻 report_case，不要攒到最后。`);
     parts.push("当前工作目录就是这个工作项的代码（开发分支）。可以阅读代码、安装依赖、运行测试和构建命令来验证；**不要修改、新增或提交任何文件**，发现问题如实汇报即可，修复由开发智能体负责。\n全部用例汇报完后，用一句话给出总体结论。");
     return parts.join("\n\n");
   }
@@ -380,6 +392,8 @@ export class QA implements QAPort {
     this.stepLater(id);
   }
   private finishReal(r: QARun, t: Task) {
+    const mins = Math.max(5, this.settings.get().qa.timeoutMin ?? 40);
+    if (r.timedOut) for (const c of r.cases) if (c.status === null || c.status === "running") { c.status = "unverified"; c.note = `验收超过 ${mins} 分钟还没做完，Hub 停掉了（没发现缺陷，补验即可）`; }
     for (const c of r.cases) if (c.status === null || c.status === "running") { c.status = "failed"; c.note = t.status === "completed" ? "测试智能体没有汇报这条用例" : `测试运行${t.status === "cancelled" ? "已取消" : `失败：${t.error}`}`; }
     this.finish(r);
   }
