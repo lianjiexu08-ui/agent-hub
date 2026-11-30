@@ -4068,6 +4068,15 @@ function runtimesSection(customService) {
         h("span", { class: ready.length ? "ok-text" : "err-text", style: "font-size:12.5px" },
           ready.length ? `当前可用的模型来源：${ready.join("、")}` : "当前没有可用的模型来源：先在本机登录一个底座，或在下面配置自定义模型服务"));
     })(),
+    // 同时进行中的工作项上限：每张单都会拉起开发服务与测试，开太多会把机器拖垮；超出的排队，有单结束就自动开始
+    h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:2px 0 14px" },
+      h("b", { style: "font-size:13px" }, "同时进行中的工作项"),
+      (() => { const el = h("input", { type: "number", min: 1, max: 50, style: "width:70px", "aria-label": "同时进行中的工作项", onchange: (e) => {
+        const n = Math.max(1, Math.min(50, Number(e.target.value) || 1));
+        settings.get().concurrency = { ...(settings.get().concurrency ?? {}), issues: n };
+        settings.patch({}).then(() => toast(`同时进行中的工作项上限改为 ${n}`, "ok")).catch(fail);
+      } }); el.value = settings.get().concurrency?.issues ?? 10; return el; })(),
+      h("span", { class: "muted", style: "font-size:12.5px" }, "数的是有智能体运行在跑的工作项；超出的排队，有单结束就自动开始")),
     h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin:2px 0 6px" },
       h("b", { style: "font-size:13px" }, "运行底座"),
       h("span", { class: "muted", style: "font-size:12.5px" }, "已安装的直接可用；智能体选用哪个底座，就用哪个底座的模型")),
