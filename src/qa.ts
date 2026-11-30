@@ -237,8 +237,8 @@ export class QA implements QAPort {
     if (!this.simulate && this.browserOn) return this.previews ? s.maxParallel : 1;
     return s.maxParallel;
   }
-  /** 不需要浏览器的验收（CI：单元测试 / 检查）不占浏览器，只受最大并行数限制 */
-  private ciCapacity() { const s = this.settings.get().qa; return s.schedule === "serial" ? 1 : Math.max(1, s.maxParallel); }
+  /** 不需要浏览器的验收（CI：单元测试 / 检查）不占浏览器，单独限并发（ciParallel，没设时沿用浏览器数） */
+  private ciCapacity() { const s = this.settings.get().qa; return s.schedule === "serial" ? 1 : Math.max(1, s.ciParallel ?? s.maxParallel); }
   private conflict(a: QARun, b: QARun): string | null {
     // 本地预览每个工作项独立（端口、数据库都隔离），互不冲突
     if (a.env !== b.env || a.env === "CI" || a.env === "preview") return null;

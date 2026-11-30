@@ -727,7 +727,8 @@ async function renderCenter() {
   const activeRuns = all.reduce((n, i) => n + i.activeRuns, 0);
   const retrying = inProgress.filter((i) => i.cycle > 1);
   const failed = all.filter((i) => i.status === "todo" && i.lastRun?.status === "failed");
-  const phaseCount = (p) => inProgress.filter((i) => i.phase === p).length;
+  // 验收段横跨进行中和待审核：按 workStage 数
+  const phaseCount = (p) => all.filter((i) => workStage(i) === p).length;
   const tile = (cls, k, v, d, onclick) => h("div", { class: "tile " + cls, style: onclick ? "cursor:pointer" : "", onclick }, h("div", { class: "k" }, k), h("div", { class: "v" }, v), d ? h("div", { class: "d" }, d) : null);
   const goIssue = (k) => { location.hash = "#issue=" + k; };
 
@@ -751,7 +752,7 @@ async function renderCenter() {
     h("div", { class: "center-head" }, h("h2", {}, "任务中心"),
       h("span", { class: "muted" }, "所有项目的工作项由同一批智能体执行 · 实时刷新"), demoFlag("")),
     h("div", { class: "tiles" },
-      tile("running", "进行中的工作项", inProgress.length, PHASES.map((p) => `${centerPhaseLabel(p)} ${phaseCount(p.id)}`).join(" · ")),
+      tile("running", "进行中的工作项", all.filter((i) => workStage(i)).length, CENTER_PHASES.map((p) => `${p.label} ${phaseCount(p.id)}`).join(" · ")),
       tile("running", "执行中的运行", activeRuns + liveTasks.filter((t) => !t.issueId).length, `工作项 ${activeRuns} · 临时派发 ${liveTasks.filter((t) => !t.issueId).length}`),
       tile("review", "等待你验收", review.length, review.length ? "点击查看" : "暂无", review.length ? () => goIssue(review[0].key) : null),
       tile(retrying.length || failed.length ? "bad" : "", "返工 / 失败", `${retrying.length} / ${failed.length}`, "返工：进入第 2 轮及以上；失败：运行失败退回待办")),
@@ -784,16 +785,17 @@ async function renderBoard() {
   const order = (p) => (p === 0 ? 5 : p);
   // 「验收中」不是一个状态，是从「待审核」里拆出来的一列：开发和测试都走完、已合并进 dev，
   // 正在做合并后的页面验收（「验收」板块里排队 / 执行中的那些）。状态仍是待审核，Linear 同步不受影响；验收结束就回到「待审核」
-  const accepting = (i) => i.status === "in_review" && qa.runsFor(i.key).some((r) => r.trigger === "post-merge" && (r.status === "queued" || r.status === "running"));
+  // 「验收中」= 进行中的验收段（测试、评审、合并进 dev、页面验收），单独展开一列
+  const accepting = (i) => workStage(i) === "accept";
   const ACCEPT = { id: "accepting", label: "验收中", icon: "◎", virtual: true };
   const cols = IS.statuses.filter((s) => ui.showCanceled || s.id !== "canceled").flatMap((s) => (s.id === "in_progress" ? [s, ACCEPT] : [s]));
-  const inCol = (i, s) => (s.id === "accepting" ? accepting(i) : s.id === "in_review" ? i.status === "in_review" && !accepting(i) : i.status === s.id);
+  const inCol = (i, s) => (s.id === "accepting" ? accepting(i) : (s.id === "in_review" || s.id === "in_progress") ? i.status === s.id && !accepting(i) : i.status === s.id);
   fill($("#board"), ...cols.map((s) => {
     const items = visible.filter((i) => inCol(i, s)).sort((a, b) => order(a.priority) - order(b.priority) || b.updatedAt.localeCompare(a.updatedAt));
     const col = h("div", { class: "bcol", "data-status": s.id },
-      h("div", { class: "bcol-head" }, s.virtual ? h("span", { class: "sicon", title: "已合并进 dev、正在做页面验收（见「验收」板块）" }, s.icon) : sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, items.length),
+      h("div", { class: "bcol-head" }, s.virtual ? h("span", { class: "sicon", title: "进行中的验收段：测试、评审、合并进 dev、页面验收（见「验收」板块）" }, s.icon) : sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, items.length),
         s.virtual ? null : h("button", { class: "icon-btn", title: `在「${s.label}」新建`, onclick: () => openCreate({ status: s.id }) }, "+")),
-      h("div", { class: "bcol-body" }, items.length ? items.map(issueCard) : h("div", { class: "bcol-empty" }, s.virtual ? "合并进 dev 后做页面验收的工作项会出现在这里" : q || ui.assignee ? "没有匹配的工作项" : "拖拽卡片到这里")));
+      h("div", { class: "bcol-body" }, items.length ? items.map(issueCard) : h("div", { class: "bcol-empty" }, s.virtual ? "开发完成、正在测试 / 评审 / 合并 / 页面验收的工作项会出现在这里" : q || ui.assignee ? "没有匹配的工作项" : "拖拽卡片到这里")));
     // 「验收中」由验收进度决定，不能手动拖进来
     if (s.virtual) return col;
     col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("over"); });
@@ -1042,9 +1044,8 @@ async function renderDrawer(force = false) {
     prSection(d),
     (() => {
       // 验收：一直显示（没验过也显示，可以手动发起），最上面一行是最近一次的结论
-      const both = qa.runsFor(d.key);
-      const runs = both.filter((r) => !isCheck(r));
-      const checks = both.filter(isCheck);
+      // 合并前检查和合并后页面验收都是验收段的检查，放在一起按时间排
+      const runs = qa.runsFor(d.key);
       const last = runs[0];
       const ST = { passed: "✅ 通过", failed: "❌ 未通过", running: "◌ 验收中", queued: "⏳ 排队中", cancelled: "⊘ 已取消" };
       const busy = runs.some((r) => r.status === "queued" || r.status === "running");
@@ -1054,18 +1055,11 @@ async function renderDrawer(force = false) {
             : h("button", { class: "ghost", style: "margin-left:auto;font-size:12px", onclick: (e) => { e.stopPropagation(); qa.enqueue(d).then(() => toast("已排队验收", "ok")).catch(fail); } }, "发起验收")),
         last ? h("div", { class: "muted", style: "font-size:13px;margin:0 0 6px" }, `最近一次：${ST[last.status] ?? last.status} · 用例 ${caseCount(last)}`,
             last.cases.some((c) => c.steps?.some((st) => st.shot)) ? ` · 截图 ${new Set(last.cases.flatMap((c) => c.steps.filter((st) => st.shot).map((st) => st.shot))).size} 张（点开查看）` : "")
-          : h("div", { class: "muted", style: "font-size:13px" }, checks.length ? "还没有验收记录：合并进 dev 之后会做页面验收。" : "还没有验收记录。执行阶段完成后 Hub 会自动排验收；也可以点「发起验收」。"),
+          : h("div", { class: "muted", style: "font-size:13px" }, "还没有验收记录。执行完成后 Hub 会自动开始验收；也可以点「发起验收」。"),
       runs.map((r) => h("div", { class: "run-row", onclick: () => openRun(r.id) }, runBadge2(r.status), h("span", {}, `用例 ${caseCount(r)}`),
-        h("span", { class: "tag" }, r.trigger === "post-merge" ? "合并后页面验收" : r.trigger === "manual" ? "手动重跑" : "交付验收"),
+        h("span", { class: "tag" }, r.trigger === "post-merge" ? "合并后页面验收" : r.trigger === "manual" ? "手动重跑" : isCheck(r) ? "合并前检查" : "交付验收"),
         h("span", { class: "muted", style: "font-size:12px" }, r.browser === "local" ? "远程 Chrome" : r.browser ? `浏览器 ${r.browser}` : r.env === "CI" ? "CI" : "排队中"),
-        r.wait && r.status === "queued" ? h("span", { class: "muted", style: "font-size:12px" }, r.wait) : null, h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt)))),
-        // 合并前检查：测试阶段的一步（不开浏览器、只验代码），默认收起
-        checks.length ? h("details", { class: "handoffs", style: "margin-top:6px" },
-          h("summary", { class: "muted", style: "cursor:pointer;font-size:13px" }, `合并前检查 ${checks.length}（测试阶段，代码层，不开浏览器）`),
-          checks.map((r) => h("div", { class: "run-row", onclick: () => openRun(r.id) }, runBadge2(r.status),
-            h("span", {}, `用例 ${r.cases.filter((c) => c.status === "passed").length}/${r.cases.filter((c) => c.status !== "deferred").length}`),
-            r.cases.some((c) => c.status === "deferred") ? h("span", { class: "tag" }, `${r.cases.filter((c) => c.status === "deferred").length} 条留到合并后`) : null,
-            h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt))))) : null]; })(),
+        r.wait && r.status === "queued" ? h("span", { class: "muted", style: "font-size:12px" }, r.wait) : null, h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt))))]; })(),
     (() => { const q = assessRequirement(d); return h("div", { class: "section-title" }, "描述 · ", h("span", { class: "score " + (q.score >= 80 ? "hi" : q.score >= 60 ? "mid" : "lo"), title: q.dims.map((x) => `${x.ok ? "✓" : "✕"} ${x.name}`).join("\n") }, `需求评分 ${q.score}`),
       q.dims.some((x) => !x.ok) ? h("span", { class: "muted", style: "font-weight:400" }, ` 缺少：${q.dims.filter((x) => !x.ok).map((x) => x.name).join("、")}`) : null); })(), desc,
     h("div", { class: "section-title" }, `子工作项 ${d.childList.length ? `${d.children.done}/${d.children.total}` : ""}`),
@@ -2953,16 +2947,43 @@ function renderSettings() {
 
 // ======================= 运行中心：按阶段的队列看板 =======================
 /** 进行中的工作项按当前阶段分到五列；评审通过后离开队列，进入工作项的「待审核」 */
-/** 任务中心里「测试」写成「测试阶段」：它是工作项走到的阶段（本地验证、验收、视觉评审都在这段里），和「验收」板块里一次次的验收记录不是一回事 */
-const centerPhaseLabel = (p) => (p.id === "test" ? "测试阶段" : p.label);
+/**
+ * 「验收」是进行中的最后一段：执行（开发）之后、交给人提测之前的所有事——
+ * 测试（合并前检查）、评审、交付收尾（CI、护栏、合并进 dev）、合并后的页面验收、视觉评审。
+ * 状态上它横跨「进行中」（测试、评审阶段）和「待审核」（已交付、合并和页面验收还在进行），
+ * 因为重要，看板上单独展开成「验收中」一列；任务中心里的阶段是 需求理解 → 计划 → 执行 → 验收。
+ */
+const CENTER_PHASES = [
+  { id: "understand", label: "需求理解" },
+  { id: "plan", label: "计划" },
+  { id: "do", label: "执行" },
+  { id: "accept", label: "验收" },
+];
+/** 工作项在进行中的哪一段：understand / plan / do / accept；不在进行中返回 null */
+function workStage(i) {
+  if (i.status === "in_progress") return i.phase === "test" || i.phase === "review" ? "accept" : i.phase ?? "understand";
+  // 待审核：Hub 或验收还在处理（交付收尾、合并、页面验收……）就还在验收段；轮到人了就是真正的待审核
+  if (i.status === "in_review" && i.wait && (i.wait.to === "qa" || i.wait.to === "hub" || i.wait.to === "agent" || i.wait.code?.startsWith("orphan"))) return "accept";
+  return null;
+}
+/** 验收段里的哪一步（给卡片和验收板块看） */
+function acceptStep(i) {
+  if (i.status === "in_progress") return i.phase === "review" ? "评审" : "合并前检查";
+  const w = i.wait ?? {};
+  if (w.to === "qa") return "页面验收";
+  if (w.owner === "visual-review") return "视觉评审";
+  if (w.owner === "merge") return "合并进 dev";
+  if (w.owner === "ci") return "等 CI / 本地验证";
+  if (w.owner === "senior-review" || w.owner === "senior-review-wait") return "资深评审";
+  return "交付收尾";
+}
 function phaseBoard(all) {
-  const running = all.filter((i) => i.status === "in_progress");
   const order = (p) => (p === 0 ? 5 : p);
-  return h("div", { class: "qboard" }, PHASES.map((ph) => {
+  return h("div", { class: "qboard" }, CENTER_PHASES.map((ph) => {
     const hot = (i) => (i.labels.includes("hotfix") ? 0 : 1);
-    const items = running.filter((i) => (i.phase ?? "understand") === ph.id).sort((a, b) => prioOrder(a.priority) - prioOrder(b.priority) || hot(a) - hot(b) || b.updatedAt.localeCompare(a.updatedAt));
+    const items = all.filter((i) => workStage(i) === ph.id).sort((a, b) => prioOrder(a.priority) - prioOrder(b.priority) || hot(a) - hot(b) || b.updatedAt.localeCompare(a.updatedAt));
     return h("div", { class: "bcol qcol" },
-      h("div", { class: "bcol-head" }, h("span", { class: "qdot q-" + ph.id }), h("span", {}, centerPhaseLabel(ph)), h("span", { class: "count" }, items.length)),
+      h("div", { class: "bcol-head" }, h("span", { class: "qdot q-" + (ph.id === "accept" ? "test" : ph.id) }), h("span", {}, ph.label), h("span", { class: "count" }, items.length)),
       h("div", { class: "bcol-body" }, items.length ? items.map((i) => {
         const cur = i.phases.filter((r) => r.result === "active").at(-1);
         const fixes = i.phases.filter((r) => r.cycle === i.cycle && r.phase === "test" && r.result === "fail").length;
@@ -3520,8 +3541,8 @@ async function renderTesting() {
   if (!viewActive("testing")) return;
   if (holdWhileEditing("#testingPage", renderTesting)) return;
   const S = qa.settings();
-  // 合并前检查不在这里：它是测试阶段的一步，在工作项详情和任务中心「测试阶段」里看
-  const runs = qa.runs(curProject()?.id).filter((r) => !isCheck(r));
+  // 验收段的所有检查都在这里：合并前检查、合并后的页面验收
+  const runs = qa.runs(curProject()?.id);
   const queued = runs.filter((r) => r.status === "queued").sort((a, b) => prioOrder(a.priority) - prioOrder(b.priority) || Number(b.hotfix) - Number(a.hotfix) || a.queuedAt.localeCompare(b.queuedAt));
   const running = runs.filter((r) => r.status === "running");
   const done = runs.filter((r) => !["queued", "running"].includes(r.status)).sort((a, b) => (b.endedAt ?? "").localeCompare(a.endedAt ?? ""));
@@ -3534,6 +3555,17 @@ async function renderTesting() {
   const totalCrit = qs.reduce((n, [, q]) => n + q.criteria.length, 0);
   const tile = (cls, k, v, d) => h("div", { class: "tile " + cls }, h("div", { class: "k" }, k), h("div", { class: "v" }, v), d ? h("div", { class: "d" }, d) : null);
   const tabs = [["queue", "执行队列"], ["coverage", "覆盖"], ["quality", "需求质量"], ["env", "环境与浏览器"]];
+  // 正在验收段的工作项：和看板「验收中」一一对应，每张写清卡在哪一步
+  const inAccept = all.filter((i) => workStage(i) === "accept").sort((a, b) => prioOrder(a.priority) - prioOrder(b.priority) || b.updatedAt.localeCompare(a.updatedAt));
+  const STEPS = ["合并前检查", "评审", "交付收尾", "等 CI / 本地验证", "资深评审", "合并进 dev", "页面验收", "视觉评审"];
+  const byStep = STEPS.map((st) => [st, inAccept.filter((i) => acceptStep(i) === st)]).filter(([, xs]) => xs.length);
+  const acceptLane = h("div", { class: "section-title", style: "margin:4px 0 8px" }, `验收中的工作项 ${inAccept.length}`,
+    h("span", { class: "muted", style: "font-weight:400;font-size:12px;margin-left:8px" }, "开发完成后的测试 → 评审 → 合并进 dev → 页面验收"));
+  const acceptBoard = h("div", { class: "qboard", style: "margin-bottom:16px" }, byStep.length
+    ? byStep.map(([st, xs]) => h("div", { class: "bcol qcol" },
+        h("div", { class: "bcol-head" }, h("span", {}, st), h("span", { class: "count" }, xs.length)),
+        h("div", { class: "bcol-body" }, xs.map(issueCard))))
+    : h("div", { class: "bcol-empty", style: "padding:16px" }, "现在没有在验收的工作项"));
 
   fill($("#testingPage"),
     h("div", { class: "center-head" }, h("h2", {}, "验收"),
@@ -3544,7 +3576,7 @@ async function renderTesting() {
       tile(rate >= 80 ? "" : "bad", "近期通过率", `${rate}%`, `最近 ${recent.length} 次验收`),
       tile(totalCrit && covered / totalCrit < 0.7 ? "bad" : "", "验收标准覆盖", totalCrit ? `${Math.round((covered / totalCrit) * 100)}%` : "—", `${covered}/${totalCrit} 条标准已有通过的用例`),
       tile(qs.some(([, q]) => q.score < 60) ? "bad" : "", "需求待完善", qs.filter(([, q]) => q.score < 60).length, "评分低于 60 的进行中 / 待办工作项")),
-    tq.tab === "queue" ? [envStrip(running), queueView(queued, running, done, S)]
+    tq.tab === "queue" ? [acceptLane, acceptBoard, envStrip(running), queueView(queued, running, done, S)]
       : tq.tab === "coverage" ? coverageView(qs)
       : tq.tab === "quality" ? qualityView(qs)
       : envView(S));
@@ -3719,8 +3751,10 @@ function envView(S) {
         h("div", { class: "radio-row" },
           h("div", { class: "radio-card" + (S.browser === "pool" ? " sel" : ""), onclick: () => set({ browser: "pool" }) }, h("b", {}, "服务器上的浏览器"), h("span", {}, "Hub 在服务器上用本机 Chrome 为每次验收开一个独立的浏览器会话（cookie、存储互不干扰），可并行验收")),
           h("div", { class: "radio-card" + (S.browser === "local" ? " sel" : ""), onclick: () => set({ browser: "local" }) }, h("b", {}, "远程 Chrome"), h("span", {}, "你电脑上的 Chrome 安装 DevEye 扩展后连接到服务器，在你眼前执行，一次一个"))),
+        // CI 验收不开浏览器、互不干扰，可以多开；浏览器验收另外限（共用 8100 时本来就一个一个来）
+        field("同时跑的 CI 验收", (() => { const el = h("input", { type: "number", min: 1, max: 16, style: "max-width:100px", onchange: (e) => set({ ciParallel: Math.max(1, Math.min(16, Number(e.target.value) || 1)) }) }); el.value = S.ciParallel ?? S.maxParallel; return el; })(), "不开浏览器的验收（合并前检查、代码层验收）同时最多运行几个"),
         S.browser === "pool" ? [
-          field("并行浏览器数", (() => { const el = h("input", { type: "number", min: 1, max: 8, style: "max-width:100px", onchange: (e) => set({ maxParallel: Math.max(1, Math.min(8, Number(e.target.value) || 1)) }) }); el.value = S.maxParallel; return el; })(), "同时最多运行的验收数量"),
+          field("同时跑的浏览器验收", (() => { const el = h("input", { type: "number", min: 1, max: 8, style: "max-width:100px", onchange: (e) => set({ maxParallel: Math.max(1, Math.min(8, Number(e.target.value) || 1)) }) }); el.value = S.maxParallel; return el; })(), "要开浏览器的页面验收同时最多运行几个"),
           checkboxP(S.headless, (on) => set({ headless: on }), "无界面模式（headless）", "关闭后会弹出可见的浏览器窗口"),
           field("浏览器驱动", select([["builtin", "内置（推荐）：Hub 自带，直接驱动本机 Chrome"], ["deveye", "DevEye：需单独安装 DevEye"]], S.engine ?? "builtin", (v) => set({ engine: v }), { style: "max-width:360px" }),
             (S.engine ?? "builtin") === "deveye" ? (db.engine === "deveye" ? "✓ 已就绪：Hub 会托管 DevEye 服务端，为每次验收创建无头浏览器" : "DevEye 不可用，暂时改用内置驱动。需要本机能运行 deveye 命令，并填写下面的扩展目录")
