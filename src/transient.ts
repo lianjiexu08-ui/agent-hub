@@ -2,7 +2,7 @@
  * 网络 / 服务端抖动类错误：连接超时、连接被重置、DNS 临时失败、网关 5xx、限流、模型过载。
  * 这类错误重试大概率就好，不该让一次运行失败、更不该让工作项从头再来。
  */
-const TRANSIENT = /timed? ?out|timeout|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|socket hang up|UND_ERR|fetch failed|network|concurren(?:t|cy) (?:request )?limit|overloaded|rate.?limit|too many requests|\b(429|500|502|503|504|529)\b/i;
+const TRANSIENT = /timed? ?out|timeout|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN|no internet route|EPIPE|socket hang up|UND_ERR|fetch failed|network|concurren(?:t|cy) (?:request )?limit|overloaded|rate.?limit|too many requests|\b(429|500|502|503|504|529)\b/i;
 
 /** 订阅 / 接口额度用完（如「5 小时额度」）：要等到恢复时间，短间隔重试没用，交给工作项层面「等额度恢复后续跑」 */
 const QUOTA = /usage limit|quota|limit (?:reached|exceeded)|额度|限额/i;
