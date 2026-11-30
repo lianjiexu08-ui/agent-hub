@@ -397,7 +397,9 @@ export class CliRunner implements CliExecutor {
         const blocks = (ev.message.content as any[]).filter((b) => b.type === "tool_result").map((b) => ({ type: "tool_result", tool_use_id: b.tool_use_id, content: typeof b.content === "string" ? b.content.slice(0, 4000) : JSON.stringify(b.content).slice(0, 4000) }));
         if (blocks.length) transcript.push({ role: "user", content: blocks as never });
       } else if (ev.type === "result") {
-        if (ev.is_error) throw new Error(String(ev.result ?? "CLI 返回错误"));
+        // 启动阶段的错误（如 --resume 的会话不存在）result 是空的，原因在 errors 里：要报出来，
+        // 否则上层认不出「会话恢复失败」、没法换新会话自愈，只看到一句「CLI 返回错误」
+        if (ev.is_error) throw new Error(String(ev.result || (Array.isArray(ev.errors) && ev.errors.filter(Boolean).join("；")) || ev.subtype || "CLI 返回错误"));
         result = String(ev.result ?? "");
         // 有逐条消息的用量就以它为准：续跑（--resume）时 Claude Code 的 total_cost_usd 会带上之前几次的累计，重复记账
         if (!msgUsage.size) {

@@ -2235,7 +2235,10 @@ export class Work {
     this.maybeBoost(cur0);
     const prev = this.runsOf(i.id).at(-1);
     const rt = this.rtOf(i.assignee!, cur0);
-    const sameAgent = !!cur0.session && cur0.session.agent === i.assignee && (!cur0.session.rt || cur0.session.rt === rt);
+    // 旧版本建的会话没记底座：按智能体自己（未升级时）的底座和模型算。不能当成「没变」——
+    // 升级到别的底座后会拿旧底座的会话 ID 去续，CLI 找不到会话、一启动就失败（OPS-496）
+    const sessRt = cur0.session?.rt || this.rtOf(i.assignee!);
+    const sameAgent = !!cur0.session && cur0.session.agent === i.assignee && sessRt === rt;
     const same = resume && sameAgent && cur0.session!.cycle === i.cycle;
     // 新开了一轮（评审不通过、验收连续不过……），负责的智能体和模型都没变：接着原来的会话，它记得上一轮试过什么
     const carry = !same && sameAgent && cur0.session!.cycle < i.cycle;
