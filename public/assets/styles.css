@@ -512,6 +512,8 @@ button.hotfix:hover { background: color-mix(in srgb, var(--failed) 8%, var(--pan
 /* 没验完：不是缺陷，用等待色而不是失败色 */
 .case.unverified > summary .cst { color: var(--waiting, var(--muted)); }
 .case.unverified { border-color: color-mix(in srgb, var(--waiting, var(--muted)) 40%, var(--border)); }
+/* 留到合并后页面验收：不是问题，弱化显示 */
+.case.deferred > summary .cst, .case.deferred .ctitle { color: var(--muted); }
 .steps-list { border-top: 1px solid var(--border); padding: 6px 12px 10px; }
 .step { padding: 6px 0; border-bottom: 1px dashed var(--border); font-size: 13px; }
 .step:last-child { border-bottom: none; }

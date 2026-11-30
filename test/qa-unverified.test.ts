@@ -55,3 +55,29 @@ test("全通过：照常通过", async () => {
   assert.equal(res.passed, true);
   assert.equal(res.onlyUnverified, false);
 });
+
+/** 直接调 report_case 工具（和 tester 调用时一样） */
+async function report(qa: QA, store: Store, id: string, input: Record<string, string>) {
+  const r = qa.run(id)!; r.taskId = "t-" + id; store.docPut("qa_runs", id, r);
+  const tool = (qa as unknown as { runtime: { extraTools: Map<string, { run: (raw: unknown, ctx: unknown) => Promise<{ content: string; isError?: boolean }> }> } }).runtime.extraTools.get("report_case")!;
+  return tool.run(input, { task: { id: "t-" + id, parentId: null } });
+}
+
+test("合并前检查：页面类标准报 deferred，不算没通过、不算没验完，说明里写留到合并后", async () => {
+  const { qa, store, id } = run(CASES("passed", null), "qr_ck");
+  const r = qa.run(id)!; r.stage = "check"; r.trigger = "lifecycle"; store.docPut("qa_runs", id, r);
+  const out = await report(qa, store, id, { case_id: "c2", status: "deferred", note: "要在页面上看显示效果" });
+  assert.ok(!out.isError, out.content);
+  qa["finish"](qa.run(id)!);
+  const res = await qa.wait(id);
+  assert.equal(res.passed, true, "deferred 不拦合并");
+  assert.equal(res.onlyUnverified, false);
+  assert.match(res.note, /合并前检查 1\/1 通过，1 条留到合并后的页面验收/);
+});
+
+test("合并后的页面验收不能报 deferred：这是最后一道", async () => {
+  const { qa, store, id } = run(CASES("passed", null), "qr_pm");
+  const out = await report(qa, store, id, { case_id: "c2", status: "deferred", note: "x" });
+  assert.equal(out.isError, true);
+  assert.match(out.content, /只能在合并前检查里用/);
+});

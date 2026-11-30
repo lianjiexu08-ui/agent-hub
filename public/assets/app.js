@@ -845,6 +845,12 @@ function issueCard(i) {
 }
 
 // ---------- 详情抽屉 ----------
+/**
+ * 合并前检查：本地交付合并前的代码层检查，是「测试阶段」的一步，不是「验收」。
+ * 「验收」只指合并进 dev 之后的页面验收（走 PR 交付的项目只有一次验收，照常算验收）。
+ * 旧记录没有 stage 字段：不开浏览器、又不是合并后的，就是合并前检查
+ */
+const isCheck = (r) => r.stage === "check" || (r.web === false && r.trigger !== "post-merge");
 /** 验收记录对应工作项的显示编号（记录里存的是 Hub 内部编号） */
 function qaShownKey(r) { return (S.issues ?? []).find((i) => (i.hubKey ?? i.key) === r.issueKey)?.key ?? r.displayKey ?? r.issueKey; }
 async function openIssue(k) {
@@ -1036,7 +1042,9 @@ async function renderDrawer(force = false) {
     prSection(d),
     (() => {
       // 验收：一直显示（没验过也显示，可以手动发起），最上面一行是最近一次的结论
-      const runs = qa.runsFor(d.key);
+      const both = qa.runsFor(d.key);
+      const runs = both.filter((r) => !isCheck(r));
+      const checks = both.filter(isCheck);
       const last = runs[0];
       const ST = { passed: "✅ 通过", failed: "❌ 未通过", running: "◌ 验收中", queued: "⏳ 排队中", cancelled: "⊘ 已取消" };
       const busy = runs.some((r) => r.status === "queued" || r.status === "running");
@@ -1046,11 +1054,18 @@ async function renderDrawer(force = false) {
             : h("button", { class: "ghost", style: "margin-left:auto;font-size:12px", onclick: (e) => { e.stopPropagation(); qa.enqueue(d).then(() => toast("已排队验收", "ok")).catch(fail); } }, "发起验收")),
         last ? h("div", { class: "muted", style: "font-size:13px;margin:0 0 6px" }, `最近一次：${ST[last.status] ?? last.status} · 用例 ${caseCount(last)}`,
             last.cases.some((c) => c.steps?.some((st) => st.shot)) ? ` · 截图 ${new Set(last.cases.flatMap((c) => c.steps.filter((st) => st.shot).map((st) => st.shot))).size} 张（点开查看）` : "")
-          : h("div", { class: "muted", style: "font-size:13px" }, "还没有验收记录。执行阶段完成后 Hub 会自动排验收；也可以点「发起验收」。"),
+          : h("div", { class: "muted", style: "font-size:13px" }, checks.length ? "还没有验收记录：合并进 dev 之后会做页面验收。" : "还没有验收记录。执行阶段完成后 Hub 会自动排验收；也可以点「发起验收」。"),
       runs.map((r) => h("div", { class: "run-row", onclick: () => openRun(r.id) }, runBadge2(r.status), h("span", {}, `用例 ${caseCount(r)}`),
         h("span", { class: "tag" }, r.trigger === "post-merge" ? "合并后页面验收" : r.trigger === "manual" ? "手动重跑" : "交付验收"),
         h("span", { class: "muted", style: "font-size:12px" }, r.browser === "local" ? "远程 Chrome" : r.browser ? `浏览器 ${r.browser}` : r.env === "CI" ? "CI" : "排队中"),
-        r.wait && r.status === "queued" ? h("span", { class: "muted", style: "font-size:12px" }, r.wait) : null, h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt))))]; })(),
+        r.wait && r.status === "queued" ? h("span", { class: "muted", style: "font-size:12px" }, r.wait) : null, h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt)))),
+        // 合并前检查：测试阶段的一步（不开浏览器、只验代码），默认收起
+        checks.length ? h("details", { class: "handoffs", style: "margin-top:6px" },
+          h("summary", { class: "muted", style: "cursor:pointer;font-size:13px" }, `合并前检查 ${checks.length}（测试阶段，代码层，不开浏览器）`),
+          checks.map((r) => h("div", { class: "run-row", onclick: () => openRun(r.id) }, runBadge2(r.status),
+            h("span", {}, `用例 ${r.cases.filter((c) => c.status === "passed").length}/${r.cases.filter((c) => c.status !== "deferred").length}`),
+            r.cases.some((c) => c.status === "deferred") ? h("span", { class: "tag" }, `${r.cases.filter((c) => c.status === "deferred").length} 条留到合并后`) : null,
+            h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt))))) : null]; })(),
     (() => { const q = assessRequirement(d); return h("div", { class: "section-title" }, "描述 · ", h("span", { class: "score " + (q.score >= 80 ? "hi" : q.score >= 60 ? "mid" : "lo"), title: q.dims.map((x) => `${x.ok ? "✓" : "✕"} ${x.name}`).join("\n") }, `需求评分 ${q.score}`),
       q.dims.some((x) => !x.ok) ? h("span", { class: "muted", style: "font-weight:400" }, ` 缺少：${q.dims.filter((x) => !x.ok).map((x) => x.name).join("、")}`) : null); })(), desc,
     h("div", { class: "section-title" }, `子工作项 ${d.childList.length ? `${d.children.done}/${d.children.total}` : ""}`),
@@ -3505,7 +3520,8 @@ async function renderTesting() {
   if (!viewActive("testing")) return;
   if (holdWhileEditing("#testingPage", renderTesting)) return;
   const S = qa.settings();
-  const runs = qa.runs(curProject()?.id);
+  // 合并前检查不在这里：它是测试阶段的一步，在工作项详情和任务中心「测试阶段」里看
+  const runs = qa.runs(curProject()?.id).filter((r) => !isCheck(r));
   const queued = runs.filter((r) => r.status === "queued").sort((a, b) => prioOrder(a.priority) - prioOrder(b.priority) || Number(b.hotfix) - Number(a.hotfix) || a.queuedAt.localeCompare(b.queuedAt));
   const running = runs.filter((r) => r.status === "running");
   const done = runs.filter((r) => !["queued", "running"].includes(r.status)).sort((a, b) => (b.endedAt ?? "").localeCompare(a.endedAt ?? ""));
@@ -3768,7 +3784,7 @@ function renderRun() {
   const bad = r.cases.filter((c) => c.status === "failed").length;
   const unver = r.cases.filter((c) => c.status === "unverified").length;
   fill($("#qaDrawer"),
-    h("div", { class: "dr-head" }, h("a", { onclick: () => { closeRun(); location.hash = "#issue=" + qaShownKey(r); } }, qaShownKey(r)), h("span", {}, "/ 验收"), runBadge2(r.status),
+    h("div", { class: "dr-head" }, h("a", { onclick: () => { closeRun(); location.hash = "#issue=" + qaShownKey(r); } }, qaShownKey(r)), h("span", {}, isCheck(r) ? "/ 合并前检查" : "/ 验收"), runBadge2(r.status),
       h("span", { style: "margin-left:auto" }),
       ["queued", "running"].includes(r.status) ? h("button", { class: "danger", onclick: () => { qa.cancel(r.id); } }, "取消") : h("button", { onclick: () => qa.rerun(r.id).then((nid) => { openRun(nid); toast("已重新加入验收队列"); }).catch(fail) }, "重新运行"),
       h("button", { onclick: closeRun }, "✕")),
@@ -3785,8 +3801,8 @@ function renderRun() {
     r.cases.map((c, n) => h("details", { class: "case " + (c.status ?? "pending"),
       open: (runOpen.has(`${r.id}/${c.id}`) ? runOpen.get(`${r.id}/${c.id}`) : c.status === "failed" || (r.cursor && r.cursor.c === n)) || null,
       ontoggle: (e) => runOpen.set(`${r.id}/${c.id}`, e.currentTarget.open) },
-      h("summary", {}, h("span", { class: "cst" }, { passed: "✓", failed: "✕", running: "●", skipped: "–", unverified: "◌" }[c.status] ?? "○"),
-        h("span", { class: "ctitle" }, c.title), h("span", { class: "tag" }, { browser: "浏览器验收", unit: "自动化测试", check: "检查清单", health: "健康检查" }[c.kind]),
+      h("summary", {}, h("span", { class: "cst" }, { passed: "✓", failed: "✕", running: "●", skipped: "–", unverified: "◌", deferred: "⏭" }[c.status] ?? "○"),
+        h("span", { class: "ctitle" }, c.title), c.status === "deferred" ? h("span", { class: "tag" }, "留到合并后页面验收") : null, h("span", { class: "tag" }, { browser: "浏览器验收", unit: "自动化测试", check: "检查清单", health: "健康检查" }[c.kind]),
         c.criterion != null ? h("span", { class: "muted", style: "font-size:11.5px" }, `标准 ${c.criterion + 1}`) : null),
       h("div", { class: "steps-list" }, c.steps.map((s, k) => h("div", { class: "step " + (s.status ?? "pending") },
         h("div", { class: "sl" }, h("span", { class: "cst" }, { passed: "✓", failed: "✕", skipped: "–" }[s.status] ?? (r.cursor && r.cursor.c === n && r.cursor.s === k ? "●" : "○")),

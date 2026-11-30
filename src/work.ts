@@ -242,7 +242,7 @@ export function baseOf(p: Pick<Project, "repo" | "delivery"> | undefined): strin
 const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lead", mode, duties: { flow: true, review: true, bugs: true, testing: true }, mergePolicy: "auto", dailyRuns: 20, runsToday: 0, activity: [] });
 
 export interface QAPort {
-  enqueue(issue: ReturnType<Work["view"]>, trigger: string, opts?: { web?: boolean; others?: string[] }): string;
+  enqueue(issue: ReturnType<Work["view"]>, trigger: string, opts?: { web?: boolean; others?: string[]; stage?: "check" }): string;
   wait(runId: string, signal?: AbortSignal): Promise<{ passed: boolean; note: string; cases: number; /** 没有一条是「验过不符合预期」，只是有几条没验完 */ onlyUnverified?: boolean; unverified?: string[] }>;
   runsFor(key: string): { id: string; status: string; cases: { status: string | null }[] }[];
   /** 一次验收的完整失败报告（返工上下文） */
@@ -2515,7 +2515,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         trec.result = "active";
         trec.endedAt = null;
         trec.note = `${res.note}（补验第 ${cur.testRetries} 次）`;
-        const again = this.qa!.enqueue(this.view(cur), "lifecycle", deliveryOf(this.proj(cur.projectId)!).mode === "local" ? { web: false } : {});
+        const again = this.qa!.enqueue(this.view(cur), "lifecycle", deliveryOf(this.proj(cur.projectId)!).mode === "local" ? { web: false, stage: "check" } : {});
         trec.qaRun = again;
         this.save(cur);
         this.addComment(cur.id, "system", "system", `◌ 测试没发现缺陷，但有 ${res.unverified?.length ?? 0} 条没验完：${res.note}\n不退回开发，重新验收这几条（第 ${cur.testRetries} 次补验）`, task.id);
@@ -2661,7 +2661,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       }
       // 本地交付：测试环境就是本机开发服务，合并前它跑的还是旧代码，所以合并前只做代码层验收，页面验收放到合并之后
       const localDelivery = deliveryOf(this.proj(i.projectId)!).mode === "local";
-      t.qaRun = this.qa.enqueue(this.view(i), i.labels.includes("hotfix") ? "hotfix" : "lifecycle", { ...(localDelivery ? { web: false } : {}), others: this.openSiblings(i) });
+      t.qaRun = this.qa.enqueue(this.view(i), i.labels.includes("hotfix") ? "hotfix" : "lifecycle", { ...(localDelivery ? { web: false, stage: "check" as const } : {}), others: this.openSiblings(i) });
       this.save(i);
       this.emit("issue");
       return this.awaitTest(task, i.id, t.qaRun!, prMsg ?? "", key, signal);
@@ -3357,7 +3357,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const toLinear = !!i.linear && !!p.linear?.postDeliverable && this.canPushLinear(p) && this.linear.available();
     const toGithub = !!i.github && !!p.sync.postDeliverable && this.canPush(p) && this.github.available();
     if (!toLinear && !toGithub) return;
-    const MARK: Record<string, string> = { passed: "✅", failed: "❌", unverified: "◌", skipped: "⏭" };
+    const MARK: Record<string, string> = { passed: "✅", failed: "❌", unverified: "◌", skipped: "⏭", deferred: "⏭" };
     const total = got.reduce((n, x) => n + x.r!.cases!.length, 0);
     const ok = got.reduce((n, x) => n + x.r!.cases!.filter((c) => c.status === "passed").length, 0);
     const head = [`**🧪 测试通过：${ok}/${total} 条用例通过**`];
@@ -3406,7 +3406,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         cur.pageQaRetries = 0;
         this.save(cur);
         const pre = cur.phases.findLast((r) => r.phase === "test" && r.result === "pass" && r.qaRun)?.qaRun;
-        void this.postTestReport(cur.id, [...(pre ? [{ id: pre, label: "代码层验收（合并前）" }] : []), { id: runId, label: "页面验收（已合并本地 dev）" }]);
+        void this.postTestReport(cur.id, [...(pre ? [{ id: pre, label: "合并前检查（代码层）" }] : []), { id: runId, label: "页面验收（已合并本地 dev）" }]);
         this.addComment(cur.id, "system", "system", `✓ 页面验收通过：${res.note}。截图在「验收」里这次验收的记录中。等人工提测：提测通过在 Linear 上改为 Done 即完成；不通过在 Linear 上打回并写明问题，会自动退回修复`);
         this.notify.push("review", `${key} 已合并本地 dev，页面验收通过，可以提测`, cur.title, key);
         void this.linearHandoff(cur.id, "deliver");

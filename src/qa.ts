@@ -15,12 +15,17 @@ import { priorityRank } from "./priority.ts";
 import type { Previews } from "./preview.ts";
 
 interface Step { desc: string; cmd: string; status: "passed" | "failed" | "skipped" | null; ms?: number; error?: string | null; found?: string; at?: string; locate?: boolean; assert?: boolean; /** 截图文件名（在截图目录下），作为这一步的证据 */ shot?: string }
-interface Case { id: string; criterion: number | null; kind: "browser" | "unit" | "check" | "health"; title: string; mutates: string[]; status: "passed" | "failed" | "running" | "skipped" | "unverified" | null; steps: Step[]; note?: string }
+interface Case { id: string; criterion: number | null; kind: "browser" | "unit" | "check" | "health"; title: string; mutates: string[]; status: "passed" | "failed" | "running" | "skipped" | "unverified" | "deferred" | null; steps: Step[]; note?: string }
 export interface QARun {
   id: string; /** Hub 内部编号（工作目录、预览隔离、反查工作项都按它） */ issueKey: string; /** 给人和智能体看的编号（来源系统的） */ displayKey?: string; title: string; projectId: string; pr: number | null; hotfix: boolean; priority: number;
   status: "queued" | "running" | "passed" | "failed" | "cancelled"; trigger: string; browser: string | null; env: string; account: string | null;
   mutates: string[]; cases: Case[]; queuedAt: string; others?: string[]; startedAt?: string; endedAt?: string; wait: string | null; cursor: { c: number; s: number } | null;
   simulated: boolean; taskId?: string; failAt?: number; boosted?: boolean;
+  /**
+   * check = 本地交付合并前的代码层检查（测试阶段的一步，不是「验收」）：不开浏览器，只能在页面上验证的标准
+   * 报 deferred 留给合并后的页面验收。「验收」板块不显示它，显示在工作项详情的「合并前检查」里
+   */
+  stage?: "check";
   /** 本次验收的预览环境（工作项分支）与无头浏览器 */
   previewUrl?: string | null; previewError?: string | null; browserId?: string | null;
   /** false = 只做代码层验收（不开浏览器）；true = 页面验收。缺省按环境自动判断 */
@@ -149,9 +154,9 @@ export class QA implements QAPort {
     return r.pr && e?.preview ? e.preview.replace("{pr}", String(r.pr)) : e?.baseUrl || "CI";
   }
 
-  enqueue(i: IssueLike, trigger: string, opts: { web?: boolean; others?: string[] } = {}): string {
+  enqueue(i: IssueLike, trigger: string, opts: { web?: boolean; others?: string[]; stage?: "check" } = {}): string {
     const cases = this.buildCases(i, opts.web);
-    const r: QARun = { web: opts.web, ...(opts.others?.length ? { others: opts.others } : {}), id: "qr_" + this.store.nextSeq("qa"), issueKey: i.hubKey ?? i.key, displayKey: i.key, title: i.title, projectId: i.projectId, pr: i.pr?.number ?? null, hotfix: i.labels.includes("hotfix"), priority: i.priority ?? 0, status: "queued", trigger, browser: null, env: "", account: null, mutates: [...new Set(cases.flatMap((c) => c.mutates))], cases, queuedAt: now(), wait: "等待调度", cursor: null, simulated: this.simulate };
+    const r: QARun = { web: opts.web, ...(opts.stage ? { stage: opts.stage } : {}), ...(opts.others?.length ? { others: opts.others } : {}), id: "qr_" + this.store.nextSeq("qa"), issueKey: i.hubKey ?? i.key, displayKey: i.key, title: i.title, projectId: i.projectId, pr: i.pr?.number ?? null, hotfix: i.labels.includes("hotfix"), priority: i.priority ?? 0, status: "queued", trigger, browser: null, env: "", account: null, mutates: [...new Set(cases.flatMap((c) => c.mutates))], cases, queuedAt: now(), wait: "等待调度", cursor: null, simulated: this.simulate };
     r.env = this.envFor(r);
     this.save(r);
     this.emit();
@@ -183,10 +188,11 @@ export class QA implements QAPort {
     const r = this.run(id);
     if (!r) return "";
     const ok = r.cases.filter((c) => c.status === "passed").length;
-    const lines = [`### 验收 ${r.id}（${r.trigger === "post-merge" ? "合并后的页面验收" : "交付后的验收"}）：${ok}/${r.cases.length} 通过`,
+    const lines = [`### ${r.stage === "check" ? "合并前检查" : "验收"} ${r.id}（${r.trigger === "post-merge" ? "合并后的页面验收" : r.stage === "check" ? "代码层，不开浏览器" : "交付后的验收"}）：${ok}/${r.cases.length} 通过`,
       `环境：${r.env}${r.browser ? `，浏览器 ${r.browser}` : ""}${r.account ? `，测试账号 ${r.account}` : ""}${r.previewError ? `\n预览环境问题：${r.previewError.slice(0, 500)}` : ""}`];
     for (const c of r.cases) {
       if (c.status === "passed") { lines.push(`- ✓ ${c.id} ${c.title}`); continue; }
+      if (c.status === "deferred") { lines.push(`- ⏭ ${c.id} ${c.title}（留到合并后的页面验收，不是问题）`); continue; }
       lines.push("", `#### ${c.status === "unverified" ? "◌" : "✕"} ${c.id} ${c.title}（${c.status === "unverified" ? "没验完，不是发现缺陷" : c.status ?? "未执行"}）`);
       if (c.note) lines.push(`tester 的结论与复现：\n${c.note.slice(0, 2500)}`);
       const bad = c.steps.filter((st) => st.status === "failed");
@@ -212,10 +218,13 @@ export class QA implements QAPort {
     const env = r.browser ? `（${r.browser === "local" ? "远程 Chrome" : "浏览器 " + r.browser}）` : r.env === "CI" ? "（CI）" : "";
     // 没有一条是「验过不符合预期」，只是有几条没验完：产品没发现问题，缺的是验证本身
     const onlyUnverified = !bad && unver.length > 0;
-    const note = r.status === "passed" ? `验收 ${ok}/${r.cases.length} 通过${env}`
-      : r.status === "cancelled" ? "验收已取消"
-      : onlyUnverified ? `验收 ${ok}/${r.cases.length} 通过，${unver.length} 条没验完（没发现缺陷）：${unver.map((c) => `「${c.title}」${c.note ?? ""}`).join("；").slice(0, 600)}`
-      : `验收 ${ok}/${r.cases.length} 通过；「${bad?.title ?? "?"}」未通过：${err}`;
+    const later = r.cases.filter((c) => c.status === "deferred").length;
+    const what = r.stage === "check" ? "合并前检查" : "验收";
+    const tail = later ? `，${later} 条留到合并后的页面验收` : "";
+    const note = r.status === "passed" ? `${what} ${ok}/${r.cases.length - later} 通过${tail}${env}`
+      : r.status === "cancelled" ? `${what}已取消`
+      : onlyUnverified ? `${what} ${ok}/${r.cases.length - later} 通过${tail}，${unver.length} 条没验完（没发现缺陷）：${unver.map((c) => `「${c.title}」${c.note ?? ""}`).join("；").slice(0, 600)}`
+      : `${what} ${ok}/${r.cases.length - later} 通过${tail}；「${bad?.title ?? "?"}」未通过：${err}`;
     return { passed: r.status === "passed", cases: r.cases.length, note, onlyUnverified, unverified: unver.map((c) => c.id) };
   }
 
@@ -334,6 +343,14 @@ export class QA implements QAPort {
       parts.push(`用 browser 工具操作浏览器（已为你准备好一个独立的无头浏览器）：先 navigate goto <测试环境地址>，再 snapshot --interactive-only 拿到元素编号（e1、e2…），用 click --uid eN / type --uid eN "文本" --enter / select --uid eN "选项" / wait --text "文字" 操作与断言；点击、输入后会直接返回新的元素快照，编号以最新一次为准。console --level error 看控制台报错，network --status 5xx 看失败的接口，screenshot 截图。每条浏览器用例都要真的在页面上操作，并把看到的结果写进汇报。
 **每条浏览器用例在汇报 passed 之前，必须对验证点所在的页面 screenshot 至少一张**（停在能看到被验证内容的位置；需要整页时加 --full）。没有截图的浏览器用例报 unverified 并说明原因（没截到图属于没验完，不是产品有缺陷）。截图会作为验收证据展示给人看，也会交给视觉评审看成品：这个工作项改动或新增的每个页面，至少有一张 screenshot --full 的整页截图（数据加载完、处于正常使用时的样子）。
 同一个页面能同时证明几条标准时，截一张图、在每条的说明里写上这张截图的文件名即可，不必反复截。`);
+    else if (r.stage === "check") parts.push([
+      "这是**合并前检查**：代码还在开发分支上，没有合进本机开发服务，所以这次不开浏览器。合并进 dev 之后还会有一次页面验收，在页面上把所有标准再验一遍。",
+      "逐条判断：",
+      "- 能通过读代码、跑测试 / 构建 / 命令验证的：照常验，报 passed 或 failed。",
+      "- **只能在页面上看到效果才能验证的**（页面显示、交互、样式、跳转），或者是流程类、要人确认的：报 **deferred**，note 里写一句为什么要留到合并后。不要报 unverified，也不要硬判 failed。",
+      "- 本来能用代码验证、但这次没能验（环境起不来、缺数据）：报 unverified 并写明原因。",
+      "页面类标准涉及的后端接口、数据和计算逻辑，仍然要在这次验掉。只有「页面上看起来对不对」这一层可以留到合并后。",
+    ].join("\n"));
     else parts.push("当前没有可用的浏览器，请根据交付内容和代码做检查型验收。");
     parts.push("当前工作目录就是这个工作项的代码（开发分支）。可以阅读代码、安装依赖、运行测试和构建命令来验证；**不要修改、新增或提交任何文件**，发现问题如实汇报即可，修复由开发智能体负责。\n全部用例汇报完后，用一句话给出总体结论。");
     return parts.join("\n\n");
@@ -370,6 +387,7 @@ export class QA implements QAPort {
     clearTimeout(this.timers.get(r.id));
     this.timers.delete(r.id);
     this.previews?.stop(r.id);
+    // deferred（留到合并后页面验收）不算没通过：合并后那次会把所有标准在页面上再验一遍
     r.status = status ?? (r.cases.some((c) => c.status === "failed" || c.status === "unverified") ? "failed" : "passed");
     r.endedAt = now();
     r.cursor = null;
@@ -389,12 +407,14 @@ export class QA implements QAPort {
     this.runtime.addTool({
       name: "report_case",
       description: "汇报一条验收用例的结果。status：passed = 验过且符合预期；failed = 验过，发现不符合预期（写清现象与复现）；unverified = 没能验（环境起不来、缺数据、没权限、浏览器工具不配合等），不是发现缺陷。拿不准时用 unverified，不要用 failed——failed 会让开发去改代码，unverified 只会把这条补验一次。",
-      input_schema: { type: "object", properties: { case_id: { type: "string" }, status: { type: "string", enum: ["passed", "failed", "unverified"] }, note: { type: "string", description: "结论；failed 写明现象与复现步骤；unverified 写明还差什么才能验" } }, required: ["case_id", "status", "note"], additionalProperties: false },
+      input_schema: { type: "object", properties: { case_id: { type: "string" }, status: { type: "string", enum: ["passed", "failed", "unverified", "deferred"] }, note: { type: "string", description: "结论；failed 写明现象与复现步骤；unverified 写明还差什么才能验" } }, required: ["case_id", "status", "note"], additionalProperties: false },
     }, async (raw, { task }) => {
-      const p = z.object({ case_id: z.string(), status: z.enum(["passed", "failed", "unverified"]), note: z.string() }).safeParse(raw);
+      const p = z.object({ case_id: z.string(), status: z.enum(["passed", "failed", "unverified", "deferred"]), note: z.string() }).safeParse(raw);
       if (!p.success) return { content: `参数不合法：${p.error.message}`, isError: true };
       const r = runOf(task);
       if (!r) return { content: "当前不在验收任务中", isError: true };
+      if (p.data.status === "deferred" && r.stage !== "check")
+        return { content: "deferred 只能在合并前检查里用（合并后还会有页面验收）。这次验收就是最后一道，验不了请报 unverified 并写明原因。", isError: true };
       const c = r.cases.find((x) => x.id === p.data.case_id);
       if (!c) return { content: `用例 ${p.data.case_id} 不存在，可用：${r.cases.map((x) => x.id).join("、")}`, isError: true };
       if (c.kind === "browser" && p.data.status === "passed" && !c.steps.some((s) => s.shot)) claimShots(r, c, p.data.note);
@@ -402,7 +422,7 @@ export class QA implements QAPort {
         return { content: `${c.id} 是浏览器用例，报 passed 前先用 browser screenshot 在验证点截一张图作为证据，然后再汇报。`, isError: true };
       c.status = p.data.status;
       c.note = p.data.note;
-      if (!c.steps.some((s) => s.status)) c.steps = [{ desc: p.data.note, cmd: "report_case", status: p.data.status === "passed" ? "passed" : "failed", error: p.data.status === "passed" ? null : p.data.note, at: now() }];
+      if (!c.steps.some((s) => s.status)) c.steps = [{ desc: p.data.note, cmd: "report_case", status: p.data.status === "passed" ? "passed" : p.data.status === "deferred" ? "skipped" : "failed", error: p.data.status === "passed" || p.data.status === "deferred" ? null : p.data.note, at: now() }];
       const next = r.cases.findIndex((x) => !x.status || x.status === "running");
       r.cursor = next >= 0 ? { c: next, s: 0 } : null;
       if (next >= 0) r.cases[next].status = "running";
