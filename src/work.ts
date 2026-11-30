@@ -2495,7 +2495,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       if (cur.pr) { cur.pr.checks = res.passed ? "passing" : "failing"; cur.pr.tests = res.note.match(/\d+\/\d+/)?.[0] ?? null; }
       if (res.passed) {
         this.save(cur);
-        void this.postTestReport(issueId, t.qaRun!, "测试验收通过");
+        // 本地交付合并前只做代码层验收（没有截图），合并后还有页面验收：到那时一起回填一条，不发两次
+        if (deliveryOf(this.proj(cur.projectId)!).mode !== "local") void this.postTestReport(issueId, [{ id: t.qaRun!, label: "测试验收" }]);
         // 前端工作项：功能验收过了，再让视觉评审看一眼成品（截图）；要改就带着具体改法回到执行阶段
         const fix = await this.runtime.waiting(task.id, () => this.visualReview(cur.id, t.qaRun!, task.id).catch(() => null));
         const c2 = this.getIssue(issueId)!;
@@ -2526,8 +2527,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       if (fixes < MAX_FIXES) {
         const report = this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note;
         const earlier = this.testFailures(cur).filter((x) => x.run !== t.qaRun);
-        // 活动里只留结论（完整报告、复现步骤和截图在「测试」板块的这次验收里，不往这边抄一遍）
-        this.addComment(cur.id, "system", "system", `✕ 测试未通过，回到「执行」修复（本轮第 ${fixes} 次返工）：${res.note}\n完整记录与截图见「测试」板块的 ${t.qaRun}`, task.id);
+        // 活动里只留结论（完整报告、复现步骤和截图在「验收」板块的这次验收里，不往这边抄一遍）
+        this.addComment(cur.id, "system", "system", `✕ 测试未通过，回到「执行」修复（本轮第 ${fixes} 次返工）：${res.note}\n完整记录与截图见「验收」板块的 ${t.qaRun}`, task.id);
         this.enterPhase(cur, "do");
         this.save(cur);
         this.emit("phase", { key, result: "fail", phase: "test" });
@@ -2845,7 +2846,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const L = lead ?? defaultLead("on_demand");
     const p = this.proj(i.projectId)!;
     const lastQa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "passed");
-    if (L.duties.testing && lastQa) lines.push(`🧪 测试：验收 ${lastQa.cases.length}/${lastQa.cases.length} 通过（见测试板块）。`);
+    if (L.duties.testing && lastQa) lines.push(`🧪 测试：验收 ${lastQa.cases.length}/${lastQa.cases.length} 通过（见验收板块）。`);
     const ci = i.pr?.ci;
     if (ci?.state === "passing") lines.push("✅ CI：全部通过。");
     else if (ci?.state === "unknown") lines.push(`⚠ CI：无法读取（${ci.error}），请自行到 GitHub 确认。`);
@@ -3348,19 +3349,26 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
    * 提测的人在 Linear 上就能看到验了什么、截图长什么样，不用回 Hub 找。
    * Linear 的截图先上传再嵌进评论；GitHub 的接口不支持给评论传图，只写结果并说明截图在哪。
    */
-  private async postTestReport(issueId: number, runId: string, label: string) {
+  private async postTestReport(issueId: number, runs: { id: string; label: string }[]) {
     const i = this.getIssue(issueId);
     const p = i && this.proj(i.projectId);
-    const r = this.qa?.run?.(runId);
-    if (!i || !p || !r?.cases?.length) return;
+    const got = runs.map((x) => ({ ...x, r: this.qa?.run?.(x.id) })).filter((x) => x.r?.cases?.length);
+    if (!i || !p || !got.length) return;
     const toLinear = !!i.linear && !!p.linear?.postDeliverable && this.canPushLinear(p) && this.linear.available();
     const toGithub = !!i.github && !!p.sync.postDeliverable && this.canPush(p) && this.github.available();
     if (!toLinear && !toGithub) return;
     const MARK: Record<string, string> = { passed: "✅", failed: "❌", unverified: "◌", skipped: "⏭" };
-    const ok = r.cases.filter((c) => c.status === "passed").length;
-    const head = [`**🧪 ${label}：${ok}/${r.cases.length} 条用例通过**`, "", ...r.cases.map((c) => `- ${MARK[c.status ?? ""] ?? "·"} ${c.title}${c.note ? `：${c.note.replace(/\s+/g, " ").slice(0, 300)}` : ""}`)];
+    const total = got.reduce((n, x) => n + x.r!.cases!.length, 0);
+    const ok = got.reduce((n, x) => n + x.r!.cases!.filter((c) => c.status === "passed").length, 0);
+    const head = [`**🧪 测试通过：${ok}/${total} 条用例通过**`];
+    for (const x of got) {
+      const cs = x.r!.cases!;
+      head.push("", `**${x.label}**：${cs.filter((c) => c.status === "passed").length}/${cs.length}`,
+        ...cs.map((c) => `- ${MARK[c.status ?? ""] ?? "·"} ${c.title}${c.note ? `：${c.note.replace(/\s+/g, " ").slice(0, 300)}` : ""}`));
+    }
     // 每条用例的截图（去重，最多 12 张，免得评论太长）
-    const shots = [...new Map(r.cases.flatMap((c) => c.steps.filter((st) => st.shot).map((st) => [st.shot!, c.title] as const))).entries()].slice(0, 12);
+    const shots = [...new Map(got.flatMap((x) => x.r!.cases!.flatMap((c) => c.steps.filter((st) => st.shot).map((st) => [st.shot!, c.title] as const)))).entries()].slice(0, 12);
+    const where = got.map((x) => x.id).join("、");
     const done: string[] = [];
     if (toLinear) {
       const imgs: string[] = [];
@@ -3373,12 +3381,12 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         const url = await this.linear.upload(file.split("/").pop()!, type, readFileSync(path)).catch(() => null);
         if (url) imgs.push(`**${title}**\n\n![${title}](${url})`); else failed++;
       }
-      const body = [...head, ...(imgs.length ? ["", "**截图**", "", ...imgs] : []), ...(failed ? ["", `（另有 ${failed} 张截图没传上来，在 Agent Hub「测试」里 ${runId} 的记录中）`] : [])].join("\n");
+      const body = [...head, ...(imgs.length ? ["", "**截图**", "", ...imgs] : []), ...(failed ? ["", `（另有 ${failed} 张截图没传上来，在 Agent Hub「验收」里 ${where} 的记录中）`] : [])].join("\n");
       await this.linear.comment(i.linear!.id, body).then(() => done.push(`Linear ${i.linear!.identifier}`))
         .catch((e) => this.addComment(i.id, "system", "system", `⚠ 测试结果没能回填到 Linear：${(e as Error).message}`));
     }
     if (toGithub) {
-      const body = [...head, ...(shots.length ? ["", `截图 ${shots.length} 张，在 Agent Hub「测试」里 ${runId} 的记录中（GitHub 接口不支持给评论上传图片）。`] : [])].join("\n");
+      const body = [...head, ...(shots.length ? ["", `截图 ${shots.length} 张，在 Agent Hub「验收」里 ${where} 的记录中（GitHub 接口不支持给评论上传图片）。`] : [])].join("\n");
       await this.github.comment(p.repo!.fullName, i.github!.number, body).then(() => done.push(`GitHub #${i.github!.number}`))
         .catch((e) => this.addComment(i.id, "system", "system", `⚠ 测试结果没能回填到 GitHub：${(e as Error).message}`));
     }
@@ -3397,8 +3405,9 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       if (res.passed) {
         cur.pageQaRetries = 0;
         this.save(cur);
-        void this.postTestReport(cur.id, runId, "页面验收通过（已合并本地 dev）");
-        this.addComment(cur.id, "system", "system", `✓ 页面验收通过：${res.note}。截图在「测试」里这次验收的记录中。等人工提测：提测通过在 Linear 上改为 Done 即完成；不通过在 Linear 上打回并写明问题，会自动退回修复`);
+        const pre = cur.phases.findLast((r) => r.phase === "test" && r.result === "pass" && r.qaRun)?.qaRun;
+        void this.postTestReport(cur.id, [...(pre ? [{ id: pre, label: "代码层验收（合并前）" }] : []), { id: runId, label: "页面验收（已合并本地 dev）" }]);
+        this.addComment(cur.id, "system", "system", `✓ 页面验收通过：${res.note}。截图在「验收」里这次验收的记录中。等人工提测：提测通过在 Linear 上改为 Done 即完成；不通过在 Linear 上打回并写明问题，会自动退回修复`);
         this.notify.push("review", `${key} 已合并本地 dev，页面验收通过，可以提测`, cur.title, key);
         void this.linearHandoff(cur.id, "deliver");
         this.emit("issue");

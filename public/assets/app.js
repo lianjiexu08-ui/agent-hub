@@ -751,7 +751,7 @@ async function renderCenter() {
     h("div", { class: "center-head" }, h("h2", {}, "任务中心"),
       h("span", { class: "muted" }, "所有项目的工作项由同一批智能体执行 · 实时刷新"), demoFlag("")),
     h("div", { class: "tiles" },
-      tile("running", "进行中的工作项", inProgress.length, PHASES.map((p) => `${p.label} ${phaseCount(p.id)}`).join(" · ")),
+      tile("running", "进行中的工作项", inProgress.length, PHASES.map((p) => `${centerPhaseLabel(p)} ${phaseCount(p.id)}`).join(" · ")),
       tile("running", "执行中的运行", activeRuns + liveTasks.filter((t) => !t.issueId).length, `工作项 ${activeRuns} · 临时派发 ${liveTasks.filter((t) => !t.issueId).length}`),
       tile("review", "等待你验收", review.length, review.length ? "点击查看" : "暂无", review.length ? () => goIssue(review[0].key) : null),
       tile(retrying.length || failed.length ? "bad" : "", "返工 / 失败", `${retrying.length} / ${failed.length}`, "返工：进入第 2 轮及以上；失败：运行失败退回待办")),
@@ -1943,7 +1943,7 @@ const settings = {
 const modelLabel = (id) => settings.model(id)?.label ?? MODELS.find((m) => m.id === id)?.name ?? id;
 
 // ======================= 通用：视图切换 =======================
-const VIEW_TITLES = { home: "首页", issues: "工作项", center: "任务中心", testing: "测试", automation: "自动化", insights: "洞察", tasks: "调用记录", bus: "总线消息", config: "智能体与工具", project: "项目设置", settings: "设置" };
+const VIEW_TITLES = { home: "首页", issues: "工作项", center: "任务中心", testing: "验收", automation: "自动化", insights: "洞察", tasks: "调用记录", bus: "总线消息", config: "智能体与工具", project: "项目设置", settings: "设置" };
 /** 把视图与子选择写进地址栏；刷新后 route() 据此恢复 */
 function setHash(view, params = {}) {
   const q = new URLSearchParams({ view });
@@ -2919,6 +2919,8 @@ function renderSettings() {
 
 // ======================= 运行中心：按阶段的队列看板 =======================
 /** 进行中的工作项按当前阶段分到五列；评审通过后离开队列，进入工作项的「待审核」 */
+/** 任务中心里「测试」写成「测试阶段」：它是工作项走到的阶段（本地验证、验收、视觉评审都在这段里），和「验收」板块里一次次的验收记录不是一回事 */
+const centerPhaseLabel = (p) => (p.id === "test" ? "测试阶段" : p.label);
 function phaseBoard(all) {
   const running = all.filter((i) => i.status === "in_progress");
   const order = (p) => (p === 0 ? 5 : p);
@@ -2926,7 +2928,7 @@ function phaseBoard(all) {
     const hot = (i) => (i.labels.includes("hotfix") ? 0 : 1);
     const items = running.filter((i) => (i.phase ?? "understand") === ph.id).sort((a, b) => prioOrder(a.priority) - prioOrder(b.priority) || hot(a) - hot(b) || b.updatedAt.localeCompare(a.updatedAt));
     return h("div", { class: "bcol qcol" },
-      h("div", { class: "bcol-head" }, h("span", { class: "qdot q-" + ph.id }), h("span", {}, ph.label), h("span", { class: "count" }, items.length)),
+      h("div", { class: "bcol-head" }, h("span", { class: "qdot q-" + ph.id }), h("span", {}, centerPhaseLabel(ph)), h("span", { class: "count" }, items.length)),
       h("div", { class: "bcol-body" }, items.length ? items.map((i) => {
         const cur = i.phases.filter((r) => r.result === "active").at(-1);
         const fixes = i.phases.filter((r) => r.cycle === i.cycle && r.phase === "test" && r.result === "fail").length;
@@ -3499,7 +3501,7 @@ async function renderTesting() {
   const tabs = [["queue", "执行队列"], ["coverage", "覆盖"], ["quality", "需求质量"], ["env", "环境与浏览器"]];
 
   fill($("#testingPage"),
-    h("div", { class: "center-head" }, h("h2", {}, "测试"),
+    h("div", { class: "center-head" }, h("h2", {}, "验收"),
       h("div", { class: "seg" }, tabs.map(([v, l]) => h("button", { class: tq.tab === v ? "on" : "", onclick: () => { tq.tab = v; renderTesting(); } }, l))),
       demoFlag()),
     h("div", { class: "tiles" },
@@ -4140,7 +4142,7 @@ const auto = (() => {
 
 // ======================= 自动化页面 =======================
 const au = { tab: "sentinel", edit: null };
-const ACTIONS = [["create", "创建工作项"], ["regression", "回归测试（测试板块）"], ["sync", "同步 GitHub / Linear"], ["report", "管家汇总进展"], ["sentinel", "哨兵巡检"], ["lead", "项目负责人巡检"], ["retro", "每周复盘（返工归类、起草技能修改）"]];
+const ACTIONS = [["create", "创建工作项"], ["regression", "回归验收（验收板块）"], ["sync", "同步 GitHub / Linear"], ["report", "管家汇总进展"], ["sentinel", "哨兵巡检"], ["lead", "项目负责人巡检"], ["retro", "每周复盘（返工归类、起草技能修改）"]];
 const CRON_PRESETS = [["*/5 * * * *", "每 5 分钟"], ["0 * * * *", "每小时"], ["0 9 * * *", "每天 09:00"], ["0 18 * * 1-5".replace("1-5", "1,2,3,4,5"), "工作日 18:00"], ["0 10 * * 1", "每周一 10:00"]];
 function renderAutomation() {
   if (holdWhileEditing("#automationPage", renderAutomation)) return;

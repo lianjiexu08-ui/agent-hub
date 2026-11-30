@@ -175,7 +175,7 @@ test("双向同步：导入、创建、状态与优先级写回、交付评论",
   await until(() => work.list(p.id).find((i) => i.key === v.key)!.status === "in_review");
   // 验收通过时先回填测试结果，交付评论随后
   await until(() => comments.some((c) => c.issueId === v.linear!.id && /developer 交付/.test(c.body)));
-  assert.ok(comments.some((c) => c.issueId === v.linear!.id && /测试验收通过：\d+\/\d+ 条用例通过/.test(c.body)), "测试结果也回填了");
+  assert.ok(comments.some((c) => c.issueId === v.linear!.id && /测试通过：\d+\/\d+ 条用例通过/.test(c.body)), "测试结果也回填了");
   // 状态先保存、再异步写回 Linear：等写回完成
   await until(() => remote.find((r) => r.id === v.linear!.id)!.stateId === "s-review");
 
@@ -555,7 +555,7 @@ test("编号以 Linear 为准：显示 Linear 编号；没关联的用 H 前缀�
   assert.equal(work.find(clash!.hubKey, clash!.id).id, clash!.id, "智能体带着自己这张单时认自己的");
 });
 
-test("验收通过后把测试结果和截图回填到 Linear issue", async () => {
+test("验收通过后把测试结果和截图回填到 Linear issue；本地交付的两次验收合成一条", async () => {
   const { store, settings, work } = setup();
   store.docPut("secrets", "global", { linearToken: "lin_api_test" });
   const g = settings.get();
@@ -568,15 +568,23 @@ test("验收通过后把测试结果和截图回填到 Linear issue", async () =
   const dir = (await import("node:fs")).mkdtempSync((await import("node:path")).join((await import("node:os")).tmpdir(), "hub-shots-"));
   (await import("node:fs")).writeFileSync(`${dir}/qr_9-c1.png`, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]));
   work.shotDir = dir;
-  work.qa = { runsFor: () => [], run: () => ({ status: "passed", cases: [
-    { title: "列表页能看到新列", status: "passed", note: "看到了「客户」列", steps: [{ shot: "qr_9-c1.png" }] },
-    { title: "接口返回合计", status: "passed", steps: [{}] },
-  ] }) } as never;
+  const RUNS: Record<string, unknown> = {
+    qr_8: { status: "passed", cases: [{ title: "单元测试", status: "passed", steps: [{}] }] },
+    qr_9: { status: "passed", cases: [
+      { title: "列表页能看到新列", status: "passed", note: "看到了「客户」列", steps: [{ shot: "qr_9-c1.png" }] },
+      { title: "接口返回合计", status: "passed", steps: [{}] },
+    ] },
+  };
+  work.qa = { runsFor: () => [], run: (id: string) => RUNS[id] } as never;
   comments.length = 0; uploaded.length = 0;
-  await (work as unknown as { postTestReport: (id: number, run: string, label: string) => Promise<void> }).postTestReport(work.find(v.key).id, "qr_9", "测试验收通过");
-  const c = comments.find((x) => x.issueId === lin.id)!;
-  assert.ok(c, "评论发到了对应的 Linear issue");
-  assert.match(c.body, /测试验收通过：2\/2 条用例通过/);
+  await (work as unknown as { postTestReport: (id: number, runs: { id: string; label: string }[]) => Promise<void> })
+    .postTestReport(work.find(v.key).id, [{ id: "qr_8", label: "代码层验收（合并前）" }, { id: "qr_9", label: "页面验收（已合并本地 dev）" }]);
+  const mine = comments.filter((x) => x.issueId === lin.id);
+  assert.equal(mine.length, 1, "两次验收只回填一条评论");
+  const c = mine[0];
+  assert.match(c.body, /测试通过：3\/3 条用例通过/);
+  assert.match(c.body, /代码层验收（合并前）\*\*：1\/1/);
+  assert.match(c.body, /页面验收（已合并本地 dev）\*\*：2\/2/);
   assert.match(c.body, /✅ 列表页能看到新列：看到了「客户」列/);
   assert.match(c.body, /!\[列表页能看到新列\]\(https:\/\/uploads\.linear\.app\/x\/qr_9-c1\.png\)/, "截图上传后嵌进评论");
   assert.equal(uploaded.length, 1);
