@@ -155,6 +155,11 @@ export class Automation {
   async sentinel(): Promise<number> {
     const R = this.rules();
     let acted = 0;
+    // 智能体运行结束后留下的进程（自测起的开发服务等）：不回收会一直占内存，直到把机器拖垮
+    try {
+      const reaped = this.work.reapLeftovers();
+      if (reaped.length) { this.addLog("reap", `回收了 ${reaped.length} 个运行结束后留下的进程（约 ${reaped.reduce((n, x) => n + x.rssMb, 0)} MB）`); acted++; }
+    } catch { /* 回收失败不影响其余巡检 */ }
     // 交接记录：逐张核对「在等谁」，孤儿和超时的按记录接着推（总开关关掉时只记录）
     try {
       const n = await this.work.watch(R.watch?.on !== false);

@@ -27,6 +27,7 @@ import { backoffMs, isTransientError, quotaReset } from "./transient.ts";
 export { quotaReset };
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { findLeftovers, reapLeftovers, type Leftover } from "./reaper.ts";
 import { inspectDir, type Onboard, type OnboardItem } from "./onboard.ts";
 import { sandboxAvailable, sandboxProfile, writablePaths } from "./sandbox.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -3391,6 +3392,33 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         .catch((e) => this.addComment(i.id, "system", "system", `⚠ 测试结果没能回填到 GitHub：${(e as Error).message}`));
     }
     if (done.length) this.addComment(i.id, "system", "system", `↗ 测试结果${shots.length ? "和截图" : ""}已回填到 ${done.join("、")}`);
+  }
+  /** 已经发过 SIGTERM 的遗留进程（pid → 时间），下一轮还活着就 SIGKILL */
+  private reaped = new Map<number, number>();
+  /**
+   * 哨兵每轮调用：结束智能体运行完留下的进程（自测起的 nuxt dev、vitest、浏览器……）。
+   * 认 HUB_TASK_ID 环境变量，任务结束超过 1 分钟还活着的才动。详见 reaper.ts
+   */
+  reapLeftovers(): Leftover[] {
+    const list = findLeftovers((id) => {
+      const t = this.store.getTask(id);
+      return t && TERMINAL.has(t.status) ? Date.parse(t.updatedAt) : null;
+    });
+    const done = reapLeftovers(list, this.reaped);
+    // 首次结束的才留言（SIGKILL 补刀不重复说），按工作项归拢
+    const fresh = done.filter((x) => this.reaped.get(x.pid) === undefined || Date.now() - this.reaped.get(x.pid)! < 5_000);
+    const byIssue = new Map<number, Leftover[]>();
+    for (const x of fresh) {
+      const t = this.store.getTask(x.taskId);
+      const root = t?.parentId ? this.store.getTask(t.rootId) ?? t : t;
+      if (root?.issueId != null) byIssue.set(root.issueId, [...(byIssue.get(root.issueId) ?? []), x]);
+    }
+    for (const [id, xs] of byIssue) {
+      const big = xs.filter((x) => x.rssMb >= 50).sort((a, b) => b.rssMb - a.rssMb);
+      const mb = xs.reduce((n, x) => n + x.rssMb, 0);
+      this.addComment(id, "system", "system", `🧹 回收了智能体运行结束后留下的 ${xs.length} 个进程（约 ${mb} MB）${big.length ? `：\n${big.slice(0, 5).map((x) => `- \`${x.cmd.slice(0, 120)}\`（${x.rssMb} MB）`).join("\n")}` : ""}\n自己起的开发服务、测试用完请关掉。`);
+    }
+    return done;
   }
   postMergeQa(id: number) {
     const i = this.getIssue(id);
