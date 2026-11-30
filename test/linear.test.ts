@@ -46,7 +46,15 @@ let seq = 100;
 const state = (id: string) => STATES.find((s) => s.id === id)!;
 const toIssue = (r: Remote) => ({ ...r, state: state(r.stateId), labels: { nodes: r.labels.map((name) => ({ name })) }, creator: r.creator ?? null, assignee: r.assignee ?? null });
 
+/** 上传到假存储的文件（PUT 到 fileUpload 给的地址） */
+const uploaded: { path: string; type: string; size: number }[] = [];
 const server = createServer(async (req, res) => {
+  if (req.method === "PUT" && req.url?.startsWith("/upload/")) {
+    let size = 0;
+    for await (const c of req) size += (c as Buffer).length;
+    uploaded.push({ path: req.url, type: String(req.headers["content-type"]), size });
+    return res.end();
+  }
   let body = "";
   for await (const c of req) body += c;
   const { query, variables } = JSON.parse(body);
@@ -78,6 +86,10 @@ const server = createServer(async (req, res) => {
     const r = remote.find((x) => x.id === variables.id)!;
     if (variables.input.stateId) r.stateId = variables.input.stateId;
     return ok({ issueUpdate: { success: true, issue: { id: r.id, identifier: r.identifier, url: r.url, state: state(r.stateId) } } });
+  }
+  if (query.includes("fileUpload")) {
+    const port = (server.address() as { port: number }).port;
+    return ok({ fileUpload: { success: true, uploadFile: { uploadUrl: `http://127.0.0.1:${port}/upload/${variables.filename}`, assetUrl: `https://uploads.linear.app/x/${variables.filename}`, headers: [{ key: "x-goog-meta", value: "1" }] } } });
   }
   if (query.includes("commentCreate")) { comments.push(variables.input); return ok({ commentCreate: { success: true } }); }
   if (query.includes("IssueComments")) return ok({ issue: { comments: { nodes: (remoteComments[variables.id] ?? []).map((c) => ({ body: c, createdAt: new Date().toISOString(), user: { name: "QA" } })) } } });
@@ -161,8 +173,9 @@ test("双向同步：导入、创建、状态与优先级写回、交付评论",
   const v = await work.create({ projectId: p.id, title: "工作项支持批量导入 CSV", description: "验收标准：\n- 支持四列\n- 错误行给出行号\n- 最多 500 行", assignee: "developer", priority: 2, linear: true });
   assert.match(v.linear!.identifier, /^ENG-\d+$/);
   await until(() => work.list(p.id).find((i) => i.key === v.key)!.status === "in_review");
-  await until(() => comments.some((c) => c.issueId === v.linear!.id));
-  assert.match(comments.find((c) => c.issueId === v.linear!.id)!.body, /developer 交付/);
+  // 验收通过时先回填测试结果，交付评论随后
+  await until(() => comments.some((c) => c.issueId === v.linear!.id && /developer 交付/.test(c.body)));
+  assert.ok(comments.some((c) => c.issueId === v.linear!.id && /测试验收通过：\d+\/\d+ 条用例通过/.test(c.body)), "测试结果也回填了");
   // 状态先保存、再异步写回 Linear：等写回完成
   await until(() => remote.find((r) => r.id === v.linear!.id)!.stateId === "s-review");
 
@@ -509,4 +522,65 @@ test("没明确勾选的建单（本机 Claude Code 等拿令牌调接口）按�
   assert.ok(fixed.linear, "同步时补推了");
   assert.equal(fixed.linearPending, undefined);
   assert.match(work.detail(b.key).activity.map((x: { body: string }) => x.body).join("\n"), /补建了 Linear/);
+});
+
+test("编号以 Linear 为准：显示 Linear 编号；没关联的用 H 前缀；旧 Hub 编号能找到；智能体的旧编号优先认它自己的单", async () => {
+  const { store, settings, work } = setup();
+  store.docPut("secrets", "global", { linearToken: "lin_api_test" });
+  const g = settings.get();
+  g.linear = { connected: true, viewer: "Tester", keyHint: "lin_…test", teams: [{ id: "team-1", key: "ENG", name: "Engineering" }], connectedAt: new Date().toISOString() };
+  store.docPut("settings", "global", { id: "global", ...g });
+  // Hub 项目前缀和 Linear 团队前缀相同，编号各自独立——最容易混的情况
+  const p = work.saveProject({ name: "同前缀", key: "ENG" });
+  await work.connectLinear(p.id, "team-1");
+  await work.syncLinear(p.id);
+  for (const i of work.list(p.id)) assert.equal(i.key, i.linear!.identifier, "关联了 Linear 的都显示 Linear 编号");
+  // 挑一张 Hub 号和 Linear 编号不同、且 Hub 号没被别的单当显示编号占用的：旧 Hub 编号也能找到它
+  const keys = new Set(work.list(p.id).map((i) => i.key));
+  const a = work.list(p.id).find((i) => i.hubKey !== i.key && !keys.has(i.hubKey))!;
+  assert.ok(a, "有两边编号不同的单");
+  assert.equal(work.find(a.key).id, a.id);
+  assert.equal(work.find(a.hubKey).id, a.id, "旧 Hub 编号也能找到");
+  // 没关联 Linear 的：H 前缀，不会和 Linear 编号撞上
+  failCreate = true;
+  const b = await work.create({ projectId: p.id, title: "推送失败的单", status: "backlog" });
+  assert.match(b.key, /^ENG-H\d+$/);
+  assert.equal(work.find(b.key).id, b.id);
+  // 某张单的 Hub 号恰好等于另一张单的 Linear 编号：按显示编号找到的是后者；智能体带着自己这张单时，认自己的
+  const list = work.list(p.id);
+  const clash = list.find((i) => list.some((o) => o.id !== i.id && o.key === i.hubKey));
+  assert.ok(clash, "有撞号的情况");
+  const other = list.find((o) => o.id !== clash!.id && o.key === clash!.hubKey)!;
+  assert.equal(work.find(clash!.hubKey).id, other.id, "按显示编号优先");
+  assert.equal(work.find(clash!.hubKey, clash!.id).id, clash!.id, "智能体带着自己这张单时认自己的");
+});
+
+test("验收通过后把测试结果和截图回填到 Linear issue", async () => {
+  const { store, settings, work } = setup();
+  store.docPut("secrets", "global", { linearToken: "lin_api_test" });
+  const g = settings.get();
+  g.linear = { connected: true, viewer: "Tester", keyHint: "lin_…test", teams: [{ id: "team-1", key: "ENG", name: "Engineering" }], connectedAt: new Date().toISOString() };
+  store.docPut("settings", "global", { id: "global", ...g });
+  const p = work.saveProject({ name: "回填", key: "RPT" });
+  await work.connectLinear(p.id, "team-1");
+  const v = await work.create({ projectId: p.id, title: "带截图的单", status: "backlog" });
+  const lin = work.find(v.key).linear!;
+  const dir = (await import("node:fs")).mkdtempSync((await import("node:path")).join((await import("node:os")).tmpdir(), "hub-shots-"));
+  (await import("node:fs")).writeFileSync(`${dir}/qr_9-c1.png`, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]));
+  work.shotDir = dir;
+  work.qa = { runsFor: () => [], run: () => ({ status: "passed", cases: [
+    { title: "列表页能看到新列", status: "passed", note: "看到了「客户」列", steps: [{ shot: "qr_9-c1.png" }] },
+    { title: "接口返回合计", status: "passed", steps: [{}] },
+  ] }) } as never;
+  comments.length = 0; uploaded.length = 0;
+  await (work as unknown as { postTestReport: (id: number, run: string, label: string) => Promise<void> }).postTestReport(work.find(v.key).id, "qr_9", "测试验收通过");
+  const c = comments.find((x) => x.issueId === lin.id)!;
+  assert.ok(c, "评论发到了对应的 Linear issue");
+  assert.match(c.body, /测试验收通过：2\/2 条用例通过/);
+  assert.match(c.body, /✅ 列表页能看到新列：看到了「客户」列/);
+  assert.match(c.body, /!\[列表页能看到新列\]\(https:\/\/uploads\.linear\.app\/x\/qr_9-c1\.png\)/, "截图上传后嵌进评论");
+  assert.equal(uploaded.length, 1);
+  assert.equal(uploaded[0].type, "image/png");
+  assert.equal(uploaded[0].size, 7);
+  assert.match(work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n"), /测试结果和截图已回填到 Linear/);
 });

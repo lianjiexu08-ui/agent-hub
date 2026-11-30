@@ -48,7 +48,7 @@ export function registerToolbox(runtime: Runtime, deps: { work: Work; workspace:
     if (!issue || !p || !workspace.enabledFor(p, agent)) {
       throw new Error("这个任务没有工作目录：项目未绑定仓库、未配置 GitHub Token，或该智能体没有开启文件与命令工具");
     }
-    return workspace.dir(p, issue.key);
+    return workspace.dir(p, issue.hubKey);
   };
 
   const wrap = <T>(schema: z.ZodType<T>, fn: (input: T, ctx: Ctx, dir: string) => Promise<string> | string) =>

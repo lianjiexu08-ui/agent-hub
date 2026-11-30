@@ -125,11 +125,12 @@ const previews = new Previews({
   backends: () => [builtinBrowser, devEyeBrowser],
 });
 qa.previews = simulate ? null : previews;
+// 验收记录、工作目录都按 Hub 内部编号（hubKey），不按显示的编号——后者以来源系统为准，会变
 qa.worktreeFor = (key) => {
-  const v = work.list().find((i) => i.key === key);
+  const v = work.list().find((i) => i.hubKey === key);
   const p = v && work.proj(v.projectId);
   if (!v || !p?.repo) return null;
-  const dir = workspace.dir(p, v.key);
+  const dir = workspace.dir(p, v.hubKey);
   return existsSync(dir) ? dir : null;
 };
 work.qa = qa;
@@ -142,21 +143,21 @@ const cliRunner = new CliRunner(settings, {
   // 委派出去的子任务沿任务树找根任务；测试任务按测试记录反查被测工作项
   issueKeyFor: (task) => {
     const root = task.parentId ? store.getTask(task.rootId) ?? task : task;
-    if (root.issueId != null) return work.list().find((i) => i.id === root.issueId)?.key ?? null;
+    if (root.issueId != null) return work.list().find((i) => i.id === root.issueId)?.hubKey ?? null;
     return root.source === ("qa" as typeof root.source) ? qa.issueKeyOfTask(root.id) : null;
   },
   cwdFor: (task) => {
     // 测试任务不挂工作项（否则会被当成工作项的主运行），按测试记录反查，在被测工作项的 worktree 里跑
     const qaKey = task.issueId == null && task.source === ("qa" as typeof task.source) ? qa.issueKeyOfTask(task.id) : null;
     if (qaKey) {
-      const v = work.list().find((i) => i.key === qaKey);
+      const v = work.list().find((i) => i.hubKey === qaKey);
       const p = v && work.proj(v.projectId);
-      return v && p && workspace.enabledFor(p, store.getAgent(task.agent)) ? workspace.dir(p, v.key) : null;
+      return v && p && workspace.enabledFor(p, store.getAgent(task.agent)) ? workspace.dir(p, v.hubKey) : null;
     }
     if (task.issueId == null) return null;
     const v = work.list().find((i) => i.id === task.issueId);
     const p = v && work.proj(v.projectId);
-    return v && p && workspace.enabledFor(p, store.getAgent(task.agent)) ? workspace.dir(p, v.key) : null;
+    return v && p && workspace.enabledFor(p, store.getAgent(task.agent)) ? workspace.dir(p, v.hubKey) : null;
   },
 });
 runtime.cli = cliRunner;

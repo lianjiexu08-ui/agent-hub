@@ -63,3 +63,37 @@ test("智能体换了底座 / 模型：旧会话接不上，不再拿旧会话�
   store.docPut("issues", i.id, i);
   assert.deepEqual(work.sessionFor(task), { id: "s-legacy", resume: true }, "老数据没记底座：照旧接上");
 });
+
+test("测试阶段还没排上验收就被重启打断：重发的 report_phase(do) 重新走测试，不报「当前阶段是测试」", async () => {
+  const store = new Store(":memory:");
+  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
+  const settings = new Settings(store);
+  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const enqueued: string[] = [];
+  work.qa = {
+    enqueue: (issue: { hubKey?: string; key: string }) => { enqueued.push(issue.hubKey ?? issue.key); return "qr_new"; },
+    wait: async () => ({ passed: true, note: "验收 1/1 通过", cases: 1 }),
+    runsFor: () => [],
+    run: () => null,
+  } as never;
+  const p = work.saveProject({ name: "演示", key: "RQ" });
+  const v = await work.create({ projectId: p.id, title: "审计日志", status: "backlog" });
+  const i = work.find(v.key);
+  const t0 = new Date().toISOString();
+  // 测试阶段记录上没有 qaRun：重启时正在跑验收前的本地验证，验收还没排上
+  Object.assign(i, { status: "in_progress", assignee: "developer", cycle: 1, phase: "test", reqConfirmed: true, phases: [
+    { phase: "do", cycle: 1, result: "pass", startedAt: t0, endedAt: t0, note: "" },
+    { phase: "test", cycle: 1, result: "active", startedAt: t0, endedAt: null, note: "" },
+  ] });
+  store.docPut("issues", i.id, i);
+  const task = { id: "t-rq", agent: "developer", issueId: i.id, parentId: null, rootId: "t-rq", source: "issue" } as never;
+  const out = await (work as unknown as { reportPhase: (t: unknown, x: unknown, s: AbortSignal) => Promise<string> })
+    .reportPhase(task, { phase: "do", result: "pass", note: "做完了" }, new AbortController().signal);
+  assert.doesNotMatch(out, /当前阶段是「测试」/);
+  assert.deepEqual(enqueued, [work.hubKey(work.find(v.key))], "重新排了验收（按 Hub 内部编号）");
+  const cur = work.find(v.key);
+  assert.equal(cur.phases.filter((r) => r.phase === "test")[0].result, "cancelled", "中断的那次测试作废");
+  cur.status = "done";
+  store.docPut("issues", cur.id, cur);
+});

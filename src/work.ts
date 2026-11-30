@@ -249,7 +249,7 @@ export interface QAPort {
   failureReport?(id: string, shotDir?: string): string;
   /** 一次验收里通过的浏览器用例留下的截图文件名 */
   shots?(id: string): string[];
-  run?(id: string): { status: string } | null | undefined;
+  run?(id: string): { status: string; cases?: { title: string; status: string | null; note?: string; steps: { shot?: string }[] }[] } | null | undefined;
 }
 
 export class Work {
@@ -371,7 +371,7 @@ export class Work {
     const last = runs.at(-1);
     const L = this.leadOf(i);
     const R = this.store.docGet<{ phaseTimeout?: { sla?: Record<string, number> }; retryFailed?: { on?: boolean; times?: number } }>("auto", "rules");
-    const qa = this.qa?.runsFor(this.key(i)).find((r) => r.status === "queued" || r.status === "running");
+    const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "queued" || r.status === "running");
     const quota = !run && last?.status === "failed" && i.status === "todo" ? quotaReset(last.error, new Date(last.updatedAt)) : null;
     return {
       status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, blocked: !!i.blocked?.length, leadDeciding: !!i.leadDeciding,
@@ -477,7 +477,7 @@ export class Work {
     if (choices.length === 1) return false;
     this.addComment(i.id, "system", "system", `🧭 已经等你 ${mins} 分钟（${h.reason}）。按项目设置交给 ${L.agent} 代为决定`);
     this.emit("issue");
-    const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, key) : null;
+    const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
     const recent = this.comments(i.id).slice(-8).map((c) => `[${c.author}] ${c.body.slice(0, 600)}`).join("\n\n");
     const input = [
       `你是项目「${p.name}」的负责人。${key}「${i.title}」停在等人处理已经 ${mins} 分钟：${h.reason}。人暂时没有回应，请你代为决定下一步。`,
@@ -543,15 +543,43 @@ export class Work {
     }
     return [...out.values()].map((o) => ({ ...o, minutes: Math.round(o.minutes) }));
   }
-  key(i: Issue) { return `${this.proj(i.projectId)?.key ?? "?"}-${i.number}`; }
+  /**
+   * 工作项编号（给人和智能体看的）：以项目的来源系统为准，不然两边编号对不上——
+   * 来源是 Linear 的用 Linear 的编号（如 OPS-380），来源是 GitHub 的用 issue 号。
+   * 还没关联上的（刚建、推送失败）用 H 前缀的 Hub 号（如 OPS-H521），免得和来源系统的编号撞上。
+   * 工作目录、分支、验收记录、本机隔离（HUB_ISSUE_SLUG）一律用 hubKey，编号变了它们也不变。
+   */
+  key(i: Issue) {
+    const p = this.proj(i.projectId);
+    const src = p ? this.sourceOf(p) : "manual";
+    if (src === "linear" && p?.linear) return i.linear?.identifier ?? `${p.key}-H${i.number}`;
+    if (src === "github" && p?.repo) return i.github ? `${p.key}-${i.github.number}` : `${p.key}-H${i.number}`;
+    return this.hubKey(i);
+  }
+  /** Hub 内部编号：工作目录、分支名、验收记录、本机隔离都按它，建好后不再变 */
+  hubKey(i: Issue) { return `${this.proj(i.projectId)?.key ?? "?"}-${i.number}`; }
+  /** 按 Hub 内部编号找（验收记录、工作目录反查用）：不能走 find，find 优先认来源系统的编号 */
+  findByHubKey(hubKey: string): Issue | undefined {
+    const m = /^([A-Za-z][A-Za-z0-9]*)-(\d+)$/.exec(hubKey.trim());
+    const p = m && this.projectsRaw().find((x) => x.key.toUpperCase() === m[1].toUpperCase());
+    return p ? this.issues().find((x) => x.projectId === p.id && x.number === Number(m![2])) : undefined;
+  }
   private comments(issueId: number): Comment[] { return this.snapshot().comments.get(issueId) ?? []; }
-  find(ref: string | number): Issue {
+  /**
+   * 按编号找工作项：先认现在显示的编号（来源系统的），再认 Hub 内部编号（旧链接、旧对话里的）。
+   * own：智能体调工具时它自己负责的那张单。它对话里记着的可能是改编号前的 Hub 号，
+   * 正好又等于另一张单的新编号——这时认它自己的单，免得改错单。
+   */
+  find(ref: string | number, own?: number | null): Issue {
     let i: Issue | undefined;
     if (typeof ref === "number" || /^\d+$/.test(String(ref))) i = this.getIssue(Number(ref));
     else {
-      const m = /^([A-Za-z][A-Za-z0-9]*)-(\d+)$/.exec(String(ref).trim());
-      const p = m && this.projectsRaw().find((x) => x.key.toUpperCase() === m[1].toUpperCase());
-      i = p ? this.issues().find((x) => x.projectId === p.id && x.number === Number(m![2])) : undefined;
+      const r = String(ref).trim().toUpperCase();
+      // 解绑了来源系统的项目，显示编号退回 Hub 号；旧链接里的 Linear 编号照样要能找到
+      const shown = this.issues().find((x) => this.key(x).toUpperCase() === r) ?? this.issues().find((x) => x.linear?.identifier?.toUpperCase() === r);
+      const h = /^([A-Za-z][A-Za-z0-9]*)-H?(\d+)$/i.exec(r);
+      const legacy = h ? this.findByHubKey(`${h[1]}-${h[2]}`) : undefined;
+      i = own != null && legacy?.id === own ? legacy : shown ?? legacy;
     }
     if (!i) throw new WorkError(`工作项 ${ref} 不存在`, 404);
     return i;
@@ -581,7 +609,7 @@ export class Work {
     const deps = (i.dependsOn ?? []).map((id) => this.getIssue(id)).filter((d): d is Issue => !!d)
       .map((d) => ({ key: this.key(d), title: d.title, status: d.status, met: this.depMet(d) }));
     return {
-      ...i, key: this.key(i), projectName: p?.name ?? "", projectKey: p?.key ?? "",
+      ...i, key: this.key(i), hubKey: this.hubKey(i), projectName: p?.name ?? "", projectKey: p?.key ?? "",
       deps, waitingDeps: deps.some((d) => !d.met),
       live: this.liveOf(i, runs, deps),
       /** 正在进行时：此刻具体在做的那一步（会随运行刷新） */
@@ -1099,7 +1127,7 @@ export class Work {
     const p = this.proj(i.projectId);
     if (!p?.repo) return;
     const key = this.key(i);
-    void this.workspace.remove(p, key).then((done) => {
+    void this.workspace.remove(p, this.hubKey(i)).then((done) => {
       if (done && this.getIssue(i.id)) this.addComment(i.id, "system", "system", `🧹 已回收工作目录（${why}）`);
     }).catch((e) => this.syncLog(p.id, "warn", `回收 ${key} 的工作目录失败：${e.message}`));
   }
@@ -1107,7 +1135,7 @@ export class Work {
   async diskUsage() {
     const rows: { id: string; name: string; key: string; total: number; reclaimable: number; items: { key: string; bytes: number; mtime: string | null; status: string | null; reclaimable: boolean }[] }[] = [];
     for (const p of this.projectsRaw().filter((x) => x.repo)) {
-      const issues = new Map(this.issues().filter((i) => i.projectId === p.id).map((i) => [this.key(i), i]));
+      const issues = new Map(this.issues().filter((i) => i.projectId === p.id).map((i) => [this.hubKey(i), i]));
       const items = (await this.workspace.usage(p)).map((u) => {
         const i = issues.get(u.key);
         const done = !i || ["done", "canceled"].includes(i.status);
@@ -1142,7 +1170,7 @@ export class Work {
   async sweepWorkspaces(): Promise<number> {
     let n = 0;
     for (const p of this.projectsRaw().filter((x) => x.repo)) {
-      const byKey = new Map(this.issues().filter((i) => i.projectId === p.id).map((i) => [this.key(i), i]));
+      const byKey = new Map(this.issues().filter((i) => i.projectId === p.id).map((i) => [this.hubKey(i), i]));
       for (const key of this.workspace.keys(p)) {
         const i = byKey.get(key);
         const live = i && !["done", "canceled"].includes(i.status);
@@ -1839,7 +1867,7 @@ export class Work {
     const r = this.activeRun(i.id);
     if (r) this.runtime.cancel(r.id);
     const p = this.proj(i.projectId);
-    if (p?.repo) void this.workspace.remove(p, this.key(i)).catch(() => {});
+    if (p?.repo) void this.workspace.remove(p, this.hubKey(i)).catch(() => {});
     this.store.docDelete("issues", i.id);
     this.invalidate();
     for (const x of this.issues().filter((x) => x.parentId === i.id)) { x.parentId = null; this.save(x); }
@@ -2027,7 +2055,7 @@ export class Work {
    */
   private liveOf(i: Issue, runs: Task[], deps: { key: string; met: boolean }[]): { text: string; tone: "run" | "wait" | "need" | "fail"; title?: string } | null {
     const active = runs.filter((r) => !TERMINAL.has(r.status));
-    const qa = this.qa?.runsFor(this.key(i)).find((r) => r.status === "queued" || r.status === "running");
+    const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "queued" || r.status === "running");
     if (active.length) {
       const queued = active.every((r) => r.status === "pending");
       if (queued) return { text: "排队中", tone: "wait", title: "并发已满，按优先级等待" };
@@ -2065,7 +2093,7 @@ export class Work {
    */
   private liveDetail(i: Issue, runs: Task[]): { who: string; action: string; since: string; step?: string } | null {
     const root = runs.find((r) => !TERMINAL.has(r.status));
-    const qa = this.qa?.runsFor(this.key(i)).find((r) => r.status === "running") as
+    const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "running") as
       { cases: { id: string; title: string; status: string | null; steps: { desc: string; cmd: string; at?: string }[] }[]; startedAt?: string } | undefined;
     if (!root && qa) {
       const n = qa.cases.findIndex((c) => c.status === "running");
@@ -2102,7 +2130,7 @@ export class Work {
   /** 工作目录里有提交但没登记交付（兜底登记之前），这类不能当「没代码」放行 */
   private hasUnregisteredCode(d: Issue): boolean {
     const p = this.proj(d.projectId);
-    return !!p?.repo && !!d.assignee && this.workspace.enabledFor(p, this.store.getAgent(d.assignee)) && existsSync(this.workspace.dir(p, this.key(d)));
+    return !!p?.repo && !!d.assignee && this.workspace.enabledFor(p, this.store.getAgent(d.assignee)) && existsSync(this.workspace.dir(p, this.hubKey(d)));
   }
   /** 还没满足的依赖（被删掉的依赖忽略） */
   private depsPending(i: Issue): Issue[] {
@@ -2215,7 +2243,7 @@ export class Work {
       this.preparing.add(i.id);
       this.emit("issue");
       try {
-        await this.workspace.prepare(this.proj(i.projectId)!, this.key(i));
+        await this.workspace.prepare(this.proj(i.projectId)!, this.hubKey(i));
       } catch (e) {
         const cur = this.getIssue(i.id)!;
         const act = cur.phases.findLast((r) => r.result === "active");
@@ -2467,6 +2495,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       if (cur.pr) { cur.pr.checks = res.passed ? "passing" : "failing"; cur.pr.tests = res.note.match(/\d+\/\d+/)?.[0] ?? null; }
       if (res.passed) {
         this.save(cur);
+        void this.postTestReport(issueId, t.qaRun!, "测试验收通过");
         // 前端工作项：功能验收过了，再让视觉评审看一眼成品（截图）；要改就带着具体改法回到执行阶段
         const fix = await this.runtime.waiting(task.id, () => this.visualReview(cur.id, t.qaRun!, task.id).catch(() => null));
         const c2 = this.getIssue(issueId)!;
@@ -2519,8 +2548,17 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const rec = i.phases.findLast((r) => r.result === "active");
     if (!rec || !i.phase) throw new WorkError("当前没有进行中的阶段");
     // Hub 重启时智能体正挂在 report_phase(do) 上等测试：桥重连后会重发这次汇报，接着等原来那次测试，不重新排
-    if (input.phase === "do" && rec.phase === "test" && rec.qaRun && (this.qa?.run?.(rec.qaRun)?.status ?? "cancelled") !== "cancelled") {
-      return this.awaitTest(task, i.id, rec.qaRun, "", this.key(i), signal);
+    if (input.phase === "do" && rec.phase === "test") {
+      if (rec.qaRun && (this.qa?.run?.(rec.qaRun)?.status ?? "cancelled") !== "cancelled") return this.awaitTest(task, i.id, rec.qaRun, "", this.key(i), signal);
+      // 还没排上验收就被打断了（重启时正在跑验收前的本地验证）：没有可以接着等的验收。
+      // 不能拒绝这次汇报——测试阶段是 Hub 的事，智能体完成不了，会一直卡在「测试中」、测试板块里却没有它。
+      // 作废这次测试，按刚交付重新走一遍（本地验证 → 排验收）
+      rec.result = "cancelled";
+      rec.endedAt = now();
+      rec.note = "验收前被中断（服务重启等），重新开始测试";
+      this.enterPhase(i, "do");
+      this.save(i);
+      return this.reportPhase(task, input, signal);
     }
     if (input.phase !== rec.phase) throw new WorkError(`当前阶段是「${PHASE_LABEL[rec.phase]}」，请先完成它再汇报（phase="${rec.phase}"）`);
     if (input.result === "fail" && rec.phase !== "review") throw new WorkError("只有评审阶段可以报告不通过；其他阶段请完成后再汇报");
@@ -2561,7 +2599,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (rec.phase === "do" && i.ciFixSha) {
       // 交回修 CI 后汇报完成：代码必须比失败的那个提交新，否则就是没修
       const p = this.proj(i.projectId);
-      const head = p ? await this.workspace.head(p, this.key(i)) : null;
+      const head = p ? await this.workspace.head(p, this.hubKey(i)) : null;
       // 那次失败已经不算数时不拦：项目改成了本地验证、或那次其实是 GitHub 没启动 job（账户原因）。
       // 退回过 2 次还是同一个提交，也放行：交付后门禁会重新验证，真失败照样交回修复（有次数上限），不在这里来回打转
       const stale = !!p && ((deliveryOf(p).ci === "local" && !!deliveryOf(p).testCmd && i.pr?.ci?.source !== "local") || !!i.pr?.ci?.infra);
@@ -2664,7 +2702,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const p = this.proj(i.projectId)!;
     const agent = this.store.getAgent(task.agent);
     if (this.workspace.enabledFor(p, agent)) {
-      const res = await this.workspace.commitAndPush(p, this.key(i), `${this.key(i)}: ${i.title}`);
+      const res = await this.workspace.commitAndPush(p, this.hubKey(i), `${this.key(i)}: ${i.title}`);
       if (!res) return null;
       if ("conflict" in res && res.conflict) return { conflict: res.conflict };
       const dv = deliveryOf(p);
@@ -2689,7 +2727,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       const add = 20 + Math.floor(Math.random() * 180);
       p.simGhNext = (p.simGhNext ?? 100) + 1;
       this.saveProj(p);
-      i.pr = { number: p.simGhNext, branch: `agent/${this.key(i).toLowerCase()}`, state: "open", checks: "pending", tests: null, additions: add, deletions: Math.floor(add / 5), files: 1 + Math.floor(Math.random() * 6), simulated: true };
+      i.pr = { number: p.simGhNext, branch: `agent/${this.hubKey(i).toLowerCase()}`, state: "open", checks: "pending", tests: null, additions: add, deletions: Math.floor(add / 5), files: 1 + Math.floor(Math.random() * 6), simulated: true };
       this.save(i);
       this.addComment(i.id, "system", "system", `↗ 已提交 PR #${i.pr.number}（${i.pr.branch}），+${i.pr.additions} −${i.pr.deletions}，${i.pr.files} 个文件`);
       return `已提交 PR #${i.pr.number}。`;
@@ -2806,7 +2844,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     }
     const L = lead ?? defaultLead("on_demand");
     const p = this.proj(i.projectId)!;
-    const lastQa = this.qa?.runsFor(key).find((r) => r.status === "passed");
+    const lastQa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "passed");
     if (L.duties.testing && lastQa) lines.push(`🧪 测试：验收 ${lastQa.cases.length}/${lastQa.cases.length} 通过（见测试板块）。`);
     const ci = i.pr?.ci;
     if (ci?.state === "passing") lines.push("✅ CI：全部通过。");
@@ -2964,7 +3002,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const dv = p ? deliveryOf(p) : null;
     const cmd = dv?.testCmd?.trim();
     if (!p?.repo || !cmd || dv?.precheck === false || this.simulate) return null;
-    const dir = this.workspace.dir(p, this.key(i));
+    const dir = this.workspace.dir(p, this.hubKey(i));
     if (!existsSync(dir)) return null;
     const key = this.key(i);
     const head = await this.workspace.runIn(dir, "git rev-parse HEAD", 30_000);
@@ -2972,7 +3010,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     this.addComment(i.id, "system", "system", `🧪 验收前先跑本地验证：\`${cmd}\``);
     this.emit("issue");
     const t0 = Date.now();
-    const r = await this.workspace.runIn(dir, cmd, 30 * 60_000, { HUB_ISSUE_KEY: key, HUB_ISSUE_SLUG: key.toLowerCase().replace(/[^a-z0-9]+/g, "_"), CI: "true" });
+    const r = await this.workspace.runIn(dir, cmd, 30 * 60_000, { HUB_ISSUE_KEY: this.hubKey(i), HUB_ISSUE_SLUG: this.hubKey(i).toLowerCase().replace(/[^a-z0-9]+/g, "_"), CI: "true" });
     const secs = Math.round((Date.now() - t0) / 1000);
     const log = r.ok ? "" : failureExcerpt(r.output).slice(-6000);
     const cur = this.getIssue(i.id)!;
@@ -2987,7 +3025,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   private async localCi(i: Issue, why: string): Promise<CiStatus> {
     const p = this.proj(i.projectId)!;
     const cmd = deliveryOf(p).testCmd!.trim();
-    const dir = p.repo ? this.workspace.dir(p, this.key(i)) : "";
+    const dir = p.repo ? this.workspace.dir(p, this.hubKey(i)) : "";
     const fail = (error: string): CiStatus => ({ state: "unknown", sha: "", failed: [], pending: [], checkedAt: now(), error, source: "local" });
     if (!dir || !existsSync(dir)) return this.setCi(i, fail("本地验证找不到这个工作项的工作目录"));
     this.waitingCi.add(i.id);
@@ -3006,7 +3044,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       const t0 = Date.now();
       const key = this.key(i);
       // 和预览一样传工作项标识：项目可以据此隔离测试库，几张单同时验证互不干扰
-      const r = await this.workspace.runIn(dir, cmd, 30 * 60_000, { HUB_ISSUE_KEY: key, HUB_ISSUE_SLUG: key.toLowerCase().replace(/[^a-z0-9]+/g, "_"), CI: "true" });
+      const r = await this.workspace.runIn(dir, cmd, 30 * 60_000, { HUB_ISSUE_KEY: this.hubKey(i), HUB_ISSUE_SLUG: this.hubKey(i).toLowerCase().replace(/[^a-z0-9]+/g, "_"), CI: "true" });
       const secs = Math.round((Date.now() - t0) / 1000);
       const st: CiStatus = r.ok
         ? { state: "passing", sha, failed: [], pending: [], checkedAt: now(), source: "local" }
@@ -3140,7 +3178,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       return "skip";
     }
     const key = this.key(i);
-    const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, key) : null;
+    const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
     this.addComment(i.id, "system", "system", `🔍 ${why}。按设置交给 ${R.agent} 对整个 PR 做资深评审（第 ${(i.seniorReviews ?? 0) + 1} 次），通过后自动合并`);
     this.emit("issue");
     const input = [
@@ -3198,7 +3236,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       return null;
     }
     const p = this.proj(i.projectId);
-    const dir = p && this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.key(i)) : null;
+    const dir = p && this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
     this.addComment(i.id, "system", "system", `🎨 页面验收通过，交给 ${V.agent} 看成品（${shots.length} 张截图，第 ${(i.visualFixes ?? 0) + 1} 次视觉评审）`, runId);
     this.emit("issue");
     const input = [
@@ -3279,7 +3317,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (i.pr.local === "branch") throw new WorkError(`交付方式是「只推分支」，Hub 不负责合并：请在 GitHub 上处理分支 ${i.pr.branch}`);
     if (i.pr.local === "local") {
       const dv = deliveryOf(p);
-      const out = await this.workspace.mergeLocal(p, this.key(i), dv.localPath, baseOf(p), `${this.key(i)}: ${i.title}`);
+      const out = await this.workspace.mergeLocal(p, this.hubKey(i), dv.localPath, baseOf(p), `${this.key(i)}: ${i.title}`);
       this.addComment(i.id, "system", "system", `↘ 已合并到本地 ${dv.localPath}（${baseOf(p)}）${out.commit ? `，提交 ${out.commit.slice(0, 9)}` : ""}`);
       postMerge = true;
       if (dv.afterMerge.trim()) {
@@ -3305,6 +3343,47 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
    * 共用一个测试环境，多张单排队一个一个来（见 QA 的冲突规则）。
    * 通过：停在待审核，等人看截图后提测；不通过：退回开发智能体在原分支上修，修好后再合一次、再验一次。
    */
+  /**
+   * 验收通过后，把测试结果和截图回填到来源 issue（Linear / GitHub），和交付评论用同一个开关（postDeliverable）。
+   * 提测的人在 Linear 上就能看到验了什么、截图长什么样，不用回 Hub 找。
+   * Linear 的截图先上传再嵌进评论；GitHub 的接口不支持给评论传图，只写结果并说明截图在哪。
+   */
+  private async postTestReport(issueId: number, runId: string, label: string) {
+    const i = this.getIssue(issueId);
+    const p = i && this.proj(i.projectId);
+    const r = this.qa?.run?.(runId);
+    if (!i || !p || !r?.cases?.length) return;
+    const toLinear = !!i.linear && !!p.linear?.postDeliverable && this.canPushLinear(p) && this.linear.available();
+    const toGithub = !!i.github && !!p.sync.postDeliverable && this.canPush(p) && this.github.available();
+    if (!toLinear && !toGithub) return;
+    const MARK: Record<string, string> = { passed: "✅", failed: "❌", unverified: "◌", skipped: "⏭" };
+    const ok = r.cases.filter((c) => c.status === "passed").length;
+    const head = [`**🧪 ${label}：${ok}/${r.cases.length} 条用例通过**`, "", ...r.cases.map((c) => `- ${MARK[c.status ?? ""] ?? "·"} ${c.title}${c.note ? `：${c.note.replace(/\s+/g, " ").slice(0, 300)}` : ""}`)];
+    // 每条用例的截图（去重，最多 12 张，免得评论太长）
+    const shots = [...new Map(r.cases.flatMap((c) => c.steps.filter((st) => st.shot).map((st) => [st.shot!, c.title] as const))).entries()].slice(0, 12);
+    const done: string[] = [];
+    if (toLinear) {
+      const imgs: string[] = [];
+      let failed = 0;
+      for (const [file, title] of shots) {
+        const path = this.shotDir ? join(this.shotDir, file) : "";
+        if (!path || !existsSync(path)) { failed++; continue; }
+        const ext = file.split(".").pop()?.toLowerCase();
+        const type = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "webp" ? "image/webp" : "image/png";
+        const url = await this.linear.upload(file.split("/").pop()!, type, readFileSync(path)).catch(() => null);
+        if (url) imgs.push(`**${title}**\n\n![${title}](${url})`); else failed++;
+      }
+      const body = [...head, ...(imgs.length ? ["", "**截图**", "", ...imgs] : []), ...(failed ? ["", `（另有 ${failed} 张截图没传上来，在 Agent Hub「测试」里 ${runId} 的记录中）`] : [])].join("\n");
+      await this.linear.comment(i.linear!.id, body).then(() => done.push(`Linear ${i.linear!.identifier}`))
+        .catch((e) => this.addComment(i.id, "system", "system", `⚠ 测试结果没能回填到 Linear：${(e as Error).message}`));
+    }
+    if (toGithub) {
+      const body = [...head, ...(shots.length ? ["", `截图 ${shots.length} 张，在 Agent Hub「测试」里 ${runId} 的记录中（GitHub 接口不支持给评论上传图片）。`] : [])].join("\n");
+      await this.github.comment(p.repo!.fullName, i.github!.number, body).then(() => done.push(`GitHub #${i.github!.number}`))
+        .catch((e) => this.addComment(i.id, "system", "system", `⚠ 测试结果没能回填到 GitHub：${(e as Error).message}`));
+    }
+    if (done.length) this.addComment(i.id, "system", "system", `↗ 测试结果${shots.length ? "和截图" : ""}已回填到 ${done.join("、")}`);
+  }
   postMergeQa(id: number) {
     const i = this.getIssue(id);
     if (!i || !this.qa) return;
@@ -3318,6 +3397,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       if (res.passed) {
         cur.pageQaRetries = 0;
         this.save(cur);
+        void this.postTestReport(cur.id, runId, "页面验收通过（已合并本地 dev）");
         this.addComment(cur.id, "system", "system", `✓ 页面验收通过：${res.note}。截图在「测试」里这次验收的记录中。等人工提测：提测通过在 Linear 上改为 Done 即完成；不通过在 Linear 上打回并写明问题，会自动退回修复`);
         this.notify.push("review", `${key} 已合并本地 dev，页面验收通过，可以提测`, cur.title, key);
         void this.linearHandoff(cur.id, "deliver");
@@ -3665,6 +3745,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   }
   private registerTools() {
     const ref = { type: "string", description: "工作项编号，如 HUB-12" };
+    /** 这次运行负责的工作项（子任务沿任务树找根）：它对话里的旧编号要优先认成自己这张单 */
+    const ownOf = (task: Task) => (task.parentId ? this.store.getTask(task.rootId) ?? task : task).issueId ?? null;
     const fmt = (i: Issue) => `${this.key(i)} [${STATUS_LABEL[i.status]}] P:${PRIORITY_LABEL[i.priority]} ${i.assignee ?? "未指派"} — ${i.title}`;
     const wrap = <T>(schema: z.ZodType<T>, fn: (input: T, task: Task, agent: string, signal: AbortSignal) => Promise<string> | string) =>
       async (raw: unknown, ctx: { task: Task; agent: { name: string }; signal: AbortSignal }) => {
@@ -3700,8 +3782,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       name: "get_issue",
       description: "查看工作项详情：描述、讨论记录、阶段结论。",
       input_schema: { type: "object", properties: { issue: ref }, required: ["issue"], additionalProperties: false },
-    }, wrap(z.object({ issue: z.string() }), ({ issue }) => {
-      const i = this.find(issue);
+    }, wrap(z.object({ issue: z.string() }), ({ issue }, task) => {
+      const i = this.find(issue, ownOf(task));
       return [fmt(i), `描述：\n${i.description || "（无）"}`, `阶段：\n${i.phases.map((r) => `第${r.cycle}轮 ${PHASE_LABEL[r.phase]}：${r.result} ${r.note}`).join("\n") || "（无）"}`,
         `讨论：\n${this.comments(i.id).filter((c) => c.kind !== "system").slice(-10).map((c) => `[${c.author}] ${c.body.slice(0, 800)}`).join("\n\n") || "（无）"}`].join("\n\n");
     }));
@@ -3720,12 +3802,12 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       name: "update_issue",
       description: "更新工作项的标题、描述、状态（最多到 in_review）、负责人、优先级或标签。发现自己建的单重复或已不需要、且还没开工时，可以设为 canceled 并在 reason 里写明原因（负责人可以取消本项目任何一张没开工的单）。",
       input_schema: { type: "object", properties: { issue: ref, title: { type: "string" }, description: { type: "string" }, status: { type: "string", enum: ["backlog", "todo", "in_progress", "in_review", "canceled"] }, reason: { type: "string", description: "设为 canceled 时必填：为什么取消，比如「与 S2T-52 重复」" }, assignee: { type: "string" }, priority: { type: "integer" }, labels: { type: "array", items: { type: "string" } }, depends_on: { type: "array", items: { type: "string" }, description: "依赖的工作项编号；传空数组表示移除全部依赖" } }, required: ["issue"], additionalProperties: false },
-    }, wrap(z.object({ issue: z.string(), title: z.string().optional(), description: z.string().optional(), status: z.string().optional(), reason: z.string().optional(), assignee: z.string().optional(), priority: z.number().int().optional(), labels: z.array(z.string()).optional(), depends_on: z.array(z.string()).optional() }), async ({ issue, depends_on, ...patch }, _t, agent) => `已更新 ${(await this.update(issue, { ...patch, ...(depends_on ? { dependsOn: depends_on } : {}) }, agent)).key}`));
+    }, wrap(z.object({ issue: z.string(), title: z.string().optional(), description: z.string().optional(), status: z.string().optional(), reason: z.string().optional(), assignee: z.string().optional(), priority: z.number().int().optional(), labels: z.array(z.string()).optional(), depends_on: z.array(z.string()).optional() }), async ({ issue, depends_on, ...patch }, task, agent) => `已更新 ${(await this.update(this.find(issue, ownOf(task)).id, { ...patch, ...(depends_on ? { dependsOn: depends_on } : {}) }, agent)).key}`));
     this.runtime.addTool({
       name: "comment_issue",
       description: "在工作项下发表评论，用于记录进展、提问或交接。",
       input_schema: { type: "object", properties: { issue: ref, body: { type: "string" } }, required: ["issue", "body"], additionalProperties: false },
-    }, wrap(z.object({ issue: z.string(), body: z.string().min(1) }), ({ issue, body }, _t, agent) => { this.comment(issue, body, agent); return "已评论"; }));
+    }, wrap(z.object({ issue: z.string(), body: z.string().min(1) }), ({ issue, body }, task, agent) => { this.comment(this.find(issue, ownOf(task)).id, body, agent); return "已评论"; }));
   }
 }
 

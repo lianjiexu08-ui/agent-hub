@@ -17,7 +17,7 @@ import type { Previews } from "./preview.ts";
 interface Step { desc: string; cmd: string; status: "passed" | "failed" | "skipped" | null; ms?: number; error?: string | null; found?: string; at?: string; locate?: boolean; assert?: boolean; /** 截图文件名（在截图目录下），作为这一步的证据 */ shot?: string }
 interface Case { id: string; criterion: number | null; kind: "browser" | "unit" | "check" | "health"; title: string; mutates: string[]; status: "passed" | "failed" | "running" | "skipped" | "unverified" | null; steps: Step[]; note?: string }
 export interface QARun {
-  id: string; issueKey: string; title: string; projectId: string; pr: number | null; hotfix: boolean; priority: number;
+  id: string; /** Hub 内部编号（工作目录、预览隔离、反查工作项都按它） */ issueKey: string; /** 给人和智能体看的编号（来源系统的） */ displayKey?: string; title: string; projectId: string; pr: number | null; hotfix: boolean; priority: number;
   status: "queued" | "running" | "passed" | "failed" | "cancelled"; trigger: string; browser: string | null; env: string; account: string | null;
   mutates: string[]; cases: Case[]; queuedAt: string; others?: string[]; startedAt?: string; endedAt?: string; wait: string | null; cursor: { c: number; s: number } | null;
   simulated: boolean; taskId?: string; failAt?: number; boosted?: boolean;
@@ -28,7 +28,7 @@ export interface QARun {
 }
 /** 一次验收的结论。onlyUnverified = 没有一条是「验过不符合预期」，只是有几条没验完 */
 export interface QAResult { passed: boolean; note: string; cases: number; onlyUnverified: boolean; unverified: string[] }
-type IssueLike = { key: string; title: string; description: string; labels: string[]; projectId: string; pr: { number: number } | null; priority: number; quality: { criteria: string[] } };
+type IssueLike = { key: string; /** Hub 内部编号：验收记录、工作目录、本机隔离都按它 */ hubKey?: string; title: string; description: string; labels: string[]; projectId: string; pr: { number: number } | null; priority: number; quality: { criteria: string[] } };
 
 const WEB = /页面|首页|导航|按钮|登录|博客|表单|移动端|样式|展示|定价|seo|前端|UI/i;
 const now = () => new Date().toISOString();
@@ -151,7 +151,7 @@ export class QA implements QAPort {
 
   enqueue(i: IssueLike, trigger: string, opts: { web?: boolean; others?: string[] } = {}): string {
     const cases = this.buildCases(i, opts.web);
-    const r: QARun = { web: opts.web, ...(opts.others?.length ? { others: opts.others } : {}), id: "qr_" + this.store.nextSeq("qa"), issueKey: i.key, title: i.title, projectId: i.projectId, pr: i.pr?.number ?? null, hotfix: i.labels.includes("hotfix"), priority: i.priority ?? 0, status: "queued", trigger, browser: null, env: "", account: null, mutates: [...new Set(cases.flatMap((c) => c.mutates))], cases, queuedAt: now(), wait: "等待调度", cursor: null, simulated: this.simulate };
+    const r: QARun = { web: opts.web, ...(opts.others?.length ? { others: opts.others } : {}), id: "qr_" + this.store.nextSeq("qa"), issueKey: i.hubKey ?? i.key, displayKey: i.key, title: i.title, projectId: i.projectId, pr: i.pr?.number ?? null, hotfix: i.labels.includes("hotfix"), priority: i.priority ?? 0, status: "queued", trigger, browser: null, env: "", account: null, mutates: [...new Set(cases.flatMap((c) => c.mutates))], cases, queuedAt: now(), wait: "等待调度", cursor: null, simulated: this.simulate };
     r.env = this.envFor(r);
     this.save(r);
     this.emit();
@@ -322,7 +322,7 @@ export class QA implements QAPort {
     this.emit();
   }
   private taskInput(r: QARun) {
-    const parts = [`请对工作项 ${r.issueKey}「${r.title}」做验收测试。`];
+    const parts = [`请对工作项 ${r.displayKey ?? r.issueKey}「${r.title}」做验收测试。`];
     if (r.previewUrl) parts.push(`测试环境：${r.previewUrl}（这个工作项分支的本地预览，Hub 刚刚启动，后端为假模型，数据库独立）`);
     else if (r.env && r.env !== "CI" && r.env !== "preview") parts.push(`测试环境：${r.env}`);
     if (r.account) parts.push(`测试账号：${r.account}`);

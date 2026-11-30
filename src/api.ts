@@ -78,7 +78,7 @@ export function buildApi(s: Services) {
     }
     return v;
   };
-  const issueOfRun = (id: string) => { const r = qa.run(id); if (!r) throw new Error("验收不存在"); return work.view(work.find(r.issueKey)); };
+  const issueOfRun = (id: string) => { const r = qa.run(id); if (!r) throw new Error("验收不存在"); const i = work.findByHubKey(r.issueKey); if (!i) throw new Error(`工作项 ${r.displayKey ?? r.issueKey} 不存在`); return work.view(i); };
 
   const methods: Record<string, (...args: any[]) => unknown> = {
     "work.detail": (ref) => work.detail(ref),

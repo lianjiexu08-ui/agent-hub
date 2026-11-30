@@ -216,6 +216,24 @@ export class Linear {
     return (d.issue?.comments.nodes ?? []).map((c) => ({ body: c.body, user: c.user?.name ?? "?", createdAt: c.createdAt })).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
+  /**
+   * 上传文件（截图等）到 Linear，返回可以嵌进评论 Markdown 的地址。
+   * 两步：fileUpload 拿到签名的上传地址，再把内容 PUT 上去（要带上它给的请求头）。
+   */
+  async upload(filename: string, contentType: string, data: Uint8Array): Promise<string> {
+    const d = await this.gql<{ fileUpload: { success: boolean; uploadFile: { uploadUrl: string; assetUrl: string; headers: { key: string; value: string }[] } | null } }>(
+      `mutation FileUpload($contentType: String!, $filename: String!, $size: Int!) { fileUpload(contentType: $contentType, filename: $filename, size: $size) { success uploadFile { uploadUrl assetUrl headers { key value } } } }`,
+      { contentType, filename, size: data.byteLength },
+    );
+    const f = d.fileUpload.uploadFile;
+    if (!d.fileUpload.success || !f) throw new Error("Linear 上传失败：没有拿到上传地址");
+    const headers: Record<string, string> = { "content-type": contentType, "cache-control": "public, max-age=31536000" };
+    for (const h of f.headers ?? []) headers[h.key] = h.value;
+    const res = await fetch(f.uploadUrl, { method: "PUT", headers, body: new Blob([data as Uint8Array<ArrayBuffer>]), signal: AbortSignal.timeout(60_000) });
+    if (!res.ok) throw new Error(`Linear 上传失败：HTTP ${res.status}`);
+    return f.assetUrl;
+  }
+
   async comment(issueId: string, body: string): Promise<void> {
     const d = await this.gql<{ commentCreate: { success: boolean } }>(
       `mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`,

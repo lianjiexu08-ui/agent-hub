@@ -628,7 +628,7 @@ const assigneeOptions = () => [["", "未指派"], ...agentNames().map((n) => [n,
 function toast(msg, kind = "", opts = {}) {
   const text = String(msg ?? "");
   const known = (k) => !!(S.issues ?? []).some((i) => i.key === k);
-  const key = opts.key ?? (text.match(/\b[A-Z][A-Z0-9]{1,5}-\d+\b/g) ?? []).find(known) ?? null;
+  const key = opts.key ?? (text.match(/\b[A-Z][A-Z0-9]{1,5}-H?\d+\b/g) ?? []).find(known) ?? null;
   const el = h("div", { class: "toast " + kind + (key ? " link" : ""), role: key ? "button" : null, tabindex: key ? "0" : null, title: key ? `点击打开 ${key}` : null,
     onclick: key ? () => { el.remove(); openIssue(key); } : null,
     onkeydown: key ? (e) => { if (e.key === "Enter") { el.remove(); openIssue(key); } } : null },
@@ -838,7 +838,11 @@ function issueCard(i) {
 }
 
 // ---------- 详情抽屉 ----------
+/** 验收记录对应工作项的显示编号（记录里存的是 Hub 内部编号） */
+function qaShownKey(r) { return (S.issues ?? []).find((i) => (i.hubKey ?? i.key) === r.issueKey)?.key ?? r.displayKey ?? r.issueKey; }
 async function openIssue(k) {
+  // 旧链接 / 旧留言里的 Hub 编号：换成现在显示的编号（以来源系统为准）
+  if (!(S.issues ?? []).some((i) => i.key === k)) k = (S.issues ?? []).find((i) => i.hubKey === k)?.key ?? k;
   if (ui.openKey !== k) { ui.feedbackOpen = false; ui.draft = ""; ui.feedbackDraft = ""; }
   if (ui.openKey !== k) drawerSig = "";
   ui.openKey = k;
@@ -3450,7 +3454,8 @@ const qa = {
   settings: () => S.qa.settings,
   runs: (pid) => S.qa.runs.filter((r) => !pid || r.projectId === pid),
   run: (id) => S.qa.runs.find((r) => r.id === id),
-  runsFor: (key) => S.qa.runs.filter((r) => r.issueKey === key).slice().reverse(),
+  // 验收记录按 Hub 内部编号（hubKey）存；调用方传的是显示编号，先换算
+  runsFor: (key) => { const hk = (S.issues ?? []).find((i) => i.key === key)?.hubKey ?? key; return S.qa.runs.filter((r) => r.issueKey === hk).slice().reverse(); },
   enqueue: (issue) => act("qa.enqueue", issue.key),
   rerun: (id) => act("qa.rerun", id),
   cancel: (id) => act("qa.cancel", id),
@@ -3510,7 +3515,7 @@ async function renderTesting() {
 
 const ISSUE_STAGE = { in_review: ["已进入评审", "s-review"], done: ["已交付", "s-completed"], canceled: ["已取消", "s-cancelled"], in_progress: ["执行中", "s-running"], todo: ["回到待办", "s-pending"], backlog: ["待规划", "s-pending"] };
 function runCard(r) {
-  const issue = (S.issues ?? []).find((i) => i.key === r.issueKey);
+  const issue = (S.issues ?? []).find((i) => (i.hubKey ?? i.key) === r.issueKey);
   const stage = issue ? ISSUE_STAGE[issue.status] : null;
   // 验收完成后标出工作项去了哪个阶段，避免看起来还卡在测试
   const stageTag = r.status === "passed" && stage ? h("span", { class: "badge " + stage[1], title: `工作项当前：${stage[0]}` }, stage[0]) : null;
@@ -3518,7 +3523,7 @@ function runCard(r) {
   const curStep = cur?.steps[r.cursor.s];
   const last = r.status === "running" ? [...r.cases].reverse().flatMap((c) => [...c.steps].reverse().map((s) => [c, s])).find(([, s]) => s.status) : null;
   return h("div", { class: "icard qcard" + (r.status === "running" ? " running" : ""), onclick: () => openRun(r.id) },
-    h("div", { class: "icard-top" }, pbadge({ key: issuesApi.project(r.projectId)?.key }), h("span", { class: "ikey" }, r.issueKey),
+    h("div", { class: "icard-top" }, pbadge({ key: issuesApi.project(r.projectId)?.key }), h("span", { class: "ikey" }, qaShownKey(r)),
       r.priority >= 1 ? prio(r.priority) : null, r.hotfix ? h("span", { class: "label hot" }, "⚡ HOTFIX") : null, stageTag, h("span", { style: "margin-left:auto" }, runBadge2(r.status))),
     h("div", { class: "ititle" }, r.title),
     h("div", { class: "imeta" },
@@ -3566,7 +3571,7 @@ function envStrip(running) {
   const row = (r) => {
     const c = r.cursor && r.cases[r.cursor.c];
     return h("tr", { style: "cursor:pointer", onclick: () => openRun(r.id) },
-      h("td", {}, h("span", { class: "ikey" }, r.issueKey), " ", h("span", { class: "muted" }, r.title.slice(0, 40))),
+      h("td", {}, h("span", { class: "ikey" }, qaShownKey(r)), " ", h("span", { class: "muted" }, r.title.slice(0, 40))),
       h("td", {}, r.previewError ? h("span", { class: "err-text", title: r.previewError }, "预览没有启动成功：", r.previewError.slice(0, 80)) : envLink(r)),
       h("td", { class: "muted" }, r.browser ? (r.browser === "local" ? "远程 Chrome" : `浏览器 ${r.browser}`) : "—"),
       h("td", { class: "muted" }, c ? `用例 ${r.cursor.c + 1}/${r.cases.length}：${c.title.slice(0, 36)}` : "准备中"),
@@ -3612,10 +3617,10 @@ function historyTable(done) {
   const n = tq.histN ?? 15;
   const rows = done.slice(0, n).map((r) => {
     const bad = r.cases.filter((c) => c.status === "failed");
-    const issue = (S.issues ?? []).find((i) => i.key === r.issueKey);
+    const issue = (S.issues ?? []).find((i) => (i.hubKey ?? i.key) === r.issueKey);
     const stage = r.status === "passed" && issue ? ISSUE_STAGE[issue.status] : null;
     return h("tr", { style: "cursor:pointer", onclick: () => openRun(r.id) },
-      h("td", {}, h("span", { class: "ikey" }, r.issueKey), " ", h("span", {}, r.title.slice(0, 36)), r.hotfix ? h("span", { class: "label hot", style: "margin-left:6px" }, "⚡") : null),
+      h("td", {}, h("span", { class: "ikey" }, qaShownKey(r)), " ", h("span", {}, r.title.slice(0, 36)), r.hotfix ? h("span", { class: "label hot", style: "margin-left:6px" }, "⚡") : null),
       h("td", {}, runBadge2(r.status), stage ? h("span", { class: "badge " + stage[1], style: "margin-left:4px", title: `工作项当前：${stage[0]}` }, stage[0]) : null),
       h("td", { class: r.status === "passed" ? "ok-text" : r.status === "failed" ? "err-text" : "muted" }, caseCount(r)),
       h("td", { style: "max-width:260px" }, bad.length ? h("div", { class: "err-text", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: bad.map((c) => c.title).join("\n") }, bad.map((c) => c.title).join("；")) : h("span", { class: "muted" }, "—")),
@@ -3742,7 +3747,7 @@ function renderRun() {
   const bad = r.cases.filter((c) => c.status === "failed").length;
   const unver = r.cases.filter((c) => c.status === "unverified").length;
   fill($("#qaDrawer"),
-    h("div", { class: "dr-head" }, h("a", { onclick: () => { closeRun(); location.hash = "#issue=" + r.issueKey; } }, r.issueKey), h("span", {}, "/ 验收"), runBadge2(r.status),
+    h("div", { class: "dr-head" }, h("a", { onclick: () => { closeRun(); location.hash = "#issue=" + qaShownKey(r); } }, qaShownKey(r)), h("span", {}, "/ 验收"), runBadge2(r.status),
       h("span", { style: "margin-left:auto" }),
       ["queued", "running"].includes(r.status) ? h("button", { class: "danger", onclick: () => { qa.cancel(r.id); } }, "取消") : h("button", { onclick: () => qa.rerun(r.id).then((nid) => { openRun(nid); toast("已重新加入验收队列"); }).catch(fail) }, "重新运行"),
       h("button", { onclick: closeRun }, "✕")),
