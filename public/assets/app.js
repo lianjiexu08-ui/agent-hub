@@ -782,13 +782,20 @@ async function renderBoard() {
     (!q || `${i.key} ${i.title} ${i.description} ${i.labels.join(" ")}`.toLowerCase().includes(q)) &&
     (!ui.assignee || (ui.assignee === "__none" ? !i.assignee : i.assignee === ui.assignee)));
   const order = (p) => (p === 0 ? 5 : p);
-  const cols = IS.statuses.filter((s) => ui.showCanceled || s.id !== "canceled");
+  // 「验收中」不是一个状态，是从「待审核」里拆出来的一列：开发和测试都走完、已合并进 dev，
+  // 正在做合并后的页面验收（「验收」板块里排队 / 执行中的那些）。状态仍是待审核，Linear 同步不受影响；验收结束就回到「待审核」
+  const accepting = (i) => i.status === "in_review" && qa.runsFor(i.key).some((r) => r.trigger === "post-merge" && (r.status === "queued" || r.status === "running"));
+  const ACCEPT = { id: "accepting", label: "验收中", icon: "◎", virtual: true };
+  const cols = IS.statuses.filter((s) => ui.showCanceled || s.id !== "canceled").flatMap((s) => (s.id === "in_progress" ? [s, ACCEPT] : [s]));
+  const inCol = (i, s) => (s.id === "accepting" ? accepting(i) : s.id === "in_review" ? i.status === "in_review" && !accepting(i) : i.status === s.id);
   fill($("#board"), ...cols.map((s) => {
-    const items = visible.filter((i) => i.status === s.id).sort((a, b) => order(a.priority) - order(b.priority) || b.updatedAt.localeCompare(a.updatedAt));
+    const items = visible.filter((i) => inCol(i, s)).sort((a, b) => order(a.priority) - order(b.priority) || b.updatedAt.localeCompare(a.updatedAt));
     const col = h("div", { class: "bcol", "data-status": s.id },
-      h("div", { class: "bcol-head" }, sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, items.length),
-        h("button", { class: "icon-btn", title: `在「${s.label}」新建`, onclick: () => openCreate({ status: s.id }) }, "+")),
-      h("div", { class: "bcol-body" }, items.length ? items.map(issueCard) : h("div", { class: "bcol-empty" }, q || ui.assignee ? "没有匹配的工作项" : "拖拽卡片到这里")));
+      h("div", { class: "bcol-head" }, s.virtual ? h("span", { class: "sicon", title: "已合并进 dev、正在做页面验收（见「验收」板块）" }, s.icon) : sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, items.length),
+        s.virtual ? null : h("button", { class: "icon-btn", title: `在「${s.label}」新建`, onclick: () => openCreate({ status: s.id }) }, "+")),
+      h("div", { class: "bcol-body" }, items.length ? items.map(issueCard) : h("div", { class: "bcol-empty" }, s.virtual ? "合并进 dev 后做页面验收的工作项会出现在这里" : q || ui.assignee ? "没有匹配的工作项" : "拖拽卡片到这里")));
+    // 「验收中」由验收进度决定，不能手动拖进来
+    if (s.virtual) return col;
     col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("over"); });
     col.addEventListener("dragleave", (e) => { if (!col.contains(e.relatedTarget)) col.classList.remove("over"); });
     col.addEventListener("drop", (e) => {
@@ -1027,11 +1034,23 @@ async function renderDrawer(force = false) {
         }))];
     })() : null,
     prSection(d),
-    (() => { const runs = qa.runsFor(d.key); return runs.length ? [h("div", { class: "section-title" }, `测试 ${runs.length}`),
+    (() => {
+      // 验收：一直显示（没验过也显示，可以手动发起），最上面一行是最近一次的结论
+      const runs = qa.runsFor(d.key);
+      const last = runs[0];
+      const ST = { passed: "✅ 通过", failed: "❌ 未通过", running: "◌ 验收中", queued: "⏳ 排队中", cancelled: "⊘ 已取消" };
+      const busy = runs.some((r) => r.status === "queued" || r.status === "running");
+      return [
+        h("div", { class: "section-title", style: "display:flex;align-items:center;gap:8px" }, `验收 ${runs.length || ""}`.trim(),
+          ["done", "canceled", "backlog"].includes(d.status) || busy ? null
+            : h("button", { class: "ghost", style: "margin-left:auto;font-size:12px", onclick: (e) => { e.stopPropagation(); qa.enqueue(d).then(() => toast("已排队验收", "ok")).catch(fail); } }, "发起验收")),
+        last ? h("div", { class: "muted", style: "font-size:13px;margin:0 0 6px" }, `最近一次：${ST[last.status] ?? last.status} · 用例 ${caseCount(last)}`,
+            last.cases.some((c) => c.steps?.some((st) => st.shot)) ? ` · 截图 ${new Set(last.cases.flatMap((c) => c.steps.filter((st) => st.shot).map((st) => st.shot))).size} 张（点开查看）` : "")
+          : h("div", { class: "muted", style: "font-size:13px" }, "还没有验收记录。执行阶段完成后 Hub 会自动排验收；也可以点「发起验收」。"),
       runs.map((r) => h("div", { class: "run-row", onclick: () => openRun(r.id) }, runBadge2(r.status), h("span", {}, `用例 ${caseCount(r)}`),
         h("span", { class: "tag" }, r.trigger === "post-merge" ? "合并后页面验收" : r.trigger === "manual" ? "手动重跑" : "交付验收"),
         h("span", { class: "muted", style: "font-size:12px" }, r.browser === "local" ? "远程 Chrome" : r.browser ? `浏览器 ${r.browser}` : r.env === "CI" ? "CI" : "排队中"),
-        r.wait && r.status === "queued" ? h("span", { class: "muted", style: "font-size:12px" }, r.wait) : null, h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt))))] : null; })(),
+        r.wait && r.status === "queued" ? h("span", { class: "muted", style: "font-size:12px" }, r.wait) : null, h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt))))]; })(),
     (() => { const q = assessRequirement(d); return h("div", { class: "section-title" }, "描述 · ", h("span", { class: "score " + (q.score >= 80 ? "hi" : q.score >= 60 ? "mid" : "lo"), title: q.dims.map((x) => `${x.ok ? "✓" : "✕"} ${x.name}`).join("\n") }, `需求评分 ${q.score}`),
       q.dims.some((x) => !x.ok) ? h("span", { class: "muted", style: "font-weight:400" }, ` 缺少：${q.dims.filter((x) => !x.ok).map((x) => x.name).join("、")}`) : null); })(), desc,
     h("div", { class: "section-title" }, `子工作项 ${d.childList.length ? `${d.children.done}/${d.children.total}` : ""}`),
