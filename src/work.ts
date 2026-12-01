@@ -482,9 +482,20 @@ export class Work {
     return false;
   }
   /** 等人超过期限：让项目负责人看一眼，代为决定。每次交接只问一次 */
+  /** 每张单最近找负责人代为决定的时间：同一张单一小时内最多问 3 次，防止「重试 → 又卡住 → 再问」空转 */
+  private leadAsked = new Map<number, number[]>();
   private async leadDecide(i: Issue, h: HandoffRow): Promise<boolean> {
     const L = this.leadOf(i), p = this.proj(i.projectId);
     if (!L || !p || !this.store.getAgent(L.agent)) return false;
+    const asked = (this.leadAsked.get(i.id) ?? []).filter((t) => Date.now() - t < 3600_000);
+    if (asked.length >= 3) {
+      // 留着这条记录，之后的巡检再看：过了这一小时会再问一次
+      this.store.handoffPatch(h.id, { handled: 0 });
+      if (asked.length === 3) { asked.push(Date.now()); this.leadAsked.set(i.id, asked); this.addComment(i.id, "system", "system", `🧭 一小时内已经请负责人决定了 3 次，问题还在（${h.reason}）。先停一停，一小时后再交给它`); }
+      return false;
+    }
+    asked.push(Date.now());
+    this.leadAsked.set(i.id, asked);
     const key = this.key(i);
     const mins = Math.round((Date.now() - Date.parse(h.at)) / 60000);
     const canMerge = (h.code === "guard-size" || h.code === "guard-other" || h.code === "merge") && i.pr?.state === "open";
@@ -539,6 +550,11 @@ export class Work {
       this.save(cur);
       await this.syncStatusRemote(cur).catch(() => []);
       await this.startRun(this.getIssue(cur.id)!, L.agent);
+    } else if (h.code === "no-pr") {
+      // 代码没提交成 PR：重新审核没用（审核结论还是「没 PR」），要退回执行让开发重新汇报、由 Hub 提交
+      cur.missingPrFixes = 0;
+      this.save(cur);
+      await this.missingPr(this.getIssue(cur.id)!);
     } else {
       this.save(cur);
       if (cur.status === "in_review" && cur.lifecycleDone) await this.afterDeliver(cur);

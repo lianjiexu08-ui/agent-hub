@@ -299,3 +299,25 @@ test("网关渠道不认某个可选参数（cache_control: Extra inputs are not
   assert.ok(!seen[1].includes("cache_control"), "去掉后重试");
   assert.ok(seen[1].includes("output_config"), "其他参数照带");
 });
+
+test("网关把工具名首字母改成大写（Get_issue）：按不区分大小写找到原工具，不报未知工具", async () => {
+  const { Store } = await import("../src/db.ts");
+  const { Runtime } = await import("../src/runtime.ts");
+  const { AgentSchema } = await import("../src/types.ts");
+  const store = new Store(":memory:");
+  store.upsertAgent(AgentSchema.parse({ name: "lead", description: "d" }));
+  let n = 0;
+  const results: string[] = [];
+  const llm = { create: async (p: { messages: { role: string; content: unknown }[] }) => {
+    n++;
+    if (n === 1) return { content: [{ type: "tool_use", id: "c1", name: "Get_issue", input: { issue: "X-1" } }], stop_reason: "tool_use", usage: { input_tokens: 1, output_tokens: 1 } };
+    const last = p.messages.at(-1)!.content as { content: string }[];
+    results.push(String(last[0].content));
+    return { content: [{ type: "text", text: "好" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } };
+  } };
+  const rt = new Runtime(store, llm as never, { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
+  rt.addTool({ name: "get_issue", description: "x", input_schema: { type: "object", properties: {} } } as never, async () => ({ content: "工单内容" }));
+  const t = rt.submit("lead", "看一下");
+  await rt.waitFor(t.id, 10_000);
+  assert.equal(results[0], "工单内容");
+});

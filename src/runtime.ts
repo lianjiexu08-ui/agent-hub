@@ -743,6 +743,10 @@ export class Runtime {
     return Promise.all(
       calls.map(async (call): Promise<BetaToolResultBlockParam> => {
         try {
+          // 有的网关渠道会把工具名首字母改成大写（get_issue → Get_issue），按原名找不到就当「未知工具」：
+          // 负责人因此一个工单都读不了（12-01）。精确匹配不到时按不区分大小写再找一次
+          const known = [...this.extraTools.keys(), ...external.handlers.keys(), "list_agents", "call_agent", "publish", "read_topic"];
+          if (!known.includes(call.name)) { const hit = known.find((k) => k.toLowerCase() === call.name.toLowerCase()); if (hit) call = { ...call, name: hit }; }
           const extra = this.extraTools.get(call.name);
           const handler = (extra && (!extra.when || extra.when(task, agent)) ? extra.run : undefined) ?? external.handlers.get(call.name);
           const out: ToolOutput = handler

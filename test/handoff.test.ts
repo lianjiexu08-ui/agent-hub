@@ -195,3 +195,22 @@ test("从 Linear 导入、没指派智能体、Hub 没跑过的单：人在 Line
   // 指派了智能体的照常处理
   assert.notEqual(classify({ ...base, status: "in_review", lifecycleDone: false, stuck: "x" } as Facts).code, "unowned");
 });
+
+test("负责人代为决定：同一张单一小时内最多问 3 次，防止「重试 → 又卡住 → 再问」空转", async () => {
+  const s = setup();
+  const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });
+  const i = s.work.find(v.key);
+  i.status = "in_review"; i.lifecycleDone = true; i.assignee = "developer";
+  i.pr = { number: 3, branch: "b", state: "open", checks: "passing", tests: null, reviewed: true, guard: "改动 900 行，超过自动合并上限 800 行", simulated: true } as never;
+  s.store.docPut("issues", i.id, i);
+  let asked = 0;
+  s.runtime.callAgent = (async () => { asked++; return { taskId: "t", status: "completed", result: "决定：合并", error: null, timedOut: false }; }) as never;
+  s.work.afterDeliver = (async () => {}) as never;
+  for (let k = 0; k < 5; k++) {
+    // 每次决定完又回到同一个等人状态
+    const cur = s.work.find(v.key); cur.pr!.guard = "改动 900 行，超过自动合并上限 800 行"; cur.mergeApproved = null; s.store.docPut("issues", cur.id, cur);
+    await s.work.watch(); expire(s, i.id); s.store["db"].prepare(`UPDATE handoffs SET handled = 0 WHERE issue_id = ?`).run(i.id); await s.work.watch();
+  }
+  assert.equal(asked, 3);
+  assert.match(s.work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n"), /一小时内已经请负责人决定了 3 次/);
+});
