@@ -381,6 +381,9 @@ export function resetRuntimeCaches() {
  * 兜底换模型时用它排除本机根本没配的模型，免得换过去就报「未登录供应商」。
  */
 export function knownRuntimeModels(id: string): string[] | null {
+  // Claude Code 没有列模型的命令，列表里只有别名和本机配置里写过的模型；它本身认任何完整模型名（如 claude-opus-5-5），
+  // 拿这份不全的列表去拦会把能用的模型判成「本机不可用」
+  if (id === "claude-code") return null;
   const hit = modelCache.get(id);
   return hit && hit.data.models.length ? hit.data.models.map((m) => m.id) : null;
 }
