@@ -55,7 +55,7 @@ const cookieFrom = (res: Response) => (res.headers.get("set-cookie") ?? "").spli
 test("登录流程：未登录 401，登录后带 Cookie 可访问，Bearer 令牌仍可用", async () => {
   assert.deepEqual(await (await app.request("/api/session")).json(), { authenticated: false, loginEnabled: true, needsSetup: false });
   assert.equal((await app.request("/api/state")).status, 401);
-  assert.equal((await app.request("/assets/app.js")).status, 200, "静态资源不需要登录");
+  assert.equal((await app.request("/assets/core-base.js")).status, 200, "静态资源不需要登录");
 
   const bad = await app.request("/api/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ user: "admin", password: "wrong" }) });
   assert.equal(bad.status, 401);

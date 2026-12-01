@@ -19,7 +19,11 @@ test("面板返回 HTML，并引用拆分后的样式与脚本", async () => {
   assert.match(res.headers.get("content-type") ?? "", /text\/html/);
   const html = await res.text();
   assert.match(html, /<link rel="stylesheet" href="\/assets\/styles\.css">/);
-  assert.match(html, /<script src="\/assets\/app\.js" defer><\/script>/);
+  // 前端按板块拆成多个普通脚本，按顺序加载：基础函数在最前，启动代码在最后
+  const scripts = [...html.matchAll(/<script src="\/assets\/([\w-]+\.js)" defer><\/script>/g)].map((m) => m[1]);
+  assert.equal(scripts[0], "core-base.js");
+  assert.equal(scripts.at(-1), "core-boot.js");
+  for (const f of scripts) assert.equal((await app.request(`/assets/${f}`)).status, 200, f);
   assert.ok(!html.includes("<style>"), "样式已从 index.html 拆出");
 });
 
@@ -29,7 +33,7 @@ test("静态资源：CSS 与 JS 可直接访问且类型正确", async () => {
   assert.match(css.headers.get("content-type") ?? "", /text\/css/);
   assert.match(await css.text(), /--accent/);
 
-  const js = await app.request("/assets/app.js");
+  const js = await app.request("/assets/core-views.js");
   assert.equal(js.status, 200);
   assert.match(js.headers.get("content-type") ?? "", /javascript/);
   assert.match(await js.text(), /function showView/);

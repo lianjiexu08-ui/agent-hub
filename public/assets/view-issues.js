@@ -1,0 +1,589 @@
+/**
+ * 进度按「轮」展示：后端的一轮里，检查不通过会回到执行再交付一次。界面上每次交付算一轮，
+ * 执行、检查各一格；旧流程的单还有需求理解、计划、评审，返工的那一轮里「理解」「计划」沿用上一轮。
+ * 重启 / 网络造成的中断不单列，记在所属那一轮上。
+ */
+function lifecycleRounds(d) {
+  const out = [];
+  for (const cy of [...new Set(d.phases.map((r) => r.cycle))].sort((a, b) => a - b)) {
+    const recs = d.phases.filter((r) => r.cycle === cy);
+    const head = (ph) => recs.filter((r) => r.phase === ph).at(-1);
+    const parts = [];
+    let cur = null;
+    for (const r of recs) {
+      if (r.phase !== "do" && r.phase !== "test") continue;
+      if (r.phase === "do" && r.result === "cancelled") { if (cur) cur.interrupts++; continue; }
+      if (r.phase === "do" && (!cur || cur.test)) { cur = { dos: [], test: null, interrupts: 0 }; parts.push(cur); }
+      if (!cur) continue;
+      if (r.phase === "do") cur.dos.push(r); else cur.test = r;
+    }
+    if (!parts.length) parts.push({ dos: [], test: null, interrupts: 0 });
+    parts.forEach((pt, k) => {
+      const last = k === parts.length - 1;
+      const doRec = pt.dos.findLast((x) => x.result !== "cancelled") ?? pt.dos.at(-1);
+      // 阶段记录还是「进行中」，但其实没有在跑（预算熔断、等待续跑等）：格子显示真实原因，不显示「进行中」
+      const paused = !d.activeRuns && !d.queued;
+      const cell = (ph, rec, inherit) => ({ phase: PHASES.find((p) => p.id === ph), rec,
+        state: inherit ? "inherit" : rec ? (rec.result === "active" && paused ? "paused" : rec.result) : "pending",
+        why: rec?.result === "active" && paused ? (d.live?.text ?? "未在运行") : null });
+      const run = pt.test?.qaRun ? qa.run(pt.test.qaRun) : null;
+      out.push({
+        n: out.length + 1,
+        why: k > 0 ? "检查未通过后返工" : out.length > 0 ? "上一轮没通过，重来" : "",
+        interrupts: pt.interrupts,
+        run,
+        fails: run ? run.cases.filter((c) => c.status === "failed") : [],
+        // 旧流程的单才有需求理解 / 计划 / 评审记录，有就照旧显示；新流程只有执行和检查
+        cells: [
+          ...(head("understand") ? [cell("understand", k === 0 ? head("understand") : null, k > 0)] : []),
+          ...(head("plan") ? [cell("plan", k === 0 ? head("plan") : null, k > 0)] : []),
+          cell("do", doRec),
+          cell("test", pt.test),
+          ...(head("review") ? [cell("review", last ? head("review") : null)] : []),
+        ],
+      });
+    });
+  }
+  return out;
+}
+/** 某一轮各阶段的状态：pass / fail / active / cancelled / pending */
+function cycleCells(i, cycle) {
+  return PHASES.map((p) => {
+    const rec = i.phases.filter((r) => r.cycle === cycle && r.phase === p.id).at(-1);
+    return { phase: p, rec, state: rec ? rec.result : "pending" };
+  });
+}
+/** 卡片上的进度条：执行 / 检查 / 交付（独立评审、合并、页面验收、最终验收都算交付）。下面的文字写到具体哪一步 */
+function miniSteps(i) {
+  if (!i.phases.length || !["in_progress", "in_review"].includes(i.status)) return null;
+  const cells = Object.fromEntries(cycleCells(i, i.cycle).map((c) => [c.phase.id, c.state]));
+  const acc = i.status === "in_review" ? (workStage(i) ? "active" : "pass") : "pending";
+  const segs = [["执行", cells.do], ["检查", cells.test], ["交付", acc]];
+  const stage = workStage(i);
+  return h("div", {},
+    h("div", { class: "steps", title: segs.map(([l, st]) => `${l}：${{ pass: "通过", fail: "未通过", active: "进行中", cancelled: "已停止", blocked: "待确认", pending: "未开始" }[st] ?? "未开始"}`).join("\n") },
+      segs.map(([, st]) => h("i", { class: st ?? "pending" }))),
+    h("div", { class: "steps-label" }, stage ? h("b", {}, stageText(i)) : h("span", {}, i.status === "in_review" ? "等你验收" : ""), i.cycle > 1 ? h("span", {}, `第 ${i.cycle} 轮`) : null));
+}
+const CELL_TEXT = { pass: "通过", fail: "未通过", active: "进行中", cancelled: "已停止", blocked: "待确认", pending: "—", inherit: "沿用上一轮" };
+const phaseCell = (c) => h("div", { class: "cell " + c.state, title: c.rec?.note || "" },
+  h("span", { class: "st" }, c.state === "paused" ? c.why : CELL_TEXT[c.state]),
+  c.state === "active" ? h("span", { class: "note" }, `已进行 ${elapsed(c.rec.startedAt)}`) : c.state === "paused" ? h("span", { class: "note" }, `${ago(c.rec.startedAt)}开始，目前没有在运行`) : c.rec?.note ? h("span", { class: "note" }, c.rec.note) : null);
+
+
+// ---------- 运行中心 ----------
+const viewActive = (v) => $("#view-" + v)?.classList.contains("active");
+async function renderCenter() {
+  if (!viewActive("center")) return;
+  const [all, feed, liveTasks] = await Promise.all([
+    issuesApi.list(), issuesApi.activity(25),
+    api("/tasks?status=running&limit=200").catch(() => []),
+  ]);
+  const byPrio = (a, b) => prioOrder(a.priority) - prioOrder(b.priority) || b.updatedAt.localeCompare(a.updatedAt);
+  const inProgress = all.filter((i) => i.status === "in_progress").sort(byPrio);
+  const review = all.filter((i) => i.status === "in_review").sort(byPrio);
+  const activeRuns = all.reduce((n, i) => n + i.activeRuns, 0);
+  const retrying = inProgress.filter((i) => i.cycle > 1);
+  const failed = all.filter((i) => i.status === "todo" && i.lastRun?.status === "failed");
+  const waitMe = review.filter(myReview);
+  const inFlight = all.filter((i) => centerStage(i));
+  const waitSlot = all.filter((i) => i.waitingSlot && i.status === "todo");
+  const stuck = inFlight.filter((i) => typeof auto !== "undefined" && auto.stuck(i.key));
+  const today = new Date().toDateString();
+  const doneToday = all.filter((i) => i.status === "done" && new Date(i.updatedAt).toDateString() === today).length;
+  const C = settings.get()?.concurrency ?? {};
+  const busyIssues = all.filter((i) => i.activeRuns > 0).length;
+  const tile = (cls, k, v, d, onclick) => h("div", { class: "tile " + cls, style: onclick ? "cursor:pointer" : "", onclick }, h("div", { class: "k" }, k), h("div", { class: "v" }, v), d ? h("div", { class: "d" }, d) : null);
+  const goIssue = (k) => { location.hash = "#issue=" + k; };
+
+  // 每个智能体在做什么：忙的在前，空闲的收成一行
+  const names = agentNames();
+  const doingOf = (name) => all.filter((i) => i.assignee === name && workStage(i) && (i.status === "in_progress" || i.activeRuns));
+  const runsOf = (name) => liveTasks.filter((t) => t.agent === name && !t.issueId);
+  const busy = names.filter((n) => doingOf(n).length || runsOf(n).length);
+  const idle = names.filter((n) => !busy.includes(n));
+  const agents = busy.map((name) => {
+    const doing = doingOf(name);
+    const runs = runsOf(name);
+    const a = studio.agent?.(name);
+    return h("div", { class: "agent-row" },
+      h("span", { class: "busy-dot" + (doing.length || runs.length ? " on" : "") }), avatar(name),
+      h("div", { class: "meta" },
+        h("div", { class: "t" }, name, a ? h("span", { class: "model-chip" }, (a.runtime ?? "builtin") === "builtin" ? modelShort(a.model) : rtDef(a.runtime).short) : null),
+        h("div", { class: "s" }, doing.length || runs.length
+          ? [doing.map((i, n) => [n ? "；" : "", h("a", { onclick: () => goIssue(i.key) }, i.key), ` ${stageText(i)}${i.cycle > 1 ? `（第 ${i.cycle} 轮）` : ""}`]),
+             runs.length ? `${doing.length ? "；" : ""}${runs.length} 个临时运行` : null]
+          : "空闲")),
+      null);
+  });
+  if (idle.length) agents.push(h("div", { class: "agent-row idle" }, h("span", { class: "busy-dot" }),
+    h("div", { class: "meta" }, h("div", { class: "s" }, h("span", { class: "muted" }, `空闲 ${idle.length} 个：`), idle.join("、")))));
+
+  fill($("#center"),
+    h("div", { class: "center-head" }, h("h2", {}, "任务中心"),
+      h("span", { class: "muted" }, "所有项目的工作项由同一批智能体执行 · 实时刷新"), demoFlag("")),
+    // 任务中心只看「流水线和资源」：要你处理的事在首页收件箱和看板「待你验收」列，验收结论在验收板块
+    h("div", { class: "tiles" },
+      tile("running", "流水线上", inFlight.filter((i) => !qaQueued(i)).length, `工作项槽位 ${busyIssues}/${C.issues ?? 10}${inFlight.some(qaQueued) ? ` · 排队验收 ${inFlight.filter(qaQueued).length}` : ""}${waitSlot.length ? ` · ${waitSlot.length} 个等名额` : ""}`),
+      tile("running", "在跑的运行", activeRuns + liveTasks.filter((t) => !t.issueId).length, `工作项 ${activeRuns} · 临时派发 ${liveTasks.filter((t) => !t.issueId).length} · 模型并发上限 ${C.model ?? 8}`),
+      tile(stuck.length || failed.length ? "bad" : "", "卡住 / 失败", `${stuck.length} / ${failed.length}`, `卡住：哨兵在处理；失败：运行失败退回待办${retrying.length ? ` · 返工中 ${retrying.length}` : ""}`),
+      tile("", "今日完成", doneToday, waitMe.length ? h("a", { class: "link", onclick: () => showView("issues") }, `另有 ${waitMe.length} 个等你验收 →`) : "")),
+    h("div", { class: "center-block" },
+      h("div", { class: "bh" }, "流水线", h("span", { class: "muted" }, "一张单由一个智能体在一个会话里做完；检查没通过交回同一个会话修，独立评审要求修改也交回去。交付走完、轮到你确认时离开流水线。列头是这一段占用的资源")),
+      phaseBoard(all, { busyIssues, cap: C.issues ?? 10, waitSlot: waitSlot.length })),
+    h("div", { class: "center-grid" },
+      h("div", { class: "center-block" }, h("div", { class: "bh" }, "智能体状态", h("span", { class: "muted" }, `${busy.length} 个在忙 · 共 ${names.length} 个`)), h("div", { class: "panel-box" }, agents)),
+      h("div", { class: "center-block" }, h("div", { class: "bh" }, "最近动态"),
+        h("div", { class: "panel-box" }, feed.length ? feed.map((c) => h("div", { class: "feed-row" + (/未通过|失败/.test(c.body) ? " fail" : ""), onclick: () => goIssue(c.key), title: c.body },
+          h("span", { class: "ikey" }, c.key), h("span", { class: "b" }, c.kind === "agent" ? `${c.author} 交付：${c.body.split("\n")[0]}` : c.kind === "user" ? `${c.author}：${c.body}` : c.body),
+          h("span", { class: "time" }, ago(c.createdAt)))) : h("div", { class: "empty" }, "暂无动态")))));
+}
+function renderIssuesView() { renderBoard(); renderCenter(); }
+setInterval(() => { if (viewActive("center")) renderCenter(); }, 15000);
+
+// ---------- 看板 ----------
+async function renderBoard() {
+  renderProjBar();
+  const cur = curProject();
+  if (!cur) return fill($("#board"), h("div", { class: "empty-board" },
+    h("div", { style: "font-size:15px;font-weight:600;margin-bottom:6px" }, "还没有项目"),
+    h("div", { class: "muted", style: "font-size:13px;margin-bottom:14px" }, "项目是工作空间：工作项、看板、负责人和仓库绑定都在项目下面。先创建一个，再往里放任务。"),
+    h("button", { class: "primary", onclick: () => openNewProject() }, "创建第一个项目")));
+  const all = await issuesApi.list(cur.id);
+  const q = ui.q.trim().toLowerCase();
+  const visible = all.filter((i) =>
+    (!q || `${i.key} ${i.title} ${i.description} ${i.labels.join(" ")}`.toLowerCase().includes(q)) &&
+    (!ui.assignee || (ui.assignee === "__none" ? !i.assignee : i.assignee === ui.assignee)));
+  const order = (p) => (p === 0 ? 5 : p);
+  // 按「谁在推进」分列：进行中 = 还在 Hub 手里（含测试、评审、合并进 dev、页面验收，卡片进度条看到哪一步）；
+  // 待审核 = 人的事：等你在 Hub 里验收的排前面，其余等测试同学在 Linear 上提测。状态不变，Linear 同步不受影响
+  const cols = IS.statuses.filter((s) => ui.showCanceled || s.id !== "canceled");
+  const inCol = (i, s) => (s.id === "in_progress" ? i.status === "in_progress" || (i.status === "in_review" && !!workStage(i)) : s.id === "in_review" ? i.status === "in_review" && !workStage(i) : i.status === s.id);
+  fill($("#board"), ...cols.map((s) => {
+    const items = visible.filter((i) => inCol(i, s)).sort((a, b) => Number(qaQueued(a)) - Number(qaQueued(b)) || Number(myReview(b)) - Number(myReview(a)) || order(a.priority) - order(b.priority) || b.updatedAt.localeCompare(a.updatedAt));
+    const mine = s.id === "in_review" ? items.filter(myReview).length : 0;
+    const col = h("div", { class: "bcol", "data-status": s.id },
+      h("div", { class: "bcol-head", title: s.id === "in_progress" ? "还在 Hub 手里：执行 → 检查 → 交付（独立评审、合并、页面验收）" : s.id === "in_review" ? "开发、检查、评审、合并都走完了，交给人：你在 Hub 里最终验收，或测试同学在 Linear 上提测" : "" },
+        sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, s.id === "in_progress" ? items.filter((i) => !qaQueued(i)).length : items.length),
+        s.id === "in_progress" && items.some(qaQueued) ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "已合并、排队等合并后页面验收（共用 8100，一个一个来），不算在进行中" }, `排队验收 ${items.filter(qaQueued).length}`) : null,
+        s.id === "in_review" && items.length ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "等你：在 Hub 里做最终验收；其余：等测试同学在 Linear 上提测（Done = 完成，打回 = 退回智能体）" }, `等你 ${mine}`) : null,
+        h("button", { class: "icon-btn", title: `在「${s.label}」新建`, onclick: () => openCreate({ status: s.id }) }, "+")),
+      h("div", { class: "bcol-body" }, items.length ? items.map(issueCard) : h("div", { class: "bcol-empty" }, q || ui.assignee ? "没有匹配的工作项" : s.id === "in_review" ? "交付完、等你验收或等提测的会出现在这里" : "拖拽卡片到这里")));
+    col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("over"); });
+    col.addEventListener("dragleave", (e) => { if (!col.contains(e.relatedTarget)) col.classList.remove("over"); });
+    col.addEventListener("drop", (e) => {
+      e.preventDefault();
+      col.classList.remove("over");
+      const k = e.dataTransfer.getData("text/plain");
+      const it = all.find((x) => x.key === k);
+      // 已经在这一列（如 Hub 还在合并的待审核项在「进行中」）就不改状态
+      if (it && it.status !== s.id && !inCol(it, s)) issuesApi.update(k, { status: s.id }).catch(fail);
+    });
+    return col;
+  }));
+}
+const WAIT_TO = { agent: "智能体", qa: "验收", hub: "Hub", deps: "依赖", timer: "定时", human: "你", none: "" };
+/** 交接记录：在等谁 · 等了多久 · 到期时间（等人时提示多久后交给负责人） */
+function waitLine(w, opts = {}) {
+  if (!w || w.to === "none" && !w.code.startsWith("orphan")) return null;
+  const orphan = w.code.startsWith("orphan");
+  const who = orphan ? "没人负责" : w.to === "agent" || w.to === "hub" ? `在等 ${w.owner === "你" ? "你" : w.to === "hub" ? "Hub" : w.owner}` : `在等${WAIT_TO[w.to]}`;
+  const left = w.due ? Math.round((Date.parse(w.due) - Date.now()) / 60000) : null;
+  const dueText = w.to === "human" && left != null ? (left > 0 ? ` · ${left} 分钟后交给负责人` : " · 已交给负责人") : "";
+  return h("div", { class: "iwait" + (w.to === "human" ? " human" : orphan ? " orphan" : ""), title: `${who}：${w.reason}${dueText}`, style: opts.style ?? "" },
+    h("b", {}, who), h("span", { class: "act" }, w.reason), h("span", { class: "el", "data-since": w.since }, elapsed(w.since)), dueText ? h("span", { class: "muted" }, dueText) : null);
+}
+function issueCard(i) {
+  return h("div", {
+      class: `icard${i.live?.tone === "run" ? " running" : ""}${i.status === "done" ? " done" : ""}${ui.openKey === i.key ? " sel" : ""}`,
+      draggable: "true",
+      ondragstart: (e) => { e.dataTransfer.setData("text/plain", i.key); e.currentTarget.classList.add("dragging"); },
+      ondragend: (e) => e.currentTarget.classList.remove("dragging"),
+      onclick: () => openIssue(i.key),
+    },
+    h("div", { class: "icard-top" }, prio(i.priority), h("span", { class: "ikey" }, i.key),
+      i.live ? h("span", { class: `lstate ${i.live.tone}`, title: i.live.title || i.live.text }, i.live.text)
+        : i.status === "todo" && !i.assignee ? h("span", { class: "lstate wait" }, "待指派") : null,
+      h("span", { style: "margin-left:auto" }, avatar(i.assignee))),
+    h("div", { class: "ititle" }, i.title),
+    i.now ? h("div", { class: "inow", title: `${i.now.who}${i.now.step ? ` · ${i.now.step}` : ""}\n${i.now.action}` },
+      h("span", { class: "spin" }), h("b", {}, i.now.who), h("span", { class: "act" }, i.now.action),
+      h("span", { class: "el", "data-since": i.now.since }, elapsed(i.now.since))) : i.status !== "done" && i.status !== "canceled" && i.wait?.to !== "agent" ? waitLine(i.wait) : null,
+    h("div", { class: "imeta" },
+      i.labels.map((l) => h("span", { class: "label" + (l === "hotfix" ? " hot" : "") }, l === "hotfix" ? "⚡ HOTFIX" : l)),
+      i.children.total ? h("span", { class: "tag", title: "子工作项完成度" }, `◫ ${i.children.done}/${i.children.total}`) : null,
+      i.comments ? h("span", { class: "tag", title: "评论" }, `✎ ${i.comments}`) : null,
+      ghTag(i.github), linearTag(i.linear),
+      i.pr ? h("span", { class: "gh" + (i.pr.state === "merged" ? " closed" : ""), title: `${prName(i.pr)}（${i.pr.state === "merged" ? "已合并" : "待合并"}）` }, "⑂", prName(i.pr)) : null),
+    miniSteps(i));
+}
+
+// ---------- 详情抽屉 ----------
+/**
+ * 合并前检查：本地交付合并前的代码层检查，是「测试阶段」的一步，不是「验收」。
+ * 「验收」只指合并进 dev 之后的页面验收（走 PR 交付的项目只有一次验收，照常算验收）。
+ * 旧记录没有 stage 字段：不开浏览器、又不是合并后的，就是合并前检查
+ */
+const isCheck = (r) => r.stage === "check" || (r.web === false && r.trigger !== "post-merge");
+/** 验收记录对应工作项的显示编号（记录里存的是 Hub 内部编号） */
+function qaShownKey(r) { return (S.issues ?? []).find((i) => (i.hubKey ?? i.key) === r.issueKey)?.key ?? r.displayKey ?? r.issueKey; }
+async function openIssue(k) {
+  // 旧链接 / 旧留言里的 Hub 编号：换成现在显示的编号（以来源系统为准）
+  if (!(S.issues ?? []).some((i) => i.key === k)) k = (S.issues ?? []).find((i) => i.hubKey === k)?.key ?? k;
+  if (ui.openKey !== k) { ui.feedbackOpen = false; ui.draft = ""; ui.feedbackDraft = ""; }
+  if (ui.openKey !== k) drawerSig = "";
+  ui.openKey = k;
+  ui.focusReturn = document.activeElement;
+  history.replaceState(null, "", "#issue=" + k);
+  $("#drawer").classList.add("open");
+  $("#drawer").setAttribute("aria-hidden", "false");
+  $("#scrim").classList.add("open");
+  await renderDrawer(true);
+  renderBoard();
+  $("#drawer").focus({ preventScroll: true });
+}
+function closeDrawer() {
+  ui.openKey = null;
+  $("#drawer").classList.remove("open");
+  $("#drawer").setAttribute("aria-hidden", "true");
+  if (!$("#qaDrawer").classList.contains("open")) $("#scrim").classList.remove("open");
+  history.replaceState(null, "", "#view=issues");
+  renderBoard();
+  restoreFocus();
+}
+/** 正在就地编辑标题/描述/标签时不重绘，等失焦后再刷新，避免吞掉输入 */
+function refreshDrawer() {
+  if (!ui.openKey) return;
+  const a = document.activeElement;
+  if (a && $("#drawer").contains(a) && a.dataset.keep) { ui.pendingDrawer = true; return; }
+  renderDrawer();
+}
+let drawerSig = "";
+let drawerBusy = false;
+let drawerDirty = false;
+async function renderDrawer(force = false) {
+  if (!ui.openKey) return;
+  // 进行中的工作项每秒都有状态事件；整体重绘会让抽屉闪烁。串行化，并且只在结构真的变了时重绘
+  if (drawerBusy) { drawerDirty = true; return; }
+  drawerBusy = true;
+  try {
+  let d;
+  try { d = await issuesApi.detail(ui.openKey); } catch { return closeDrawer(); }
+  if (d.key !== ui.openKey) return; // 请求返回前已经切到别的单
+  // 指纹只取「会改变界面结构」的字段：相对时间每秒都在变，不能拿来判断
+  const sig = JSON.stringify([
+    d.id, d.status, d.phase, d.cycle, d.assignee, d.priority, d.labels, d.activeRuns,
+    d.lastRun?.status, d.lastRun?.id, d.pr?.state, d.pr?.checks, d.comments, d.now?.who, d.now?.action, d.now?.step, d.live?.text,
+    (d.activity ?? []).length, (d.deps ?? []).map((x) => x.met), d.github?.state, d.linear?.syncedAt,
+  ]);
+  if (!force && sig === drawerSig) return;
+  drawerSig = sig;
+  ui.pendingDrawer = false;
+  if (d.projectId !== curProject()?.id) setProject(d.projectId, { keepDrawer: true });
+  // 评论框/反馈框：重绘后恢复焦点与光标
+  const refocus = $("#drawer").contains(document.activeElement) ? document.activeElement.dataset.focusId : null;
+  const set = (patch) => issuesApi.update(d.key, patch).catch(fail);
+  const all = await issuesApi.list(d.projectId);
+  const isDesc = (x) => { for (let p = x; p; p = all.find((y) => y.id === p.parentId)) if (p.id === d.id) return true; return false; };
+
+  // 情境操作条：根据状态给出下一步最可能的动作
+  let bar;
+  if (d.activeRuns) {
+    bar = h("div", { class: "actionbar live-bar" }, h("span", { class: "live" }, d.live?.text ?? "执行中"),
+      d.now ? h("span", { class: "hint now-line" }, h("span", { class: "spin" }), h("b", {}, d.now.who), d.now.step ? h("span", { class: "muted" }, ` · ${d.now.step}`) : null,
+          h("span", {}, ` · ${d.now.action}`), h("span", { class: "muted", "data-since": d.now.since }, ` · ${elapsed(d.now.since)}`))
+        : h("span", { class: "hint" }, `${d.assignee} 正在处理，完成后结果会出现在下方动态里`),
+      h("button", { class: "danger", onclick: () => issuesApi.stop(d.key).catch(fail) }, "■ 停止"));
+  } else if (d.status === "in_review") {
+    const fb = h("textarea", { class: "feedback", "data-focus-id": "feedback", placeholder: "写下修改意见，智能体会按意见重做…（⌘↵ 提交）", oninput: (e) => (ui.feedbackDraft = e.target.value) }, ui.feedbackDraft);
+    const sendBack = async () => {
+      const body = fb.value.trim();
+      if (!body) return fb.focus();
+      ui.feedbackOpen = false;
+      ui.feedbackDraft = "";
+      fb.blur();
+      try { await issuesApi.comment(d.key, body); await issuesApi.update(d.key, { status: "todo" }); } catch (e) { fail(e); }
+    };
+    fb.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) sendBack(); });
+    bar = h("div", { class: "actionbar review" },
+      h("span", { class: "hint" }, d.pr?.state === "merged" ? `已通过测试与 AI 审核，${prName(d.pr)} 已合并，等待你最终验收` : `${d.assignee ?? "智能体"} 已交付，等待你最终验收`),
+      d.pr?.state === "open"
+        ? h("button", { class: "primary", disabled: d.pr.checks === "passing" ? null : "", onclick: () => issuesApi.mergePR(d.key).then(() => toast(`已合并 ${prName(d.pr)}，${d.key} 完成`, "ok")).catch(fail) }, d.pr.local === "local" ? "✓ 验收并合并到本地" : `✓ 验收并合并 ${prName(d.pr)}`)
+        : h("button", { class: "primary", onclick: () => set({ status: "done" }) }, "✓ 最终验收通过"),
+      d.pr?.state === "open" && d.pr.guard && !/测试未通过|CI /.test(d.pr.guard) && S.settings?.guard?.reviewer?.agent
+        ? h("button", { title: "让资深评审再看一次整个 PR：通过就自动合并，需要修改就交回开发", onclick: () => act("work.reReview", d.key).then(() => toast(`已请 ${S.settings.guard.reviewer.agent} 重新评审`, "ok")).catch(fail) }, "🔍 重新资深评审") : null,
+      d.pr?.state === "open" && d.pr.ci?.state === "failing" && !d.pr.local
+        ? h("button", { title: d.pr.ci.infra ? "CI 没能启动（GitHub 账户原因）：处理好之后在 GitHub 上重跑失败的 job，通过后照常评审、合并" : "在 GitHub 上重跑失败的 job（比如偶发失败），通过后照常评审、合并", onclick: () => act("work.rerunCi", d.key).then(() => toast("已在 GitHub 上重跑 CI", "ok")).catch(fail) }, "↻ 重跑 CI") : null,
+      h("button", { onclick: () => { ui.feedbackOpen = !ui.feedbackOpen; renderDrawer(); } }, "↩ 退回修改"),
+      ui.feedbackOpen ? [fb, h("div", { class: "row", style: "width:100%;justify-content:flex-end" },
+        h("button", { class: "primary", onclick: sendBack }, d.assignee ? "退回并重新执行" : "退回"))] : null);
+    if (ui.feedbackOpen && !refocus) setTimeout(() => fb.focus());
+  } else if (d.status === "done" || d.status === "canceled") {
+    bar = h("div", { class: "actionbar" }, h("span", { class: "hint" }, `已${statusOf(d.status).label}`),
+      h("button", { onclick: () => set({ status: "todo" }) }, "重新打开"));
+  } else if (!d.assignee) {
+    bar = h("div", { class: "actionbar" }, h("span", { class: "hint" }, "指派给一个智能体，放入「待办」后会自动开始执行"),
+      select(assigneeOptions(), "", (v) => v && set({ assignee: v, status: "todo" }), { style: "width:auto" }));
+  } else {
+    bar = h("div", { class: "actionbar" },
+      h("span", { class: "hint" }, d.status === "backlog" ? `在「待规划」中，不会自动执行` : d.lastRun?.status === "failed" ? "上次运行失败，可调整描述后重试" : `由 ${d.assignee} 负责`),
+      h("button", { class: "primary", onclick: () => issuesApi.run(d.key).catch(fail) }, d.lastRun ? "▶ 重新运行" : "▶ 运行"));
+  }
+
+  const titleIn = h("input", { class: "title-input", "data-keep": "1", value: d.title, onchange: (e) => e.target.value.trim() && set({ title: e.target.value.trim() }) });
+  const desc = h("textarea", { class: "desc", "data-keep": "1", placeholder: "描述背景、要求和验收标准（智能体只能看到这里和讨论记录）", onchange: (e) => set({ description: e.target.value }) }, d.description);
+  const composer = h("textarea", { "data-focus-id": "composer", placeholder: "评论…（⌘↵ 发送）", oninput: (e) => (ui.draft = e.target.value) }, ui.draft);
+  const send = async () => {
+    const body = composer.value.trim();
+    if (!body) return;
+    ui.draft = "";
+    composer.value = "";
+    await issuesApi.comment(d.key, body).catch(fail);
+  };
+  composer.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) send(); });
+
+  const time = (iso) => h("span", { class: "time", title: new Date(iso).toLocaleString() }, ago(iso));
+  const runBadge = (s) => h("span", { class: "badge s-" + (s === "cancelled" ? "cancelled" : s) }, STATUS[s] ?? s);
+
+  const keepScroll = $("#drawer").scrollTop;
+  fill($("#drawer"), 
+    h("div", { class: "dr-head" },
+      h("a", { onclick: () => { closeDrawer(); showView("project"); }, title: "项目设置" }, d.projectName), h("span", {}, "/"),
+      sicon(d.status), h("span", {}, d.key),
+      d.parent ? [h("span", {}, "‹"), h("a", { onclick: () => openIssue(d.parent.key) }, `${d.parent.key} ${short(d.parent.title, 24)}`)] : null,
+      h("span", { style: "margin-left:auto" }),
+      h("button", { class: "danger", title: "删除", onclick: async () => { if (confirm(`删除 ${d.key}？`)) { await issuesApi.remove(d.key).catch(fail); closeDrawer(); } } }, "删除"),
+      h("button", { title: "关闭（Esc）", onclick: closeDrawer }, "✕")),
+    titleIn,
+    bar,
+    h("div", { class: "props" },
+      h("label", {}, "状态"), select(statusOptions(), d.status, (v) => set({ status: v })),
+      h("label", {}, "负责人"), select(assigneeOptions(), d.assignee ?? "", (v) => set({ assignee: v || null })),
+      h("label", {}, "优先级"), select(prioOptions(), d.priority, (v) => set({ priority: Number(v) })),
+      h("label", {}, "标签"), h("input", { "data-keep": "1", value: d.labels.join(", "), placeholder: "用逗号分隔", onchange: (e) => set({ labels: e.target.value.split(/[,，]/).map((x) => x.trim()).filter(Boolean) }) }),
+      h("label", {}, "父工作项"), select([["", "无"], ...all.filter((x) => !isDesc(x)).map((x) => [x.key, `${x.key} ${short(x.title, 30)}`])], d.parent?.key ?? "", (v) => set({ parent: v || null })),
+      h("label", {}, "依赖"), h("div", {},
+        d.deps?.length ? h("div", { class: "row", style: "gap:8px;flex-wrap:wrap;margin-bottom:4px" }, d.deps.map((x) =>
+          h("a", { class: "link", style: "font-size:12.5px", title: x.title, onclick: () => openIssue(x.key) }, `${x.met ? "✅" : "⏳"} ${x.key} ${short(x.title, 16)}`))) : null,
+        h("input", { "data-keep": "1", value: (d.deps ?? []).map((x) => x.key).join(", "), placeholder: "依赖的工作项编号，用逗号分隔，如 S2T-1, S2T-2",
+          onchange: (e) => set({ dependsOn: e.target.value.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean) }) }),
+        h("div", { class: "help" }, "依赖全部完成（或 PR 合并）后才会开始执行")),
+      h("label", {}, "GitHub"), d.github
+        ? h("div", { class: "row" }, ghTag(d.github), h("span", { class: "muted", style: "font-size:12.5px" }, `${d.github.state === "closed" ? "已关闭" : "open"} · ${ago(d.github.syncedAt)}同步`),
+            h("a", { class: "link", style: "font-size:12.5px", href: d.github.url, target: "_blank", rel: "noopener" }, "在 GitHub 打开"))
+        : curProject()?.repo
+          ? h("div", { class: "row" }, h("span", { class: "muted", style: "font-size:12.5px" }, "未关联"),
+              ["two_way", "push"].includes(curProject().sync.mode) ? h("button", { onclick: () => issuesApi.pushToGithub(d.key).then(() => toast("已在 GitHub 创建 issue", "ok")).catch(fail) }, "创建 GitHub issue") : null)
+          : h("span", { class: "muted", style: "font-size:12.5px" }, "项目未绑定仓库"),
+      h("label", {}, "Linear"), d.linear
+        ? h("div", { class: "row" }, linearTag(d.linear), h("span", { class: "muted", style: "font-size:12.5px" }, `${d.linear.state === "closed" ? "已关闭" : "open"} · ${ago(d.linear.syncedAt)}同步`),
+            h("a", { class: "link", style: "font-size:12.5px", href: d.linear.url, target: "_blank", rel: "noopener" }, "在 Linear 打开"),
+            (d.linear.creator || d.linear.assignee) ? h("span", { class: "muted", style: "font-size:12.5px" },
+              [d.linear.creator ? `创建人 ${d.linear.creator.name}` : null, d.linear.assignee ? `指派人 ${d.linear.assignee.name}` : "未指派"].filter(Boolean).join(" · ")) : null)
+        : curProject()?.linear
+          ? h("div", { class: "row" }, h("span", { class: "muted", style: "font-size:12.5px" }, "未关联"),
+              linearPushable(curProject()) ? h("button", { onclick: () => issuesApi.pushToLinear(d.key).then(() => toast("已在 Linear 创建 issue", "ok")).catch(fail) }, "创建 Linear issue") : null)
+          : h("span", { class: "muted", style: "font-size:12.5px" }, "项目未绑定 Linear")),
+    d.phases.length ? (() => {
+      const rounds = lifecycleRounds(d);
+      return [
+        h("div", { class: "section-title", style: "display:flex;align-items:center;gap:8px" },
+          `进度 · ${d.phase ? `${phaseLabel(d.phase)}中，` : ""}共 ${rounds.length} 轮`),
+        h("div", { class: "lc-cycles" }, rounds.slice().reverse().map((rd) => {
+          const failed = rd.cells.find((c) => c.state === "fail");
+          const live = rd.cells.some((c) => c.state === "active");
+          const pausedCell = rd.cells.find((c) => c.state === "paused");
+          return h("div", { class: "lc-cycle" },
+            h("div", { class: "hd" }, h("b", { style: "color:var(--text)" }, `第 ${rd.n} 轮`),
+              rd.why ? h("span", { class: "muted", style: "font-size:12px" }, rd.why) : null,
+              live ? h("span", { class: "live" }, "进行中") : pausedCell ? h("span", { class: "warn" }, pausedCell.why) : failed ? h("span", { class: "warn" }, `${failed.phase.label}未通过`) : rd.cells.every((c) => ["pass", "inherit"].includes(c.state)) ? h("span", { class: "s-completed", style: "font-size:12px" }, "全部通过") : null,
+              rd.interrupts ? h("span", { class: "muted", style: "font-size:11.5px" }, `中途中断 ${rd.interrupts} 次（重启 / 网络），已接着跑`) : null,
+              rd.run ? h("a", { class: "link", style: "margin-left:auto;font-size:12px", onclick: () => openRun(rd.run.id) }, `验收记录与截图（${caseCount(rd.run)}）→`) : null),
+            h("div", { class: "grid5", style: `grid-template-columns:repeat(${rd.cells.length}, minmax(0, 1fr))` }, rd.cells.map((c) => h("div", {}, h("div", { class: "muted", style: "font-size:11.5px;margin-bottom:2px" }, c.phase.label), phaseCell(c)))),
+            rd.fails.length ? h("ul", { class: "a-fails" }, rd.fails.map((c) => h("li", {}, h("b", {}, `${c.id} `), short(plainMd(c.title), 90), c.note ? h("div", { class: "muted" }, short(plainMd(c.note), 260)) : null))) : null);
+        }))];
+    })() : null,
+    prSection(d),
+    (() => {
+      // 验收：一直显示（没验过也显示，可以手动发起），最上面一行是最近一次的结论
+      // 合并前检查和合并后页面验收都是验收段的检查，放在一起按时间排
+      const runs = qa.runsFor(d.key);
+      const last = runs[0];
+      const ST = { passed: "✅ 通过", failed: "❌ 未通过", running: "◌ 验收中", queued: "⏳ 排队中", cancelled: "⊘ 已取消" };
+      const busy = runs.some((r) => r.status === "queued" || r.status === "running");
+      return [
+        h("div", { class: "section-title", style: "display:flex;align-items:center;gap:8px" }, `验收 ${runs.length || ""}`.trim(),
+          ["done", "canceled", "backlog"].includes(d.status) || busy ? null
+            : h("button", { class: "ghost", style: "margin-left:auto;font-size:12px", onclick: (e) => { e.stopPropagation(); qa.enqueue(d).then(() => toast("已排队验收", "ok")).catch(fail); } }, "发起验收")),
+        last ? h("div", { class: "muted", style: "font-size:13px;margin:0 0 6px" }, `最近一次：${ST[last.status] ?? last.status} · 用例 ${caseCount(last)}`,
+            last.cases.some((c) => c.steps?.some((st) => st.shot)) ? ` · 截图 ${new Set(last.cases.flatMap((c) => c.steps.filter((st) => st.shot).map((st) => st.shot))).size} 张（点开查看）` : "")
+          : h("div", { class: "muted", style: "font-size:13px" }, "还没有验收记录。执行完成后 Hub 会自动开始验收；也可以点「发起验收」。"),
+      runs.map((r) => h("div", { class: "run-row", onclick: () => openRun(r.id) }, runBadge2(r.status), h("span", {}, `用例 ${caseCount(r)}`),
+        h("span", { class: "tag" }, r.trigger === "post-merge" ? "合并后页面验收" : r.trigger === "manual" ? "手动重跑" : isCheck(r) ? "合并前检查" : "交付验收"),
+        h("span", { class: "muted", style: "font-size:12px" }, r.browser === "local" ? "远程 Chrome" : r.browser ? `浏览器 ${r.browser}` : r.env === "CI" ? "CI" : "排队中"),
+        r.wait && r.status === "queued" ? h("span", { class: "muted", style: "font-size:12px" }, r.wait) : null, h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt))))]; })(),
+    (() => { const q = assessRequirement(d); return h("div", { class: "section-title" }, "描述 · ", h("span", { class: "score " + (q.score >= 80 ? "hi" : q.score >= 60 ? "mid" : "lo"), title: q.dims.map((x) => `${x.ok ? "✓" : "✕"} ${x.name}`).join("\n") }, `需求评分 ${q.score}`),
+      q.dims.some((x) => !x.ok) ? h("span", { class: "muted", style: "font-weight:400" }, ` 缺少：${q.dims.filter((x) => !x.ok).map((x) => x.name).join("、")}`) : null); })(), desc,
+    h("div", { class: "section-title" }, `子工作项 ${d.childList.length ? `${d.children.done}/${d.children.total}` : ""}`),
+    h("div", {}, d.childList.map((c) => h("div", { class: "sub-row", onclick: () => openIssue(c.key) },
+      sicon(c.status), h("span", { class: "ikey" }, c.key), h("span", { class: "t" }, c.title),
+      c.activeRuns ? h("span", { class: "live" }, "执行中") : null, avatar(c.assignee)))),
+    h("div", { class: "row", style: "margin-top:4px" }, h("a", { class: "link", onclick: () => openCreate({ parent: d.key, assignee: "" }) }, "+ 添加子工作项")),
+    d.wait && !["done", "canceled"].includes(d.status) ? [h("div", { class: "section-title" }, "现在在等谁"), waitLine(d.wait, { style: "margin:0" })] : null,
+    d.handoffs?.length ? h("details", { class: "handoffs" }, h("summary", { class: "section-title", style: "cursor:pointer" }, `交接记录 ${d.handoffs.length}`),
+      h("div", { class: "timeline" }, d.handoffs.slice().reverse().map((x) => h("div", { class: "ev-sys" },
+        h("span", {}, h("b", {}, x.to === "none" ? (x.code.startsWith("orphan") ? "没人负责" : "—") : `${WAIT_TO[x.to]}${x.to === "agent" || x.to === "hub" ? ` ${x.owner}` : ""}`), " · ", x.reason,
+          h("span", { class: "muted" }, ` · ${x.endedAt ? runDur(x.at, x.endedAt) : "进行中"}${x.outcome === "rescued" ? " · 已自动恢复" : ""}`)),
+        time(x.at))))) : null,
+    h("div", {}, d.runList.length ? [h("div", { class: "section-title" }, `运行记录 ${d.runList.length}`),
+      d.runList.map((r) => h("div", { class: "run-row", title: "查看这次运行的调用树和对话记录", onclick: () => { closeDrawer(); location.hash = "#task=" + r.id; } },
+        runBadge(r.status), h("span", { class: "who" }, avatar(r.agent), r.agent), h("code", { class: "muted" }, r.id),
+        r.error ? h("span", { class: "s-failed", style: "font-size:12px" }, short(r.error, 40)) : null, time(r.startedAt)))] : null),
+    h("div", { class: "section-title" }, "动态"),
+    h("div", { class: "timeline" }, d.activity.map((c) => c.kind === "system"
+      ? h("div", { class: "ev-sys" }, h("span", {}, c.body), time(c.createdAt))
+      : h("div", { class: "ev-card " + c.kind },
+          h("div", { class: "head" }, avatar(c.author), h("b", {}, c.author), c.kind === "agent" ? h("span", { class: "tag" }, "交付") : c.kind === "lead" ? h("span", { class: "tag" }, "项目负责人") : null, time(c.createdAt)),
+          h("div", { class: "text" }, c.body)))),
+    h("div", { class: "composer" }, composer, h("div", { class: "row" }, h("button", { onclick: send }, "发送"))),
+  );
+  if (refocus) {
+    const el = $(`#drawer [data-focus-id="${refocus}"]`);
+    if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  }
+  if (keepScroll) $("#drawer").scrollTop = keepScroll;
+  } finally {
+    drawerBusy = false;
+    if (drawerDirty) { drawerDirty = false; void renderDrawer(); }
+  }
+}
+
+// ---------- 新建弹窗 ----------
+function openCreate(preset = {}) {
+  const f = {};
+  f.title = h("input", { class: "title-input", placeholder: "工作项标题" });
+  f.desc = h("textarea", { class: "desc", placeholder: "描述背景、要求和验收标准…\n智能体只能看到这里写的内容，越具体越好。" });
+  const hint = h("span", { class: "hint" });
+  const val = { status: preset.status ?? "", priority: 0, assignee: preset.assignee ?? "", parent: preset.parent ?? "" };
+  const upd = () => {
+    const st = val.status || (val.assignee ? "todo" : "backlog");
+    const go = val.assignee && st === "todo";
+    hint.className = "hint" + (go ? " go" : "");
+    hint.textContent = go ? `⚡ 创建后 ${val.assignee} 会立即开始执行` : val.assignee ? `进入「${statusOf(st).label}」，不会自动执行` : `进入「${statusOf(st).label}」，指派智能体后才会执行`;
+  };
+  const submit = async () => {
+    const title = f.title.value.trim();
+    if (!title) return f.title.focus();
+    try {
+      const i = await issuesApi.create({ projectId: curProject()?.id, title, description: f.desc.value, status: val.status || undefined, priority: Number(val.priority), assignee: val.assignee || null, parent: val.parent || null, github: val.github, linear: val.linear });
+      closeModal();
+      toast(`已创建 ${i.key}`, "ok");
+    } catch (e) { fail(e); }
+  };
+  [f.title, f.desc].forEach((el) => el.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit(); }));
+  f.title.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.metaKey && !e.ctrlKey) { e.preventDefault(); f.desc.focus(); } });
+  const proj = curProject();
+  if (!proj) return openNewProject();
+  const pushable = proj.repo && ["two_way", "push"].includes(proj.sync.mode);
+  val.github = pushable && proj.sync.pushNew;
+  val.linear = linearPushable(proj) && proj.linear.pushNew;
+  issuesApi.list(proj.id).then((all) => {
+    fill($("#modal"), h("div", { class: "modal", onclick: (e) => e.stopPropagation() },
+      h("div", { class: "dr-head" }, pbadge(proj), h("span", {}, `${proj.name} · 新建工作项`), preset.parent ? h("span", {}, `· 子项 of ${preset.parent}`) : null),
+      f.title, f.desc,
+      h("div", { class: "modal-props" },
+        select([["", "状态：自动"], ...statusOptions()], val.status, (v) => ((val.status = v), upd())),
+        select(assigneeOptions().map(([v, l]) => [v, v ? `负责人：${l}` : "负责人：未指派"]), val.assignee, (v) => ((val.assignee = v), upd())),
+        select(prioOptions().map(([v, l]) => [v, `优先级：${l}`]), val.priority, (v) => (val.priority = v)),
+        select([["", "父工作项：无"], ...all.map((x) => [x.key, `父：${x.key} ${short(x.title, 18)}`])], val.parent, (v) => (val.parent = v))),
+      pushable ? checkboxP(val.github, (on) => (val.github = on), `同时在 GitHub（${proj.repo.fullName}）创建 issue`) : null,
+      linearPushable(proj) ? checkboxP(val.linear, (on) => (val.linear = on), `同时在 Linear（${proj.linear.teamName}）创建 issue`) : null,
+      h("div", { class: "modal-foot" }, hint, h("button", { onclick: closeModal }, "取消"), h("button", { class: "primary", onclick: submit }, "创建 ⌘↵"))));
+    upd();
+    $("#modal").classList.add("open"); $("#modal").setAttribute("aria-hidden", "false");
+    setTimeout(() => f.title.focus());
+  });
+}
+function closeModal(force) {
+  if (force !== true && bd.open && bd.msgs.some((m) => m.role === "me") && !confirm("关闭后这次对话和草稿会丢失，确定关闭？")) return;
+  const wasOpen = $("#modal").classList.contains("open");
+  bd.open = false;
+  $("#modal").classList.remove("open", "builder-wrap");
+  $("#modal").setAttribute("aria-hidden", "true");
+  fill($("#modal"), );
+  if (wasOpen) restoreFocus();
+}
+$("#modal").addEventListener("click", closeModal);
+
+// ---------- 事件与快捷键 ----------
+issuesApi.onChange(() => {
+  renderProjectSwitch();
+  renderIssuesView();
+  if (viewActive("home")) debounce("home", renderHome, 150);
+  if (viewActive("project")) debounce("project", renderProjectPage, 200);
+  refreshDrawer();
+});
+$("#drawer").addEventListener("focusout", () => setTimeout(() => {
+  if (ui.pendingDrawer && !$("#drawer").contains(document.activeElement)) renderDrawer();
+}));
+$("#scrim").addEventListener("click", () => { if (qaOpen) closeRun(); if (ui.openKey) closeDrawer(); });
+$("#issueSearch").addEventListener("input", (e) => { ui.q = e.target.value; renderIssuesView(); });
+$("#showCanceled").addEventListener("change", (e) => { ui.showCanceled = e.target.checked; saveUiPrefs(); renderBoard(); });
+$("#newIssueBtn").onclick = () => openCreate();
+$("#hotfixBtn").onclick = () => openHotfix();
+
+/** Hotfix：紧急修复，创建后直接进入「进行中」并开始执行 */
+function openHotfix(preset = {}) {
+  const proj = curProject();
+  if (!proj) return openNewProject();
+  const title = h("input", { class: "title-input", placeholder: "要紧急修复的问题，如「支付回调超时导致订单卡住」" });
+  title.value = preset.title ?? "";
+  const desc = h("textarea", { class: "desc", placeholder: "现象、影响范围、复现步骤、期望结果…" }, preset.description ?? "");
+  const val = { assignee: "", github: !!proj.repo && ["two_way", "push"].includes(proj.sync.mode), linear: linearPushable(proj) };
+  const submit = async () => {
+    if (!title.value.trim()) return title.focus();
+    try {
+      const i = await issuesApi.create({ projectId: proj.id, title: title.value.trim(), description: desc.value, assignee: val.assignee || null, github: val.github, hotfix: true, linear: val.linear });
+      closeModal(true);
+      toast(`⚡ ${i.key} 已创建，${i.assignee ?? "智能体"} 开始处理`, "err");
+    } catch (e) { fail(e); }
+  };
+  [title, desc].forEach((el) => el.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) submit(); }));
+  fill($("#modal"), h("div", { class: "modal", onclick: (e) => e.stopPropagation() },
+    h("div", { class: "dr-head" }, pbadge(proj), h("span", {}, `${proj.name} · `), h("span", { class: "label hot" }, "⚡ HOTFIX")),
+    title, desc,
+    h("div", { class: "modal-props" },
+      select([["", "负责人：按内容自动选择"], ...agentNames().map((n) => [n, `负责人：${n}`])], val.assignee, (v) => (val.assignee = v)),
+      val.github ? checkboxP(val.github, (on) => (val.github = on), `同时在 GitHub（${proj.repo.fullName}）创建 issue`) : null,
+      linearPushable(proj) ? checkboxP(val.linear, (on) => (val.linear = on), `同时在 Linear（${proj.linear.teamName}）创建 issue`) : null),
+    h("div", { class: "modal-foot" }, h("span", { class: "hint go", style: "color:var(--failed)" }, "直接进入「进行中」，紧急优先级，照常走完测试与评审"),
+      h("button", { onclick: () => closeModal() }, "取消"), h("button", { class: "primary", style: "background:var(--failed);border-color:var(--failed)", onclick: submit }, "创建并立即开始 ⌘↵"))));
+  $("#modal").classList.add("open"); $("#modal").setAttribute("aria-hidden", "false");
+  setTimeout(() => title.focus());
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if ($("#modal").classList.contains("open")) closeModal();
+    else if (qaOpen) closeRun();
+    else if (ui.openKey) closeDrawer();
+    return;
+  }
+  if (/INPUT|TEXTAREA|SELECT/.test(e.target.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (!$("#view-issues").classList.contains("active") || $("#modal").classList.contains("open")) return;
+  if (e.key === "c" || e.key === "C") { e.preventDefault(); openCreate(); }
+  if (e.key === "/") { e.preventDefault(); $("#issueSearch").focus(); }
+});
+function renderAssigneeFilter() {
+  const el = select([["", "全部负责人"], ["__none", "未指派"], ...agentNames().map((n) => [n, n])], ui.assignee, (v) => { ui.assignee = v; saveUiPrefs(); renderIssuesView(); }, { id: "issueAssignee" });
+  $("#issueAssignee").replaceWith(el);
+}
+function initIssues() {
+  renderProjectSwitch();
+  renderHome();
+  loadRuntimes();
+  renderBell();
+  renderAssigneeFilter();
+  renderBoard();
+  const m = /issue=([\w-]+)/.exec(location.hash);
+  if (m) openIssue(m[1]);
+}

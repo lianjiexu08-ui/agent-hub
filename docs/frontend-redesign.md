@@ -172,7 +172,7 @@ public/assets/
   settings/   project.js  agents.js  automation.js  models.js  notify.js  guard.js  diagnose.js
 ```
 
-- 先只搬不改：把现有代码按板块搬进模块、全局变量收进 `core/state.js`，页面行为不变。
+- 先只搬不改（已完成，2026-12-02）：`app.js` 按原有的 24 个板块拆成按顺序加载的普通脚本（`core-*.js`、`view-*.js`、`set-*.js`，放在 `public/assets/` 下，静态资源路由只支持一层目录），共用全局作用域，内容与原文件逐行一致。没有直接改成原生模块：模块要把几百个跨板块引用都写成导入导出，不再是「只搬不改」；改版时每个新页面再写成模块。
 - 再在新结构上改版，旧页面逐个替换。
 - 加页面冒烟检查：演示模式起 Hub，逐个打开每个页面，确认没有控制台报错、关键元素存在，纳入 `npm test`。这次改版期间我用的截图脚本就是它的雏形。
 

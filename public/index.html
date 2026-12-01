@@ -133,6 +133,30 @@
 <div class="modal-wrap" id="modal" role="dialog" aria-modal="true" aria-label="对话框" aria-hidden="true" tabindex="-1"></div>
 <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 
-<script src="/assets/app.js" defer></script>
+<!-- 前端按板块拆成多个普通脚本（不是模块），按这个顺序加载，共用全局作用域；不引入构建工具 -->
+<script src="/assets/core-base.js" defer></script>
+<script src="/assets/core-model.js" defer></script>
+<script src="/assets/core-data.js" defer></script>
+<script src="/assets/view-issues.js" defer></script>
+<script src="/assets/view-studio.js" defer></script>
+<script src="/assets/view-builder.js" defer></script>
+<script src="/assets/core-settings-api.js" defer></script>
+<script src="/assets/core-views.js" defer></script>
+<script src="/assets/core-projects.js" defer></script>
+<script src="/assets/view-new-project.js" defer></script>
+<script src="/assets/set-project.js" defer></script>
+<script src="/assets/set-models.js" defer></script>
+<script src="/assets/view-center.js" defer></script>
+<script src="/assets/view-home.js" defer></script>
+<script src="/assets/set-lead.js" defer></script>
+<script src="/assets/view-issue-code.js" defer></script>
+<script src="/assets/view-testing.js" defer></script>
+<script src="/assets/set-runtimes.js" defer></script>
+<script src="/assets/view-automation.js" defer></script>
+<script src="/assets/set-guard.js" defer></script>
+<script src="/assets/set-knowledge.js" defer></script>
+<script src="/assets/view-issue-ext.js" defer></script>
+<script src="/assets/view-insights.js" defer></script>
+<script src="/assets/core-boot.js" defer></script>
 </body>
 </html>
