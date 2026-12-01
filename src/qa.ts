@@ -143,7 +143,8 @@ export class QA implements QAPort {
    */
   private lite(r: QARun): QARun & { lite?: boolean } {
     if (r.status === "running" || r.status === "queued") return r;
-    return { ...r, lite: true, cases: r.cases.map((c) => ({ ...c, steps: c.steps.map((st) => ({ ...st, cmd: "" })) })) };
+    // 列表、卡片、详情摘要只看步骤的状态、截图、是不是断言；其余（命令、说明、报错、时间）打开详情时再取
+    return { ...r, lite: true, cases: r.cases.map((c) => ({ ...c, steps: c.steps.map((st) => ({ status: st.status, cmd: "", desc: "", ...(st.shot ? { shot: st.shot } : {}), ...(st.assert ? { assert: st.assert } : {}), ...(st.found ? { found: st.found } : {}) }) as typeof st) })) };
   }
   fullRun(id: string): QARun | null { return this.run(id) ?? null; }
   state() { return { runs: this.runs().slice(-200).map((r) => this.lite(r)), settings: this.settings.get().qa, browsers: this.browsers, browserReady: this.browserOn, engine: this.previews?.engine() ?? (this.cliDevEye ? "deveye" : null), deveyeInstalled: this.cliDevEye }; }
