@@ -34,6 +34,8 @@ export interface CliExecutor {
   fallbacks?(agent: Agent): { runtime: string; model: string }[];
   /** 上一个 Hub 进程交接过来、还在跑的运行：只能用它原来的底座和模型 */
   adoptInfo?(taskId: string): { runtime: string; model: string } | null;
+  /** 用一个极小的请求试这个底座 + 模型现在能不能用（探额度是否恢复） */
+  probe?(runtime: string, model: string): Promise<boolean>;
   run(task: Task, agent: Agent, ctx: { system: string; signal: AbortSignal; heartbeat: () => void; /** 运行中的对话记录（增量，给界面实时看） */ progress?: (transcript: BetaMessageParam[]) => void; /** 不续原来的会话（兜底换了底座） */ fresh?: boolean; /** 到目前为止的用量（边跑边报，被打断也能记账） */ usage?: (u: { cost: number; inputTokens: number; outputTokens: number }) => void }): Promise<{ result: string; cost?: number; inputTokens?: number; outputTokens?: number; transcript?: BetaMessageParam[] }>;
 }
 
@@ -44,6 +46,8 @@ export interface RuntimeHooks {
   systemExtra?(task: Task, agent: Agent): string;
   /** 某个底座 + 模型被判为暂时用不了（until 之前避开）；鉴权类问题要人处理 */
   modelDown?(key: string, reason: string, until: number): void;
+  /** 探到被避开的模型（余额不足）已经恢复 */
+  modelRestored?(key: string): void;
   /** 这次运行换一套底座 / 模型来跑（例如返工多次后升级到更强的模型）；返回 null 表示照智能体自己的配置 */
   agentFor?(task: Task, agent: Agent): Agent | null;
   /** CLI 底座兜底换了模型（from → to），reason 是原来那个的报错 */
@@ -233,6 +237,23 @@ export class Runtime {
   private saveDown() {
     const live = [...this.down].filter(([, t]) => t > Date.now());
     this.store.docPut("meta", "modelsDown", { id: "modelsDown", list: live, info: Object.fromEntries(live.map(([k]) => [k, this.downInfo.get(k)]).filter(([, v]) => v)) });
+  }
+  private probedAt = new Map<string, number>();
+  /**
+   * 余额不足的模型：每 10 分钟用一个极小的请求探一次额度（不带任何上下文，花费可以忽略），
+   * 探通了就恢复，工作项接着跑。不拿正在等的工作项去试——一次就要带十几万上下文。
+   */
+  async probeDown(everyMs = 10 * 60_000): Promise<string[]> {
+    if (!this.cli?.probe) return [];
+    const back: string[] = [];
+    for (const [key, info] of this.downInfo) {
+      if (!this.down.get(key) || this.down.get(key)! <= Date.now() || info.kind !== "余额不足") continue;
+      if (Date.now() - (this.probedAt.get(key) ?? 0) < everyMs) continue;
+      this.probedAt.set(key, Date.now());
+      const [rt, model] = key.split("|");
+      if (await this.cli.probe(rt, model).catch(() => false)) { this.restoreModel(key); this.hooks.modelRestored?.(key); back.push(key); }
+    }
+    return back;
   }
   /** 人工恢复一个被避开的模型（比如刚配好了供应商） */
   restoreModel(key: string) { this.down.delete(key); this.downInfo.delete(key); this.saveDown(); }

@@ -23,7 +23,7 @@ import type { Settings } from "./settings.ts";
 import { failureExcerpt, type CiStatus, type GitHub } from "./github.ts";
 import { pickState, statusForStateType, type Linear, type LinearState } from "./linear.ts";
 import type { Workspace } from "./workspace.ts";
-import { backoffMs, isTransientError, quotaReset } from "./transient.ts";
+import { backoffMs, isTransientError, quotaReset, balanceExhausted } from "./transient.ts";
 export { quotaReset };
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -297,6 +297,11 @@ export class Work {
         const [rt, model] = key.split("|");
         this.notify.push("budget", `模型 ${model || rt} 无法使用，需要你处理`, `${rt}${model ? ` ${model}` : ""} 报错：${reason.slice(0, 200)}。看起来是密钥失效、未登录或余额不足，请重新配置。在 ${new Date(until).toLocaleTimeString()} 之前，用到它的智能体会自动改用兜底链里的其他模型。`, null);
       },
+      modelRestored: (key) => {
+        const [rt, model] = key.split("|");
+        this.balanceOkAt = Date.now();
+        this.notify.push("budget", `模型 ${model || rt} 额度已恢复`, `Hub 探到 ${rt}${model ? ` ${model}` : ""} 可以用了，之前因余额不足停下的工作项会接着跑。`, null);
+      },
       retrying: (task, model, n, reason, waitMs) => {
         const root = task.parentId ? this.store.getTask(task.rootId) ?? task : task;
         const i = root.issueId != null ? this.getIssue(root.issueId) : null;
@@ -373,7 +378,7 @@ export class Work {
     const L = this.leadOf(i);
     const R = this.store.docGet<{ phaseTimeout?: { sla?: Record<string, number> }; retryFailed?: { on?: boolean; times?: number } }>("auto", "rules");
     const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "queued" || r.status === "running");
-    const quota = !run && last?.status === "failed" && i.status === "todo" ? quotaReset(last.error, new Date(last.updatedAt)) : null;
+    const quota = !run && last?.status === "failed" && i.status === "todo" ? this.quotaOf(last) : null;
     return {
       status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, blocked: !!i.blocked?.length, leadDeciding: !!i.leadDeciding,
       budgetHold: !!i.budgetHold, waitingDeps: !!i.waitingDeps, waitingRestart: !!i.waitingRestart,
@@ -627,7 +632,7 @@ export class Work {
       /** 现在在等谁（交接记录）：to 去向 · owner 具体是谁 · reason 原因 · since 从什么时候 · due 最晚什么时候该有结果 */
       wait: this.waitOf(i.id),
       /** 上次运行因额度用完失败：预计恢复时间（之后哨兵自动续跑） */
-      quotaUntil: last?.status === "failed" && i.status === "todo" ? quotaReset(last.error, new Date(last.updatedAt))?.toISOString() ?? null : null,
+      quotaUntil: last?.status === "failed" && i.status === "todo" ? this.quotaOf(last)?.toISOString() ?? null : null,
       /** 运行已提交但还在等并发槽位 */
       queued: !!last && last.status === "pending",
       lastRun: last ? { id: last.id, status: last.status === "pending" ? "running" : last.status, error: last.error, agent: last.agent, startedAt: last.createdAt } : null,
@@ -3435,6 +3440,13 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       setTimeout(() => this.postMergeQa(i.id), 2000 + n++ * 500);
     }
     return n;
+  }
+  /** 最近一次 Hub 探到额度恢复的时间：在这之前因「余额不足」失败的运行不再等 */
+  balanceOkAt = 0;
+  /** 运行因额度失败时的预计恢复时间；余额不足的，探到额度恢复后立刻算恢复 */
+  private quotaOf(t: Task): Date | null {
+    if (balanceExhausted(t.error) && this.balanceOkAt > Date.parse(t.updatedAt)) return null;
+    return quotaReset(t.error, new Date(t.updatedAt));
   }
   postMergeQa(id: number) {
     const i = this.getIssue(id);

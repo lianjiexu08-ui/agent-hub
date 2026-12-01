@@ -65,7 +65,9 @@ out({ type: "agent_end", messages: [] });
     assert.equal((s.cfg.mcpServers.hub as unknown as { timeout: number }).timeout, 86400);
     assert.equal(existsSync(join(cwd, ".pi/mcp.json")), false, "运行结束清理掉");
     assert.equal(out.result, "完成了，PR 已提交");
-    assert.deepEqual([out.inputTokens, out.outputTokens, out.cost], [170, 15, 0]);
+    // pi 没给价格（cost 0）时按 Hub 的价格估算（这里没配，按 $4 / $20）：不再记成 0，预算熔断才拦得住
+    assert.deepEqual([out.inputTokens, out.outputTokens], [170, 15]);
+    assert.ok(out.cost! > 0, String(out.cost));
     assert.equal(out.transcript?.filter((m) => m.role === "assistant").length, 2);
   } finally { process.env.PATH = oldPath; }
 });

@@ -50,8 +50,19 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
  * 认得的写法：「reset at 2026-11-26 16:16:42」（无时区按本机时间）、ISO 时间、「limit reached|<unix 秒>」（Claude Code）、
  * 「try again in 30 minutes / 45s」「resets in 2h」；认出是额度问题但没给时间时，按 15 分钟后再试。
  */
+/**
+ * 账户余额不足（网关按预估消费拦截、需要人追加额度）。和限流 / 5 小时额度不同：不会自己恢复，
+ * 定时重试只会每 15 分钟把所有单拉起来、带着十几万上下文去撞一次（11-30 夜里 289 次）。
+ * 这类按长时间算（6 小时），由 Hub 用极小的请求探额度，探通了再统一恢复。
+ */
+export function balanceExhausted(error: string | null | undefined): boolean {
+  return /insufficient_quota|insufficient[_ ](?:balance|credit|funds)|额度不足|追加额度|余额不足|credit balance is too low/i.test(error ?? "");
+}
+export const BALANCE_WAIT_MS = 6 * 3600_000;
+
 export function quotaReset(error: string | null | undefined, failedAt: Date = new Date()): Date | null {
   const e = error ?? "";
+  if (balanceExhausted(e)) return new Date(+failedAt + BALANCE_WAIT_MS);
   if (!/usage limit|rate.?limit|quota|limit (?:reached|exceeded)|hit your .{0,30}limit|too many requests|\b429\b|额度|限额|限流/i.test(e)) return null;
   const at = e.match(/reset(?:s)? (?:at|on)\s*:?\s*(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i);
   if (at) { const d = new Date(at[1].replace(" ", "T")); if (!isNaN(+d)) return d; }
@@ -93,6 +104,7 @@ export function downUntil(error: string | null | undefined, now = new Date(), st
 /** 不可用原因的简短分类，给界面看 */
 export function downKind(error: string | null | undefined): string {
   const e = error ?? "";
+  if (balanceExhausted(e)) return "余额不足";
   if (quotaReset(e)) return "额度用完";
   if (/concurren(?:t|cy) (?:request )?limit/i.test(e)) return "并发超限";
   if (/use \/login|log into a provider|not logged in|please run .{0,20}login|no api key/i.test(e)) return "本机未配置该供应商";

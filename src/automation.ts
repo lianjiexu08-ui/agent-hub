@@ -155,6 +155,11 @@ export class Automation {
   async sentinel(): Promise<number> {
     const R = this.rules();
     let acted = 0;
+    // 余额不足的模型：用极小的请求探额度，恢复了就放行（不靠每 15 分钟拿工作项去撞）
+    try {
+      const back = await this.runtime.probeDown();
+      if (back.length) { this.addLog("retry", `额度恢复：${back.map((k) => k.split("|")[1] || k).join("、")}`); acted++; }
+    } catch { /* 探测失败不影响其余巡检 */ }
     // 智能体运行结束后留下的进程（自测起的开发服务等）：不回收会一直占内存，直到把机器拖垮
     try {
       const reaped = this.work.reapLeftovers();

@@ -6,7 +6,7 @@
  */
 import { deniedWrites, sandboxAvailable, sandboxProfile, wrapInSandbox, writablePaths } from "./sandbox.ts";
 import { spawn, type ChildProcess } from "node:child_process";
-import { execFileSync } from "node:child_process";
+import { execFileSync, execFile } from "node:child_process";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +19,7 @@ import { cliReceipt, recordReceipt } from "./receipt.ts";
 import type { Store } from "./db.ts";
 import { PrioritySlots } from "./slots.ts";
 import { knownRuntimeModels, piCompactReserve } from "./runtimes.ts";
-import { costOf } from "./pricing.ts";
+import { costOf, cliCostOf } from "./pricing.ts";
 
 const BRIDGE = resolve(fileURLToPath(new URL("./mcp-task.ts", import.meta.url)));
 /** Hub 工具（report_phase 等测试、需求确认等人）可能阻塞很久：CLI 侧的 MCP 工具超时放到 24 小时 */
@@ -256,6 +256,25 @@ export class CliRunner implements CliExecutor {
    * 这个底座在本机能不能用这个模型：底座检测过模型清单、而这个模型不在里面 = 不能用（比如别的机器上配的供应商）。
    * 没检测过、或没指定模型（用底座默认）时视为能用。
    */
+  /**
+   * 极小的请求试一下模型能不能用（探余额是否恢复）：不带上下文、不加载项目，输出一个词。
+   * 目前只支持 pi（余额不足都出在它连的网关上）；其他底座返回 false，由人在设置里手动恢复。
+   */
+  probe(runtime: string, model: string): Promise<boolean> {
+    if (runtime !== "pi" || !model) return Promise.resolve(false);
+    return new Promise((res) => {
+      execFile("pi", ["-p", "--mode", "json", "--no-session", "--model", model, "只回复 OK"], { cwd: this.tmp, timeout: 90_000, maxBuffer: 4 * 2 ** 20 }, (err, stdout) => {
+        if (err && !stdout) return res(false);
+        let ok = false;
+        for (const line of String(stdout).split("\n")) {
+          let ev: any;
+          try { ev = JSON.parse(line); } catch { continue; }
+          if (ev.type === "message_end" && ev.message?.role === "assistant") ok = !(ev.message.stopReason === "error" || ev.message.errorMessage);
+        }
+        res(ok);
+      });
+    });
+  }
   available(runtime: string, model: string): boolean {
     if (!model) return true;
     const known = knownRuntimeModels(runtime);
@@ -420,9 +439,12 @@ export class CliRunner implements CliExecutor {
           const t = blocks.filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n").trim();
           if (t) lastText = t;
           const u = m.usage ?? {};
-          inTok += (u.input ?? 0) + (u.cacheRead ?? 0);
+          inTok += (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
           outTok += u.output ?? 0;
-          if (typeof u.cost?.total === "number") cost = (cost ?? 0) + u.cost.total;
+          // pi 只在 models.json 配了价格时给 cost；网关模型通常没配（一直是 0），按 Hub 设置的价格算
+          const own = typeof u.cost?.total === "number" && u.cost.total > 0 ? u.cost.total : null;
+          const spent = own ?? (u.input || u.output || u.cacheRead || u.cacheWrite ? cliCostOf(String(agent.cliModel || m.model || ""), u) : 0);
+          if (spent) cost = (cost ?? 0) + spent;
           report();
           // pi 在一次模型请求失败后会自动重试（auto_retry_start / auto_retry_end，默认 3 次）。
           // 这里不能一看到失败就中止，否则会抢在 pi 自己的重试之前把进程杀掉：只记下来，等最终结果再判

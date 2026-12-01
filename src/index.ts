@@ -6,7 +6,7 @@ import { serve } from "@hono/node-server";
 import { Store } from "./db.ts";
 import { Runtime, anthropicLLM, type LLM } from "./runtime.ts";
 import { makeLLM } from "./llm.ts";
-import { setPriceResolver } from "./pricing.ts";
+import { setPriceResolver, setCliPriceResolver } from "./pricing.ts";
 import { createApp } from "./server.ts";
 import { AgentSchema, McpServerSchema, ToolSchema } from "./types.ts";
 import { Settings } from "./settings.ts";
@@ -86,6 +86,7 @@ const workspace = new Workspace(join(dataDir, "workspaces"), settings.githubToke
 const sim = simulatedLLM();
 const router = makeLLM(settings);
 // 自定义模型按设置里填的价格估算花费；没填的沿用内置价格表
+setCliPriceResolver((id) => settings.get().cliPrices?.[id] ?? null);
 setPriceResolver((id) => { const m = settings.modelEntry(id); return m?.inputPrice != null && m?.outputPrice != null ? [m.inputPrice, m.outputPrice] : null; });
 const llm: LLM = {
   create: (params, opts) => (simulate ? sim.create(params, opts) : router.create(params, opts)),

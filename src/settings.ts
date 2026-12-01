@@ -87,6 +87,8 @@ export interface GlobalSettings {
    */
   escalation: { on: boolean; runtime: string; model: string; reworks: number };
   budget: BudgetConfig;
+  /** CLI 底座模型的价格（每百万 tokens，单位同预算），键为 provider/model 或模型名。没配的按 $4 / $20 估 */
+  cliPrices?: Record<string, { input: number; output: number; cacheRead?: number; cacheWrite?: number }>;
   guard: GuardConfig;
   notify: NotifyConfig;
   qa: QASettings;
@@ -1063,10 +1065,10 @@ export class Settings {
   }
   private put(s: GlobalSettings) { this.store.docPut("settings", "global", { id: "global", ...s }); }
   /** 允许前端修改的部分（不含密钥） */
-  patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback" | "escalation">>) {
+  patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "cliPrices" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback" | "escalation">>) {
     const s = this.get();
     for (const k of ["defaultModel", "defaultEffort", "models", "assistantModel"] as const) if (p[k] !== undefined) (s as any)[k] = p[k];
-    for (const k of ["runtimes", "budget", "guard", "notify", "qa", "concurrency", "fallback", "escalation"] as const) if (p[k]) (s as any)[k] = { ...(s as any)[k], ...p[k] };
+    for (const k of ["runtimes", "budget", "guard", "notify", "qa", "concurrency", "fallback", "escalation", "cliPrices"] as const) if (p[k]) (s as any)[k] = { ...(s as any)[k], ...p[k] };
     this.put(s);
   }
   private secrets(): Record<string, string> { return this.store.docGet("secrets", "global") ?? {}; }
