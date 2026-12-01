@@ -12,7 +12,7 @@ import { z } from "zod";
 import type { Store } from "./db.ts";
 import type { Runtime } from "./runtime.ts";
 import type { Agent, HubEvent, Task } from "./types.ts";
-import { assessRequirement } from "./quality.ts";
+import { assessRequirement, extractCriteria } from "./quality.ts";
 import { byPriority, priorityRank } from "./priority.ts";
 import { pickDevRole } from "./roles.ts";
 import { classify, sameWait, type Facts, type Wait } from "./handoff.ts";
@@ -91,6 +91,11 @@ export interface Issue {
   retest?: boolean;
   /** 运行结束时还在进行的验收：续跑时智能体重新汇报执行完成，直接接上这次的结果（不重新排队） */
   pendingQa?: string | null;
+  /**
+   * 每条验收标准被测试打回（发现缺陷）的次数，跨轮累计。同一条反复被不同反例打回，
+   * 说明开发在逐个补洞：第 2 次起换返工提示，第 3 次交给架构师做设计复核
+   */
+  criterionFails?: Record<string, number>;
   /** 负责人已验收完成（Hub 这边结束）；Linear 上留在 In Review 等测试同学提测，提测打回时清掉 */
   leadAccepted?: { by: string; at: string } | null;
   /**
@@ -627,6 +632,65 @@ export class Work {
       this.addComment(dep.id, "system", "system", `📌 ${this.key(src)} 有 ${fresh.length} 条验收标准要用这张单取回的数据才能验证，挂到这里：\n${fresh.map((x) => `- 「${x.title}」`).join("\n")}\n这张单拿到数据后，用它重跑 ${this.key(src)} 的这几条，结果写到 ${this.key(src)} 上。`);
       this.addComment(src.id, "system", "system", `📌 ${fresh.length} 条验收标准依赖 ${this.key(dep)} 取回的数据，这次没有验，已挂到 ${this.key(dep)} 上，数据回来后由它重跑：\n${fresh.map((x) => `- 「${x.title}」`).join("\n")}`, null);
     }
+  }
+  /**
+   * 设计复核：同一条验收标准被测试用不同反例打回第 3 次，交给架构师（没有就交给负责人）裁定：
+   * - 改法：给出设计层面的改法，开发照着改；
+   * - 缩小标准：这条在现有设计下做不到 / 过宽，改写成能做到且有价值的标准（写回描述）；
+   * - 拆单：部分反例超出本单范围（历史数据、别的模块），拆成新单，本单标准改写为剩下的部分。
+   * 返回给开发的结论；拿不到结论返回 null（照常返工）
+   */
+  private async designReview(i: Issue, criterion: string, runId: string, times: number): Promise<{ pick: string; text: string } | null> {
+    const p = this.proj(i.projectId);
+    const who = this.store.getAgent("architect") ? "architect" : this.leadOf(i)?.agent;
+    if (!p || !who) return null;
+    const key = this.key(i);
+    this.addComment(i.id, "system", "system", `🏛 「${criterion}」已被测试打回 ${times} 次（每次反例不同），交给 ${who} 做设计复核`);
+    this.emit("issue");
+    const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
+    const input = [
+      `你是项目「${p.name}」的架构师。${key}「${i.title}」的验收标准「${criterion}」已经被测试用不同的反例打回 ${times} 次，开发每次只修了那一个复现。没有人会接手，由你裁定。`,
+      `需求与验收标准：\n${i.description.slice(0, 4000)}`,
+      `这几次打回的记录（最新在前）：\n${this.testFailures(i).reverse().map((x) => x.report).join("\n\n---\n\n").slice(0, 9000)}`,
+      dir ? `代码在 ${dir}（分支相对主干的改动：git -C ${dir} diff origin/${baseOf(p)}...HEAD --stat）。只读，不要修改、提交。` : "",
+      [
+        "三选一：",
+        "- 改法：这条能做到，问题在设计。写出它依赖的不变量、设计层面的改法（数据结构 / 聚合口径 / 在哪一层保证），以及应该补的覆盖测试。",
+        "- 缩小标准：这条在现有设计下做不到或要求过宽（例如缺价混在同一桶时两种聚合数学上对不上）。给出改写后、能做到且有价值的标准，并说明理由。",
+        "- 拆单：部分反例超出本单范围（升级前的历史数据、别的模块的问题）。给出本单保留的标准写法，以及拆出去的新单标题和说明。",
+        "输出格式（每项单独一行开头）：",
+        "新标准：<缩小标准 / 拆单时必填：替换原来那条的完整写法>",
+        "拆出：<拆单时必填：新单标题>",
+        "最后一行必须是「决定：改法」「决定：缩小标准」或「决定：拆单」。",
+      ].join("\n"),
+    ].filter(Boolean).join("\n\n");
+    const r = await this.op(i.id, "design-review", () => this.runtime.callAgent(who, input, { timeoutMs: 25 * 60_000, priority: 1 })
+      .catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
+    const text = (r.result ?? "").trim();
+    const lines = text.split("\n").filter((l) => l.trim());
+    const pick = /决定[:：]\s*(改法|缩小标准|拆单)/.exec(lines.at(-1) ?? "")?.[1];
+    if (!pick) { this.addComment(i.id, "system", "system", `🏛 设计复核没有给出结论（${(r as { error?: string }).error ?? "最后一行不是「决定：…」"}），照常返工`); return null; }
+    const body = lines.slice(0, -1).filter((l) => !/^(新标准|拆出)[:：]/.test(l.trim())).join("\n").slice(-5000);
+    const newCrit = /^新标准[:：]\s*(.+)$/m.exec(text)?.[1]?.trim();
+    const split = /^拆出[:：]\s*(.+)$/m.exec(text)?.[1]?.trim();
+    const cur = this.getIssue(i.id)!;
+    const notes: string[] = [];
+    if ((pick === "缩小标准" || pick === "拆单") && newCrit) {
+      // 描述里把原来那条换成新写法（只换验收标准里那一行）
+      const ls = cur.description.split("\n");
+      const k = ls.findIndex((l) => extractCriteria(l.trim()).length && l.includes(criterion.slice(0, Math.min(30, criterion.length))));
+      if (k >= 0) { ls[k] = ls[k].replace(/^(\s*(?:[-*+]|\d+[.)、])\s*(?:\[[ xX]\]\s*)?).*$/, `$1${newCrit}（${who} 设计复核改写，原：${criterion.slice(0, 80)}）`); cur.description = ls.join("\n"); notes.push(`验收标准已改写为：${newCrit}`); }
+      cur.criterionFails = { ...(cur.criterionFails ?? {}), [criterion]: 0 };
+    }
+    this.save(cur);
+    if (pick === "拆单" && split) {
+      try {
+        const v = await this.create({ projectId: cur.projectId, title: split, description: `从 ${key} 拆出（${who} 设计复核）：\n\n${body.slice(0, 3000)}`, assignee: cur.assignee, parent: String(cur.id), status: "todo", priority: cur.priority }, who);
+        notes.push(`拆出新单 ${v.key}「${split}」`);
+      } catch (e) { notes.push(`拆单失败：${(e as Error).message}`); }
+    }
+    this.addComment(i.id, who, "lead", `🏛 设计复核：${pick}${notes.length ? `\n\n${notes.map((n) => `- ${n}`).join("\n")}` : ""}\n\n${body}`);
+    return { pick, text: `${body}${notes.length ? `\n\n${notes.join("；")}` : ""}` };
   }
   /** 等你处理的工作项，等得最久的在前 */
   waiting() {
@@ -2696,10 +2760,43 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         return this.awaitTest(task, issueId, again, prMsg, key, signal);
       }
       cur.testRetries = 0;
+      // 同一条标准被打回几次了（只数真发现缺陷的，没跑起来的不算）
+      const failedTitles = (this.qa!.run?.(t.qaRun!)?.cases ?? []).filter((c) => c.status === "failed" && !/没有汇报这条用例|测试运行(失败|已取消)/.test(c.note ?? "")).map((c) => c.title);
+      cur.criterionFails ??= {};
+      for (const ti of failedTitles) cur.criterionFails[ti] = (cur.criterionFails[ti] ?? 0) + 1;
+      const worst = failedTitles.map((ti) => [ti, cur.criterionFails![ti]] as const).sort((a, b) => b[1] - a[1])[0];
+      this.save(cur);
+      // 同一条第 3 次打回：开发在逐个补洞、或者这条在现有设计下做不到——交给架构师复核（不算一次返工、不开新一轮）
+      let design: { pick: string; text: string } | null = null;
+      if (worst && worst[1] >= 3) design = await this.runtime.waiting(task.id, () => this.designReview(this.getIssue(issueId)!, worst[0], t.qaRun!, worst[1]).catch(() => null));
+      if (design) {
+        const c3 = this.getIssue(issueId)!;
+        const tr = c3.phases.findLast((r) => r.phase === "test" && r.qaRun === t.qaRun);
+        if (tr) tr.note = `${tr.note}；同一条第 ${worst![1]} 次打回，架构师复核：${design.pick}`;
+        this.enterPhase(c3, "do");
+        this.save(c3);
+        this.emit("phase", { key, result: "fail", phase: "test" });
+        return [
+          `「${worst![0]}」已经被测试用不同的反例打回 ${worst![1]} 次。架构师做了设计复核，结论是「${design.pick}」：`,
+          design.text,
+          design.pick === "改法" ? "按架构师给的改法从设计上改，不要再只修这一次的复现。写一个覆盖这一类输入的测试（参数化 / 性质测试：枚举各种组合，断言不变量始终成立），在本地跑过再汇报。"
+            : "验收标准已按复核结论更新（见工作项描述），按新的标准完成并在本地确认后再汇报。",
+          `本次验收记录：\n${(this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note).slice(0, 5000)}`,
+          `做完后调用 report_phase(phase="do")。`,
+        ].join("\n\n");
+      }
       const fixes = cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "test" && r.result === "fail").length;
       if (fixes < MAX_FIXES) {
         const report = this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note;
         const earlier = this.testFailures(cur).filter((x) => x.run !== t.qaRun);
+        const patching = worst && worst[1] >= 2 ? [
+          `\n## 注意：「${worst[0]}」已经第 ${worst[1]} 次被打回，每次的反例都不一样`,
+          "这说明你在逐个补洞：修好一个复现，测试换个组合又能打回来。这次先停下来：",
+          "1. 写清这条标准成立依赖的不变量（例如「无论怎么分组、筛选、有没有缺价，两表合计相等，差额只在未归属行」）；",
+          "2. 从设计 / 数据结构上保证它，而不是对这次的输入打补丁；",
+          "3. 写一个覆盖这一类输入的测试：参数化或性质测试，枚举各种组合（空、混合、缺价、跨维度、边界时间……），断言不变量始终成立；",
+          "4. 如果你判断这条在现有设计下做不到（比如缺价混在同一个桶里时两种聚合在数学上就对不上），用 comment_issue 写明理由和建议的标准写法，再照常汇报——下次再被打回会交给架构师裁定。",
+        ].join("\n") : "";
         // 活动里只留结论（完整报告、复现步骤和截图在「验收」板块的这次验收里，不往这边抄一遍）
         this.addComment(cur.id, "system", "system", `✕ 测试未通过，回到「执行」修复（本轮第 ${fixes} 次返工）：${res.note}\n完整记录与截图见「验收」板块的 ${t.qaRun}`, task.id);
         this.enterPhase(cur, "do");
@@ -2709,6 +2806,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
           `测试未通过（本轮第 ${fixes} 次返工）。下面是这次验收的完整记录，先对照每条失败用例的复现步骤和报错找到原因，再改。截图是本地文件，可以直接打开看。`,
           report,
           earlier.length ? `\n## 之前几次也没通过（说明之前的修复没有解决这些，不要重复同样的改法）\n${earlier.map((x) => x.report).join("\n\n").slice(0, 8000)}` : "",
+          patching,
           `\n修好后在本地把失败用例对应的场景自己跑一遍确认，再调用 report_phase(phase="do")。`,
         ].filter(Boolean).join("\n\n");
       }

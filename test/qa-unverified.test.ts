@@ -29,15 +29,25 @@ function run(cases: unknown[], id = "qr_1") {
   return { qa, store, id };
 }
 
-test("只有「没验完」没有缺陷：标 onlyUnverified，说明里写清没发现缺陷", async () => {
+test("tester 判断本机验不了、其余都通过：没发现缺陷就按通过，不补验", async () => {
   const { qa, id } = run(CASES("passed", "passed", "unverified"));
   qa["finish"](qa.run(id)!);
   const res = await qa.wait(id);
-  assert.equal(res.passed, false, "没验完不能算通过");
-  assert.equal(res.onlyUnverified, true);
-  assert.deepEqual(res.unverified, ["c3"]);
-  assert.match(res.note, /2\/3 通过，1 条没验完（没发现缺陷）/);
-  assert.match(qa.failureReport(id), /◌ c3 标准3（没验完，不是发现缺陷）/);
+  assert.equal(res.passed, true, "代码层面没问题，验不了的不拦");
+  assert.match(res.note, /2\/3 通过，1 条本机验不了（没发现缺陷，按通过处理）/);
+});
+
+test("测试没跑起来 / 一条都没验过：没验完不能算通过，照常补验", async () => {
+  const cs = CASES("passed", "unverified"); cs[1].note = "测试智能体没有汇报这条用例（没验完，补验即可）";
+  const a = run(cs, "qr_infra");
+  a.qa["finish"](a.qa.run("qr_infra")!);
+  const r1 = await a.qa.wait("qr_infra");
+  assert.equal(r1.passed, false);
+  assert.equal(r1.onlyUnverified, true);
+  assert.match(a.qa.failureReport("qr_infra"), /◌ c2 标准2（没验完，不是发现缺陷）/);
+  const b = run(CASES("unverified", "unverified"), "qr_none");
+  b.qa["finish"](b.qa.run("qr_none")!);
+  assert.equal((await b.qa.wait("qr_none")).passed, false, "一条都没验过");
 });
 
 test("有一条真失败：不算 onlyUnverified，照常按缺陷处理", async () => {

@@ -205,7 +205,7 @@ test("负责人代为决定：同一张单一小时内最多问 3 次，防止�
   s.store.docPut("issues", i.id, i);
   let asked = 0;
   s.runtime.callAgent = (async () => { asked++; return { taskId: "t", status: "completed", result: "决定：合并", error: null, timedOut: false }; }) as never;
-  s.work.afterDeliver = (async () => {}) as never;
+  (s.work as unknown as { afterDeliver: unknown }).afterDeliver = async () => {};
   for (let k = 0; k < 5; k++) {
     // 每次决定完又回到同一个等人状态
     const cur = s.work.find(v.key); cur.pr!.guard = "改动 900 行，超过自动合并上限 800 行"; cur.mergeApproved = null; s.store.docPut("issues", cur.id, cur);

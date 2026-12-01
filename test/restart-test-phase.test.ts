@@ -326,3 +326,58 @@ test("负责人最终验收（本地交付）：页面验收通过即验收，Hu
   assert.equal(la.leadAccepts(cur), false, "不重复验收");
   cur.status = "done"; s.store.docPut("issues", cur.id, cur);
 });
+
+async function defectRun(prevFails: number, architectAnswer: string | null) {
+  const s = leadSetup(null);
+  s.store.upsertAgent(AgentSchema.parse({ name: "architect", description: "architect" }));
+  const asked: string[] = [];
+  (s.runtime as unknown as { callAgent: unknown }).callAgent = async (_a: string, input: string) => { asked.push(input); return architectAnswer == null ? { status: "failed", result: null, error: "boom" } : { status: "completed", result: architectAnswer }; };
+  const crit = "同窗合计自洽：渠道表合计 = 客户表合计";
+  s.work.qa = {
+    enqueue: () => "qr_n", runsFor: () => [], failureReport: () => "✕ c1 同窗合计自洽 → 同桶混缺价时两表不等",
+    run: () => ({ status: "failed", cases: [{ title: crit, status: "failed", note: "同桶混缺价时两表不等", steps: [] }] }),
+    wait: async () => ({ passed: false, note: "合并前检查 3/4 通过；「同窗合计自洽」未通过", cases: 4, onlyUnverified: false }),
+  } as never;
+  const p = s.work.saveProject({ name: "演示", key: "DR" });
+  const v = await s.work.create({ projectId: p.id, title: "三维度对账端点", description: `## 验收标准\n- ${crit}（差额只出现在未归属行）\n- 权限：无 billing:read 返回 403`, status: "backlog" });
+  const i = s.work.find(v.key);
+  const t0 = new Date().toISOString();
+  Object.assign(i, { status: "in_progress", assignee: "developer", cycle: 1, phase: "test", reqConfirmed: true, criterionFails: { [crit]: prevFails }, phases: [
+    { phase: "do", cycle: 1, result: "pass", startedAt: t0, endedAt: t0, note: "" },
+    { phase: "test", cycle: 1, result: "active", startedAt: t0, endedAt: null, note: "", qaRun: "qr_n" },
+  ] });
+  s.store.docPut("issues", i.id, i);
+  const task = { id: "t-dr", agent: "developer", issueId: i.id, parentId: null, rootId: "t-dr", source: "issue" } as never;
+  const out = await (s.work as unknown as { awaitTest: (t: unknown, id: number, q: string, m: string, k: string, sig: AbortSignal) => Promise<string> }).awaitTest(task, i.id, "qr_n", "", v.key, new AbortController().signal);
+  const cur = s.work.find(v.key);
+  const done = () => { cur.status = "done"; s.store.docPut("issues", cur.id, cur); };
+  return { ...s, out, cur, asked, crit, key: v.key, done };
+}
+
+test("同一条标准第 2 次被打回：返工提示要求写不变量、从设计上保证、补覆盖测试", async () => {
+  const r = await defectRun(1, null);
+  assert.match(r.out, /已经第 2 次被打回/);
+  assert.match(r.out, /不变量/);
+  assert.match(r.out, /参数化或性质测试/);
+  assert.equal(r.asked.length, 0, "还不找架构师");
+  r.done();
+});
+
+test("同一条标准第 3 次被打回：交给架构师复核；缩小标准时改写描述里那一条", async () => {
+  const r = await defectRun(2, "缺价混在同一桶时两种聚合数学上对不上。\n新标准：有价部分两表合计相等；缺价请求单列计数，不计入合计\n决定：缩小标准");
+  assert.equal(r.asked.length, 1);
+  assert.match(r.asked[0], /已经被测试用不同的反例打回 3 次/);
+  assert.match(r.out, /架构师做了设计复核，结论是「缩小标准」/);
+  assert.match(r.cur.description, /有价部分两表合计相等；缺价请求单列计数，不计入合计（architect 设计复核改写/);
+  assert.match(r.cur.description, /权限：无 billing:read 返回 403/, "其他标准不动");
+  assert.equal(r.cur.criterionFails![r.crit], 0, "改写后重新计数");
+  assert.equal(r.cur.phase, "do");
+  r.done();
+});
+
+test("架构师没给出结论：照常返工", async () => {
+  const r = await defectRun(2, null);
+  assert.match(r.out, /测试未通过/);
+  assert.match(r.work.detail(r.key).activity.map((a: { body: string }) => a.body).join("\n"), /设计复核没有给出结论/);
+  r.done();
+});

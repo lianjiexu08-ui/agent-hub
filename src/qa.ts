@@ -37,6 +37,20 @@ export interface QARun {
 }
 /** 一次验收的结论。onlyUnverified = 没有一条是「验过不符合预期」，只是有几条没验完 */
 /**
+ * Hub 自己填的「没验完」：测试任务没跑起来、被取消、超时、没汇报。这些什么都没验，要补验
+ */
+const INFRA_UNVERIFIED = /没有汇报这条用例|测试运行(失败|已取消)|验收超过 \d+ 分钟还没做完/;
+/**
+ * 「没验完」能不能直接放行：tester 真的跑了（至少一条验过且通过、没有一条发现缺陷），
+ * 剩下没验完的都是它自己判断本机验不了（要真实批次数据、线上环境…）而不是没跑起来。
+ * 代码层面没问题就过——补验多少次结果都一样（12-01 OPS-386 同一句话验了 13 次）
+ */
+function unverifiedPasses(r: { cases: { status: string | null; note?: string }[] }): boolean {
+  const unver = r.cases.filter((c) => c.status === "unverified");
+  return unver.length > 0 && !r.cases.some((c) => c.status === "failed") && r.cases.some((c) => c.status === "passed")
+    && unver.every((c) => !INFRA_UNVERIFIED.test(c.note ?? ""));
+}
+/**
  * 测试任务一律按「紧急」排 CLI 名额：验收是流水线的咽喉，开发智能体把名额占满时，
  * 按工作项自己的优先级排会一直轮不上（12-01 有验收排了 40 分钟没开始）。
  */
@@ -235,7 +249,8 @@ export class QA implements QAPort {
     const toPage = later - toDeps.length;
     const what = r.stage === "check" ? "合并前检查" : "验收";
     const tail = (toPage ? `，${toPage} 条留到合并后的页面验收` : "") + (toDeps.length ? `，${toDeps.length} 条依赖 ${[...new Set(toDeps.map((c) => c.dependsOn))].join("、")}（数据回来后由它重跑）` : "");
-    const note = r.status === "passed" ? `${what} ${ok}/${r.cases.length - later} 通过${tail}${env}`
+    const waived = r.status === "passed" && unver.length ? `，${unver.length} 条本机验不了（没发现缺陷，按通过处理）：${unver.map((c) => `「${c.title}」`).join("、").slice(0, 300)}` : "";
+    const note = r.status === "passed" ? `${what} ${ok}/${r.cases.length - later} 通过${tail}${waived}${env}`
       : r.status === "cancelled" ? `${what}已取消`
       : onlyUnverified ? `${what} ${ok}/${r.cases.length - later} 通过${tail}，${unver.length} 条没验完（没发现缺陷）：${unver.map((c) => `「${c.title}」${c.note ?? ""}`).join("；").slice(0, 600)}`
       : `${what} ${ok}/${r.cases.length - later} 通过${tail}；「${bad?.title ?? "?"}」未通过：${err}`;
@@ -377,6 +392,11 @@ export class QA implements QAPort {
       "先用能拿到的东西把能验的部分验掉（同型构造回归、单测、读代码），然后报 status=\"deferred\"，depends_on 填那张单的编号，note 写清已验了什么、还差什么数据。",
       "Hub 会把这条挂到那张单上，数据回来后由它重跑。只有确实由别的工作项负责提供的才能这样报；本来能用现有代码、测试、环境验证的照常验，不确定该找哪张单就报 unverified。",
     ].join("\n"));
+    parts.push([
+      "报 failed 之前先确认两件事，并写进 note 开头：",
+      "1. 这个反例是这个分支的改动引入的，还是历史遗留？升级 / 迁移前写入的旧数据、主干上本来就有的问题、别的工作项负责的模块，**不算本分支缺陷**，报 passed 并在 note 里写「历史遗留 / 属于 XXX」——除非验收标准明确要求处理历史数据。",
+      "2. 如果这张单之前因为同一条标准被打回过，这次是不是同一个根因？是的话写「同一根因：…」；是新的反例就写清它和上次有什么不同。",
+    ].join("\n"));
     parts.push(`判定范围：只有**这个分支的改动引入的问题**，或**本单验收标准要求解决的问题**，才判 failed。健康检查等用例里看到的问题，如果主干上本来就有（不是这个分支引入的，可以用 git diff 主干 确认改动没碰到相关代码），或者明确属于下面其他未完成工作项的范围，报 passed，并在 note 里写明「已知问题，不是本分支引入」或「属于 XXX-N」。${r.others?.length ? `\n其他未完成的工作项（标了「依赖本单」的会在本单之后接着做）：\n${r.others.map((o) => `- ${o}`).join("\n")}` : ""}`);
     if (this.browserOn && (r.browserId || (r.env !== "CI" && r.env !== "preview")))
       parts.push(`用 browser 工具操作浏览器（已为你准备好一个独立的无头浏览器）：先 navigate goto <测试环境地址>，再 snapshot --interactive-only 拿到元素编号（e1、e2…），用 click --uid eN / type --uid eN "文本" --enter / select --uid eN "选项" / wait --text "文字" 操作与断言；点击、输入后会直接返回新的元素快照，编号以最新一次为准。console --level error 看控制台报错，network --status 5xx 看失败的接口，screenshot 截图。每条浏览器用例都要真的在页面上操作，并把看到的结果写进汇报。
@@ -431,8 +451,9 @@ export class QA implements QAPort {
     clearTimeout(this.timers.get(r.id));
     this.timers.delete(r.id);
     this.previews?.stop(r.id);
-    // deferred（留到合并后页面验收）不算没通过：合并后那次会把所有标准在页面上再验一遍
-    r.status = status ?? (r.cases.some((c) => c.status === "failed" || c.status === "unverified") ? "failed" : "passed");
+    // deferred（留到合并后页面验收）不算没通过：合并后那次会把所有标准在页面上再验一遍。
+    // 本机验不了的（tester 验过能验的部分、写明缺什么才报 unverified）：没发现缺陷就按通过，不补验、不退回
+    r.status = status ?? (r.cases.some((c) => c.status === "failed") || !unverifiedPasses(r) && r.cases.some((c) => c.status === "unverified") ? "failed" : "passed");
     r.endedAt = now();
     r.cursor = null;
     const b = this.browsers.find((x) => x.runId === r.id);
