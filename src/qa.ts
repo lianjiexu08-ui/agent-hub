@@ -137,7 +137,16 @@ export class QA implements QAPort {
     }
     return (this.byIssue.get(key) ?? []).slice().reverse();
   }
-  state() { return { runs: this.runs().slice(-200), settings: this.settings.get().qa, browsers: this.browsers, browserReady: this.browserOn, engine: this.previews?.engine() ?? (this.cliDevEye ? "deveye" : null), deveyeInstalled: this.cliDevEye }; }
+  /**
+   * 状态接口里的验收记录：结束了的不带每一步的命令（占整个状态接口的大半，界面只有打开某次验收时才用），
+   * 打开时用 fullRun 取完整的。进行中、排队中的照旧带全，详情页要实时显示
+   */
+  private lite(r: QARun): QARun & { lite?: boolean } {
+    if (r.status === "running" || r.status === "queued") return r;
+    return { ...r, lite: true, cases: r.cases.map((c) => ({ ...c, steps: c.steps.map((st) => ({ ...st, cmd: "" })) })) };
+  }
+  fullRun(id: string): QARun | null { return this.run(id) ?? null; }
+  state() { return { runs: this.runs().slice(-200).map((r) => this.lite(r)), settings: this.settings.get().qa, browsers: this.browsers, browserReady: this.browserOn, engine: this.previews?.engine() ?? (this.cliDevEye ? "deveye" : null), deveyeInstalled: this.cliDevEye }; }
 
   private buildCases(i: IssueLike, webOverride?: boolean): Case[] {
     // 浏览器用例要有地方可打开、有工具可用：真实模式下必须配置了测试地址且装有 DevEye。

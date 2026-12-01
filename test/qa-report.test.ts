@@ -46,3 +46,22 @@ test("验收提示划清范围：主干已有或属于其他工作项的问题�
   assert.match(input, /这个分支的改动引入的问题/);
   assert.match(input, /S-57 前端改用新接口（依赖本单）/);
 });
+
+test("状态接口：结束了的验收不带每步的命令（打开时再取完整的）；进行中的照旧带全", () => {
+  const store = new Store(":memory:");
+  const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 2] }), { maxConcurrency: 2, maxDepth: 2, maxHops: 2 });
+  const qa = new QA(store, runtime, new Settings(store), () => undefined, true, { stepMs: 1 });
+  qas.push(qa);
+  const step = { desc: "打开页面", cmd: "browser open http://x " + "x".repeat(500), status: "passed", shot: "a.png" };
+  const base = { title: "t", projectId: "p", pr: null, hotfix: false, priority: 0, trigger: "lifecycle", browser: null, env: "", account: null, mutates: [], queuedAt: "", wait: null, cursor: null, simulated: false };
+  store.docPut("qa_runs", "qr_done", { ...base, id: "qr_done", issueKey: "A-1", status: "passed", cases: [{ id: "c1", criterion: 0, kind: "browser", title: "x", mutates: [], status: "passed", steps: [step] }] });
+  store.docPut("qa_runs", "qr_live", { ...base, id: "qr_live", issueKey: "A-2", status: "running", cases: [{ id: "c1", criterion: 0, kind: "browser", title: "x", mutates: [], status: null, steps: [step] }] });
+  const runs = qa.state().runs as unknown as { id: string; lite?: boolean; cases: { steps: { cmd: string; shot?: string; status: string }[] }[] }[];
+  const done = runs.find((r) => r.id === "qr_done")!, live = runs.find((r) => r.id === "qr_live")!;
+  assert.equal(done.lite, true);
+  assert.equal(done.cases[0].steps[0].cmd, "", "命令不带");
+  assert.equal(done.cases[0].steps[0].shot, "a.png", "截图、状态照旧带（卡片和详情摘要要用）");
+  assert.equal(live.lite, undefined);
+  assert.match(live.cases[0].steps[0].cmd, /browser open/);
+  assert.match(qa.fullRun("qr_done")!.cases[0].steps[0].cmd, /browser open/, "打开时取到完整的");
+});
