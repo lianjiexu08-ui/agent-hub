@@ -381,3 +381,32 @@ test("架构师没给出结论：照常返工", async () => {
   assert.match(r.work.detail(r.key).activity.map((a: { body: string }) => a.body).join("\n"), /设计复核没有给出结论/);
   r.done();
 });
+
+test("智能体停下来等人拍板：Hub 替它问负责人，答复交回同一个会话接着做；ask_lead 工具当场答复", async () => {
+  const s = leadSetup("c6 已转到 OPS-427 单独验收，本机验不了的不拦验收。直接汇报执行完成。");
+  const p = s.work.saveProject({ name: "演示", key: "AL" });
+  s.work.setLead(p.id, { mode: "on_demand" });
+  const v = await s.work.create({ projectId: p.id, title: "缓存失效误诊", status: "backlog" });
+  const i = s.work.find(v.key);
+  const t0 = new Date().toISOString();
+  Object.assign(i, { status: "in_progress", assignee: "developer", cycle: 4, phase: "do", reqConfirmed: true, phases: [{ phase: "do", cycle: 4, result: "active", startedAt: t0, endedAt: null, note: "" }] });
+  s.store.docPut("issues", i.id, i);
+  const task = { id: "t-al", agent: "developer", issueId: i.id, parentId: null, rootId: "t-al", source: "issue" } as never;
+  const cont = (s.work as unknown as { continuation: (t: unknown, text: string) => Promise<string | null> }).continuation.bind(s.work);
+  const more = await cont(task, "**需要负责人决定：谁能提供 D3 的原审计记录？** 若决定不让 c6 阻塞合并，请明确批准。按之前的决定未调用 report_phase(do)。");
+  assert.equal(s.asked.length, 1, "问了负责人");
+  assert.match(s.asked[0], /没有人参与|不要回答「等人」/);
+  assert.match(more!, /项目负责人已经答复/);
+  assert.match(more!, /c6 已转到 OPS-427/);
+  assert.match(more!, /report_phase\(phase="do"\)/);
+  // 普通的没走完：照常催，不问负责人
+  const plain = await cont(task, "我改完了一部分。");
+  assert.equal(s.asked.length, 1);
+  assert.match(plain!, /ask_lead/);
+  // ask_lead 工具
+  const tool = (s.runtime as unknown as { extraTools: Map<string, { run: (raw: unknown, ctx: unknown) => Promise<{ content: string }> }> }).extraTools.get("ask_lead")!;
+  const out = await tool.run({ question: "能不能放行 c6？" }, { task: { id: "t-al", issueId: i.id, parentId: null, rootId: "t-al" }, agent: { name: "developer" }, signal: new AbortController().signal });
+  assert.match(out.content, /负责人答复（以这条为准）/);
+  assert.equal(s.asked.length, 2);
+  const cur = s.work.find(v.key); cur.status = "done"; s.store.docPut("issues", cur.id, cur);
+});

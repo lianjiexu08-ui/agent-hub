@@ -303,7 +303,7 @@ export class Work {
       }
     });
     runtime.setHooks({
-      continuation: (task) => this.continuation(task),
+      continuation: (task, text) => this.continuation(task, text),
       systemExtra: (task, agent) => this.systemExtra(task, agent),
       modelDown: (key, reason, until) => {
         // 鉴权失败、余额不足这类不会自己恢复，要人去处理：主动通知
@@ -698,6 +698,38 @@ export class Work {
     }
     this.addComment(i.id, who, "lead", `🏛 设计复核：${pick}${notes.length ? `\n\n${notes.map((n) => `- ${n}`).join("\n")}` : ""}\n\n${body}`);
     return { pick, text: `${body}${notes.length ? `\n\n${notes.join("；")}` : ""}` };
+  }
+  /**
+   * 智能体需要别人拍板时（谁来决定、能不能放行、数据从哪来…）：当场交给项目负责人答复，答复回到同一次运行。
+   * 全流程无人：负责人必须给出可执行的决定；它自己也拿不准时选最保守、不阻塞的做法并写明假设。
+   */
+  async askLead(i: Issue, question: string, asker: string, runId: string | null = null): Promise<string> {
+    const p = this.proj(i.projectId);
+    const L = this.leadOf(i);
+    if (!p || !L || !this.store.getAgent(L.agent))
+      return "这个项目没有负责人智能体。按最保守、不阻塞流程的做法自行决定，把假设写进 comment_issue，然后继续。";
+    const key = this.key(i);
+    this.addComment(i.id, asker, "agent", `❓ 请负责人决定：${question.slice(0, 1500)}`, runId);
+    this.emit("issue");
+    const recent = this.comments(i.id).filter((c) => c.kind !== "system").slice(-8).map((c) => `[${c.author}] ${c.body.slice(0, 800)}`).join("\n\n");
+    const input = [
+      `你是项目「${p.name}」的负责人。${asker} 在做 ${key}「${i.title}」（当前阶段：${PHASE_LABEL[i.phase ?? ""] ?? "—"}）时需要你拍板：`,
+      question,
+      `需求与验收标准：\n${i.description.slice(0, 3000)}`,
+      `最近的记录：\n${recent}`,
+      [
+        "全流程没有人参与，你的答复就是最终决定，它会直接交回给开发接着做。要求：",
+        "- 给出明确、可执行的决定，覆盖之前任何让它「等」的指示（例如「没有新样本不要送验」这类）。",
+        "- 拿不准时选最保守、不阻塞流程的做法，写明假设；需要外部数据 / 账号 / 环境才能验证的，不要让它等——说明先做到哪一步、剩下的怎么交给验收（本机验不了的标准不拦验收）或挂到哪张单上。",
+        "- 不要回答「等人」「请人确认」：没有人会回复。",
+      ].join("\n"),
+    ].join("\n\n");
+    const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 15 * 60_000, priority: 1 })
+      .catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
+    const answer = (r.result ?? "").trim() || `负责人没能给出答复（${(r as { error?: string }).error ?? "空回复"}）：按最保守、不阻塞流程的做法自行决定，把假设写进 comment_issue，然后继续。`;
+    this.addComment(i.id, L.agent, "lead", `🧭 答复 ${asker}：\n\n${answer.slice(0, 4000)}`, runId);
+    this.leadLog(p, `答复 ${key} 的 ${asker}：${answer.replace(/\s+/g, " ").slice(0, 80)}`);
+    return answer;
   }
   /** 等你处理的工作项，等得最久的在前 */
   waiting() {
@@ -2671,7 +2703,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     return parts.join("\n\n");
   }
 
-  private continuation(task: Task): string | null {
+  private async continuation(task: Task, finalText = ""): Promise<string | null> {
     if (task.issueId == null || task.parentId !== null) return null;
     const i = this.getIssue(task.issueId);
     // 正在等人回答（需求确认等）时不催
@@ -2683,7 +2715,12 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     // 测试阶段：智能体是在等 Hub 的验收结果时停下的（多半是 report_phase(do) 被工具超时打断）。
     // 催它「完成当前阶段」会让它自己去测、去汇报测试（12-01 OPS-379 起了 3.4G 的开发服务手工测，汇报 4 次被拒）
     if (i.phase === "test") return `测试由 Hub 执行，正在进行${(() => { const q = i.phases.findLast((r) => r.phase === "test" && r.result === "active")?.qaRun; return q ? `（验收 ${q}）` : ""; })()}。你上一次 report_phase(phase="do") 多半是被工具超时打断了：现在再单独调用一次 report_phase(phase="do")（超时设 1 小时，如 \`// @options: {"timeout_ms":3600000}\`），Hub 会接上同一次验收并把结果返回给你。不要自己测，不要汇报测试或评审，也不要起开发服务。`;
-    return `你还在「${PHASE_LABEL[i.phase]}」阶段，生命周期没有走完，这次运行不能就此结束。不要只描述打算怎么做：直接动手完成当前阶段剩下的工作，然后调用 report_phase(phase="${i.phase}") 汇报结论。确实需要人来决定时，用 comment_issue 写清楚问题再结束。`;
+    // 停下来是在等人（请谁决定 / 批准 / 提供数据）：没有人会回复，Hub 替它问负责人，把答复交回同一个会话接着做
+    if (WAITING_FOR_SOMEONE.test(finalText) && this.leadOf(i)) {
+      const answer = await this.askLead(i, finalText.slice(-3000), task.agent, task.id).catch(() => null);
+      if (answer) return `你在等的决定，项目负责人已经答复（以这条为准，覆盖之前的指示）：\n\n${answer}\n\n按这个答复继续完成「${PHASE_LABEL[i.phase]}」阶段，然后调用 report_phase(phase="${i.phase}") 汇报。不要再结束运行去等人：没有人会回复；之后再需要别人拍板，调用 ask_lead 当场拿答复。`;
+    }
+    return `你还在「${PHASE_LABEL[i.phase]}」阶段，生命周期没有走完，这次运行不能就此结束。需要别人拍板就调用 ask_lead 当场拿答复，不要停下来等人（没有人会回复）。不要只描述打算怎么做：直接动手完成当前阶段剩下的工作，然后调用 report_phase(phase="${i.phase}") 汇报结论。确实需要人来决定时，用 comment_issue 写清楚问题再结束。`;
   }
   private systemExtra(task: Task, agent: { skills?: string[] }): string {
     const all = (agent.skills ?? []).map((id) => this.settings.skill(id)).filter(Boolean) as { id: string; name: string; description: string; instructions: string; always?: boolean }[];
@@ -4183,6 +4220,16 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       input_schema: { type: "object", properties: { issue: ref, title: { type: "string" }, description: { type: "string" }, status: { type: "string", enum: ["backlog", "todo", "in_progress", "in_review", "canceled"] }, reason: { type: "string", description: "设为 canceled 时必填：为什么取消，比如「与 S2T-52 重复」" }, assignee: { type: "string" }, priority: { type: "integer" }, labels: { type: "array", items: { type: "string" } }, depends_on: { type: "array", items: { type: "string" }, description: "依赖的工作项编号；传空数组表示移除全部依赖" } }, required: ["issue"], additionalProperties: false },
     }, wrap(z.object({ issue: z.string(), title: z.string().optional(), description: z.string().optional(), status: z.string().optional(), reason: z.string().optional(), assignee: z.string().optional(), priority: z.number().int().optional(), labels: z.array(z.string()).optional(), depends_on: z.array(z.string()).optional() }), async ({ issue, depends_on, ...patch }, task, agent) => `已更新 ${(await this.update(this.find(issue, ownOf(task)).id, { ...patch, ...(depends_on ? { dependsOn: depends_on } : {}) }, agent)).key}`));
     this.runtime.addTool({
+      name: "ask_lead",
+      description: "需要别人拍板时调用（能不能放行、选哪种做法、数据从哪来、之前的指示还算不算数…）：项目负责人当场答复，答复就是最终决定。全流程没有人参与，不要结束运行去等人的回复——用这个。",
+      input_schema: { type: "object", properties: { question: { type: "string", description: "要决定的事：现状、选项、你的倾向" } }, required: ["question"], additionalProperties: false },
+    }, wrap(z.object({ question: z.string().min(1) }), async ({ question }, task, agent) => {
+      const own = ownOf(task);
+      const i = own != null ? this.getIssue(own) : undefined;
+      if (!i) return "当前不在工作项里，按最保守的做法自行决定。";
+      return `负责人答复（以这条为准）：\n${await this.askLead(i, question, agent, task.id)}`;
+    }));
+    this.runtime.addTool({
       name: "comment_issue",
       description: "在工作项下发表评论，用于记录进展、提问或交接。",
       input_schema: { type: "object", properties: { issue: ref, body: { type: "string" } }, required: ["issue", "body"], additionalProperties: false },
@@ -4203,8 +4250,11 @@ const LIFECYCLE_GUIDE = `## 工作方式（生命周期）
 2. plan：${PHASE_HINT.plan}
 3. do：${PHASE_HINT.do} 完成后 Hub 会自动安排测试，并把结果作为 report_phase 的返回告诉你。**这次调用会一直等到验收结束（常常要十几到几十分钟）**：单独调用它，不要和别的工具放在一起；在 codemode / 脚本里调用时把超时设到 1 小时（如 \`// @options: {"timeout_ms":3600000}\`）。中途被超时打断就再调用一次 report_phase(phase="do")，Hub 会接上同一次验收。测试由 Hub 执行，不要自己汇报测试阶段。
 4. review：${PHASE_HINT.review}
-评审通过后，输出最终交付内容作为回复。`;
+评审通过后，输出最终交付内容作为回复。
+全流程没有人参与：需要别人拍板（能不能放行、选哪种做法、数据从哪来）时调用 ask_lead，项目负责人当场答复；不要结束运行去等人的回复或批准——没有人会回复，运行会被判为没走完。`;
 
+/** 智能体最后一句话是在等别人（决定 / 批准 / 确认 / 提供数据 / 回复）：这种停下来不是没干完，是在等人 */
+const WAITING_FOR_SOMEONE = /(请|需要|等待?|待)[^。\n]{0,24}(负责人|人|你|需求方|管理员|授权|谁)?[^。\n]{0,12}(决定|拍板|批准|确认|回复|答复|回填|提供|指定|授权)|谁能提供|收到[^。\n]{0,20}(批准|决定|证据|数据)前/;
 /** 中断后从哪个阶段继续：测试阶段由「执行」完成时的汇报触发，所以回到执行（代码已在，确认后重新汇报即可） */
 const resumePoint = (p: Phase): Phase => (p === "test" ? "do" : p);
 /** 读 CI 失败的原因，给人看的说法 */

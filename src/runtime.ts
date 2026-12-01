@@ -41,7 +41,7 @@ export interface CliExecutor {
 
 export interface RuntimeHooks {
   /** 智能体结束回合时调用；返回字符串则作为用户消息续跑 */
-  continuation?(task: Task, finalText: string): string | null;
+  continuation?(task: Task, finalText: string): string | null | Promise<string | null>;
   /** 追加到系统提示词的内容（技能目录等） */
   systemExtra?(task: Task, agent: Agent): string;
   /** 某个底座 + 模型被判为暂时用不了（until 之前避开）；鉴权类问题要人处理 */
@@ -521,7 +521,7 @@ export class Runtime {
         let turns = 1;
         let transcript = out.transcript ?? null;
         while (!controller.signal.aborted) {
-          const more = this.hooks.continuation?.(this.store.getTask(id)!, out.result ?? "");
+          const more = await this.hooks.continuation?.(this.store.getTask(id)!, out.result ?? "");
           if (!more) break;
           const sofar = transcript;
           last = { cost: 0, inputTokens: 0, outputTokens: 0 };
@@ -607,7 +607,7 @@ export class Runtime {
         switch (response.stop_reason) {
           case "end_turn":
           case "stop_sequence": {
-            const more = this.hooks.continuation?.(this.store.getTask(id)!, finalText(response));
+            const more = await this.hooks.continuation?.(this.store.getTask(id)!, finalText(response));
             if (more) {
               messages.push({ role: "user", content: more });
               this.store.saveMessages(id, messages);
