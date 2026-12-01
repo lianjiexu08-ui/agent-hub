@@ -186,3 +186,12 @@ test("全流程无人：已合并的单按负责人验收流转；已指派没�
   assert.equal(waitMerge.code, "merge");
   assert.equal(waitMerge.rescue, "lead", "等人合并：到期交给负责人");
 });
+
+test("从 Linear 导入、没指派智能体、Hub 没跑过的单：人在 Linear 上处理，不算卡住、不等人", () => {
+  const w = classify({ ...base, status: "in_review", assignee: null, lastRun: null, lifecycleDone: false, stuck: "显示待审核，但生命周期没有走完" } as Facts);
+  assert.equal(w.code, "unowned");
+  assert.equal(w.to, "none");
+  assert.equal(w.rescue ?? null, null);
+  // 指派了智能体的照常处理
+  assert.notEqual(classify({ ...base, status: "in_review", lifecycleDone: false, stuck: "x" } as Facts).code, "unowned");
+});

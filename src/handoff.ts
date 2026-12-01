@@ -84,6 +84,9 @@ export function classify(f: Facts): Wait {
   const none = (code: string, reason: string): Wait => ({ to: "none", owner: "", code, reason, dueMin: null });
 
   if (f.status === "done" || f.status === "canceled") return none("closed", f.status === "done" ? "已完成" : "已取消");
+  // 从 Linear 导入、没有指派智能体、Hub 也没跑过的：人在 Linear 上处理的单，不是 Hub 流程里的，不算卡住、不等人
+  if (!f.assignee && !f.run && !f.lifecycleDone && !f.lastRun && (f.status === "in_review" || f.status === "in_progress"))
+    return none("unowned", "没有指派智能体，在 Linear 上由人处理，Hub 不接手");
   if (f.stuck) return human("stuck", `自动恢复两次仍然卡住：${f.stuck}`);
 
   // —— 有运行在跑：球在智能体、验收、或等人回答问题 ——

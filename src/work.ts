@@ -3923,6 +3923,11 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   }
 
   private reconcile() {
+    // 负责人代为决定是内置底座的调用，重启时不会交接：做到一半被打断的，记录已标为「问过」、再也不会问。
+    // 还在等人的统统重新交给负责人（决定过的单状态已经变了，不会有未结束的等人记录）
+    const reopened = this.store.handoffsOpen().filter((h) => h.to === "human" && h.rescue === "lead" && h.handled);
+    for (const h of reopened) this.store.handoffPatch(h.id, { handled: 0 });
+    if (reopened.length) console.log(`[系统] ${reopened.length} 条等人的记录重新交给负责人决定`);
     const healed = this.healActiveRuns();
     if (healed) console.warn(`修正了 ${healed} 个「在跑却显示待办」的工作项`);
     for (const i of this.issues().filter((x) => x.status === "in_review" && x.lifecycleDone && !x.pr && !this.activeRun(x.id)))
