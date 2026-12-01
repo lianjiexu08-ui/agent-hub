@@ -2552,7 +2552,21 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   private async reportPhase(task: Task, input: { phase: Phase; result: "pass" | "fail"; note: string }, signal: AbortSignal): Promise<string> {
     const i = this.getIssue(task.issueId!);
     if (!i) throw new WorkError("工作项不存在");
-    const rec = i.phases.findLast((r) => r.result === "active");
+    let rec = i.phases.findLast((r) => r.result === "active");
+    // 阶段记录丢了（运行在两个阶段的交界处被打断：测试已过、评审还没建起来）：智能体汇报的正好是
+    // 本轮上一个已完成阶段的下一步，就补上这条记录再登记。拒绝的话结论丢失、单子会被当成没走完、平白多开一轮。
+    // 测试阶段由 Hub 跑，不能这样补
+    if (!rec && i.status === "in_progress" && input.phase !== "test") {
+      const last = i.phases.findLast((r) => r.cycle === i.cycle && r.result === "pass");
+      const next = last ? PHASES[PHASES.indexOf(last.phase) + 1] : "understand";
+      if (next === input.phase || i.resumeFrom === input.phase) {
+        this.enterPhase(i, input.phase);
+        i.resumeFrom = null;
+        this.save(i);
+        this.addComment(i.id, "system", "system", `⟳ 「${PHASE_LABEL[input.phase]}」阶段的记录在运行被打断时丢了，按这次汇报补上`, task.id);
+        rec = i.phases.at(-1)!;
+      }
+    }
     if (!rec || !i.phase) throw new WorkError("当前没有进行中的阶段");
     // Hub 重启时智能体正挂在 report_phase(do) 上等测试：桥重连后会重发这次汇报，接着等原来那次测试，不重新排
     if (input.phase === "do" && rec.phase === "test") {
@@ -3631,6 +3645,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   }
 
   // ======================= 哨兵用 =======================
+  // testing：智能体在等 Hub 干活（验收、视觉评审、交付收尾、等 CI…），不是卡住——它的运行在这期间没有心跳。
+  // 12-01 OPS-376：测试刚过、视觉评审还在做，哨兵判「无响应」把运行停了，评审阶段没建起来，评审结论登记不进去
   health() {
     return this.store.listTasks({ status: "running", limit: 500 }).filter((t) => t.issueId != null && t.parentId === null).map((t) => {
       const i = this.getIssue(t.issueId!);
@@ -3639,7 +3655,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       const mins = (iso: string) => (Date.now() - new Date(iso).getTime()) / 60000;
       const lastChild = this.store.listTasks({ rootId: t.id, limit: 1 })[0];
       const beat = [t.updatedAt, lastChild?.updatedAt].filter(Boolean).sort().at(-1)!;
-      return { key: this.key(i), title: i.title, projectId: i.projectId, agent: t.agent, phase: rec?.phase ?? null, phaseMin: rec ? mins(rec.startedAt) : 0, idleMin: mins(beat), blocked: !!i.blocked, blockedMin: i.blocked ? mins(i.phases.findLast((p) => p.result === "blocked")?.startedAt ?? t.createdAt) : 0, testing: rec?.phase === "test", canBoost: this.canBoost(i) };
+      return { key: this.key(i), title: i.title, projectId: i.projectId, agent: t.agent, phase: rec?.phase ?? null, phaseMin: rec ? mins(rec.startedAt) : 0, idleMin: mins(beat), blocked: !!i.blocked, blockedMin: i.blocked ? mins(i.phases.findLast((p) => p.result === "blocked")?.startedAt ?? t.createdAt) : 0, testing: rec?.phase === "test" || this.hubOps.has(i.id), canBoost: this.canBoost(i) };
     }).filter(Boolean);
   }
   async sentinelAct(ref: string, action: string, extra: { minutes?: number; to?: string; alive?: boolean } = {}) {

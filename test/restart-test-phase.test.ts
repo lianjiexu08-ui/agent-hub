@@ -97,3 +97,60 @@ test("测试阶段还没排上验收就被重启打断：重发的 report_phase(
   cur.status = "done";
   store.docPut("issues", cur.id, cur);
 });
+
+test("测试已过、评审阶段记录还没建起来就被打断：智能体汇报评审结论时补上记录照常登记，不报「没有进行中的阶段」", async () => {
+  const store = new Store(":memory:");
+  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
+  const settings = new Settings(store);
+  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const p = work.saveProject({ name: "演示", key: "RV" });
+  const v = await work.create({ projectId: p.id, title: "对账窄表", status: "backlog" });
+  const i = work.find(v.key);
+  const t0 = new Date().toISOString();
+  Object.assign(i, { status: "in_progress", assignee: "developer", cycle: 3, phase: null, reqConfirmed: true, phases: [
+    { phase: "understand", cycle: 3, result: "pass", startedAt: t0, endedAt: t0, note: "" },
+    { phase: "plan", cycle: 3, result: "pass", startedAt: t0, endedAt: t0, note: "" },
+    { phase: "do", cycle: 3, result: "pass", startedAt: t0, endedAt: t0, note: "" },
+    { phase: "test", cycle: 3, result: "pass", startedAt: t0, endedAt: t0, note: "合并前检查 4/4 通过" },
+  ] });
+  store.docPut("issues", i.id, i);
+  const task = { id: "t-rv", agent: "developer", issueId: i.id, parentId: null, rootId: "t-rv", source: "issue" } as never;
+  const report = (x: unknown) => (work as unknown as { reportPhase: (t: unknown, x: unknown, s: AbortSignal) => Promise<string> }).reportPhase(task, x, new AbortController().signal);
+  const out = await report({ phase: "review", result: "fail", note: "c1 会丢账" });
+  assert.doesNotMatch(out, /没有进行中的阶段/);
+  const cur = work.find(v.key);
+  const rv = cur.phases.find((r) => r.cycle === 3 && r.phase === "review");
+  assert.equal(rv?.result, "fail", "评审结论登记上了");
+  assert.match(rv!.note, /c1 会丢账/);
+  // 测试阶段由 Hub 跑：不能这样补
+  Object.assign(cur, { phase: null, phases: cur.phases.filter((r) => r.phase !== "review" && r.phase !== "understand" || r.cycle !== 3 || r.phase === "understand").slice(0, 3) });
+  store.docPut("issues", cur.id, cur);
+  await assert.rejects(report({ phase: "test", result: "pass", note: "x" }), /没有进行中的阶段/);
+  const end = work.find(v.key); end.status = "done"; store.docPut("issues", end.id, end);
+});
+
+test("哨兵：智能体在等 Hub 做事（视觉评审、交付收尾）时算作等待，不当成无响应", async () => {
+  const store = new Store(":memory:");
+  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
+  const settings = new Settings(store);
+  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const p = work.saveProject({ name: "演示", key: "HB" });
+  const v = await work.create({ projectId: p.id, title: "x", status: "backlog" });
+  const i = work.find(v.key);
+  Object.assign(i, { status: "in_progress", assignee: "developer", cycle: 1, phase: "do", phases: [{ phase: "do", cycle: 1, result: "active", startedAt: new Date().toISOString(), endedAt: null, note: "" }] });
+  store.docPut("issues", i.id, i);
+  const t = runtime.submit("developer", "x", { source: "issue", issueId: i.id });
+  store.updateTask(t.id, { status: "running" });
+  const row = () => (work.health() as { key: string; testing: boolean }[]).find((x) => x.key === v.key)!;
+  assert.equal(row().testing, false);
+  let release!: () => void;
+  const hold = new Promise<void>((r) => { release = r; });
+  const op = (work as unknown as { op: (id: number, name: string, fn: () => Promise<void>) => Promise<void> }).op(i.id, "visual-review", () => hold);
+  assert.equal(row().testing, true, "视觉评审期间算作等待");
+  release(); await op;
+  assert.equal(row().testing, false);
+  runtime.cancel(t.id);
+  const end = work.find(v.key); end.status = "done"; store.docPut("issues", end.id, end);
+});
