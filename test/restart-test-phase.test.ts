@@ -37,7 +37,8 @@ test("重启时正在验收：退回执行阶段，续跑提示要求重新 repo
   assert.equal(cur.phases.find((r) => r.phase === "test")?.result, "cancelled");
   const input = (work as unknown as { continueInput: (x: typeof cur) => string }).continueInput(cur);
   assert.match(input, /report_phase\(phase="do"\)/);
-  assert.match(input, /不要自己汇报测试阶段/);
+  assert.match(input, /不要重做执行阶段，也不要自己测试或汇报测试阶段/);
+  assert.match(input, /超时设 1 小时/);
   // 不让 3 秒后的自动续跑真的拉起运行
   cur.status = "done";
   store.docPut("issues", cur.id, cur);
@@ -152,5 +153,51 @@ test("哨兵：智能体在等 Hub 做事（视觉评审、交付收尾）时算
   release(); await op;
   assert.equal(row().testing, false);
   runtime.cancel(t.id);
+  const end = work.find(v.key); end.status = "done"; store.docPut("issues", end.id, end);
+});
+
+test("运行在等验收时结束（工具超时）：测试不记失败；验收还在跑的，下次汇报执行完成直接接上同一次验收", async () => {
+  const store = new Store(":memory:");
+  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
+  const settings = new Settings(store);
+  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const runs: Record<string, { status: string }> = { qr_live: { status: "running" } };
+  const enqueued: string[] = [];
+  let resolveWait!: (v: unknown) => void;
+  work.qa = {
+    enqueue: () => { enqueued.push("x"); return "qr_new"; },
+    wait: (id: string) => new Promise((r) => { if (id === "qr_live") resolveWait = r; }),
+    runsFor: () => [],
+    run: (id: string) => runs[id] ?? null,
+  } as never;
+  const p = work.saveProject({ name: "演示", key: "PQ" });
+  const v = await work.create({ projectId: p.id, title: "成本对账页", status: "backlog" });
+  const i = work.find(v.key);
+  const t0 = new Date().toISOString();
+  Object.assign(i, { status: "in_progress", assignee: "developer", cycle: 4, phase: "test", reqConfirmed: true, phases: [
+    { phase: "do", cycle: 4, result: "pass", startedAt: t0, endedAt: t0, note: "" },
+    { phase: "test", cycle: 4, result: "active", startedAt: t0, endedAt: null, note: "", qaRun: "qr_live" },
+  ] });
+  store.docPut("issues", i.id, i);
+  const t = runtime.submit("developer", "x", { source: "issue", issueId: i.id });
+  store.updateTask(t.id, { status: "completed", result: "我先停下" });
+  await (work as unknown as { onRunFinished: (t: unknown) => Promise<void> }).onRunFinished(store.getTask(t.id));
+  const cur = work.find(v.key);
+  const tr = cur.phases.find((r) => r.phase === "test")!;
+  assert.equal(tr.result, "cancelled", "测试没结论：不记失败");
+  assert.match(tr.note, /验收 qr_live 还在进行/);
+  assert.equal(cur.pendingQa, "qr_live");
+  // 续跑：智能体重新汇报执行完成 → 接上 qr_live，不重新排队
+  Object.assign(cur, { status: "in_progress", phase: "do", phases: [...cur.phases, { phase: "do", cycle: 4, result: "active", startedAt: t0, endedAt: null, note: "" }] });
+  store.docPut("issues", cur.id, cur);
+  const task = { id: "t-pq", agent: "developer", issueId: i.id, parentId: null, rootId: "t-pq", source: "issue" } as never;
+  const pending = (work as unknown as { reportPhase: (t: unknown, x: unknown, s: AbortSignal) => Promise<string> }).reportPhase(task, { phase: "do", result: "pass", note: "已提交" }, new AbortController().signal);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(enqueued, [], "没有重新排验收");
+  assert.equal(work.find(v.key).phases.at(-1)!.qaRun, "qr_live");
+  resolveWait({ passed: false, note: "c1 有刷新竞态", cases: 4 });
+  const out = await pending;
+  assert.match(out, /c1 有刷新竞态|测试未通过/);
   const end = work.find(v.key); end.status = "done"; store.docPut("issues", end.id, end);
 });

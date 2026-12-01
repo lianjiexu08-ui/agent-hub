@@ -89,6 +89,8 @@ export interface Issue {
   seniorSkipped?: boolean;
   /** 验收被重启打断，退回执行阶段等智能体重新 report_phase(do) */
   retest?: boolean;
+  /** 运行结束时还在进行的验收：续跑时智能体重新汇报执行完成，直接接上这次的结果（不重新排队） */
+  pendingQa?: string | null;
   /** 因 CI 未通过被自动交回开发智能体的次数（上限 2） */
   ciFixes?: number;
   /** 因与主干冲突被自动交回开发智能体的次数（上限 2） */
@@ -2315,8 +2317,8 @@ export class Work {
   }
   private continueInput(i: Issue): string {
     if (i.retest && (i.phase ?? i.resumeFrom) === "do") return [
-      `（服务重启打断了 Hub 对 ${this.key(i)} 的验收，不是你的问题。上面是你之前的完整过程，工作目录里的改动都还在。）`,
-      "测试阶段由 Hub 执行（验收队列），不由你汇报。请确认改动都已提交、工作区干净后，直接再调用一次 report_phase(phase=\"do\")，Hub 会重新跑验收并告诉你结果；不要重做执行阶段，也不要自己汇报测试阶段。",
+      `（上次运行在等 Hub 对 ${this.key(i)} 的验收结果时中断了（服务重启或工具调用超时），不是你的问题。上面是你之前的完整过程，工作目录里的改动都还在。）`,
+      "测试阶段由 Hub 执行（验收队列），不由你汇报。请确认改动都已提交、工作区干净后，直接再调用一次 report_phase(phase=\"do\")，Hub 会重新跑验收并告诉你结果；单独调用它、超时设 1 小时（如 // @options: {\"timeout_ms\":3600000}）；验收还在进行的话 Hub 会直接接上，不会重测。不要重做执行阶段，也不要自己测试或汇报测试阶段。",
     ].join("\n");
     return [
       `（运行被中断了——网络异常或服务重启，不是你的问题。上面是你之前的完整过程，工作目录里的改动都还在。）`,
@@ -2478,6 +2480,9 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     this.nudges.set(task.id, n);
     if (n > 3) return null;
     this.addComment(i.id, "system", "system", `↻ ${task.agent} 在「${PHASE_LABEL[i.phase]}」阶段停下了，生命周期还没走完，提醒它接着做（第 ${n} 次）`, task.id);
+    // 测试阶段：智能体是在等 Hub 的验收结果时停下的（多半是 report_phase(do) 被工具超时打断）。
+    // 催它「完成当前阶段」会让它自己去测、去汇报测试（12-01 OPS-379 起了 3.4G 的开发服务手工测，汇报 4 次被拒）
+    if (i.phase === "test") return `测试由 Hub 执行，正在进行${(() => { const q = i.phases.findLast((r) => r.phase === "test" && r.result === "active")?.qaRun; return q ? `（验收 ${q}）` : ""; })()}。你上一次 report_phase(phase="do") 多半是被工具超时打断了：现在再单独调用一次 report_phase(phase="do")（超时设 1 小时，如 \`// @options: {"timeout_ms":3600000}\`），Hub 会接上同一次验收并把结果返回给你。不要自己测，不要汇报测试或评审，也不要起开发服务。`;
     return `你还在「${PHASE_LABEL[i.phase]}」阶段，生命周期没有走完，这次运行不能就此结束。不要只描述打算怎么做：直接动手完成当前阶段剩下的工作，然后调用 report_phase(phase="${i.phase}") 汇报结论。确实需要人来决定时，用 comment_issue 写清楚问题再结束。`;
   }
   private systemExtra(task: Task, agent: { skills?: string[] }): string {
@@ -2568,6 +2573,18 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       }
     }
     if (!rec || !i.phase) throw new WorkError("当前没有进行中的阶段");
+    // 上次运行在等验收时结束、验收还在跑或刚跑完：这次汇报执行完成，接上那次验收的结果，不重新排队
+    if (input.phase === "do" && rec.phase === "do" && i.pendingQa && (this.qa?.run?.(i.pendingQa)?.status ?? "cancelled") !== "cancelled") {
+      const qaRun = i.pendingQa;
+      i.pendingQa = null;
+      i.retest = false;
+      rec.result = "pass"; rec.endedAt = now(); rec.note = input.note;
+      this.enterPhase(i, "test");
+      i.phases.at(-1)!.qaRun = qaRun;
+      this.save(i);
+      this.addComment(i.id, "system", "system", `⟳ 接上运行中断前的验收 ${qaRun}，不重新排队`, task.id);
+      return this.awaitTest(task, i.id, qaRun, "", this.key(i), signal);
+    }
     // Hub 重启时智能体正挂在 report_phase(do) 上等测试：桥重连后会重发这次汇报，接着等原来那次测试，不重新排
     if (input.phase === "do" && rec.phase === "test") {
       if (rec.qaRun && (this.qa?.run?.(rec.qaRun)?.status ?? "cancelled") !== "cancelled") return this.awaitTest(task, i.id, rec.qaRun, "", this.key(i), signal);
@@ -2581,6 +2598,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       this.save(i);
       return this.reportPhase(task, input, signal);
     }
+    if (input.phase !== rec.phase && rec.phase === "test") throw new WorkError(`测试由 Hub 执行，你不需要也不能汇报它。验收结果会作为你上一次 report_phase(phase="do") 的返回值给你；如果那次调用已经超时或被取消，再调用一次 report_phase(phase="do")（单独调用、超时设 1 小时），Hub 会接上正在进行的验收。不要自己测，也不要汇报评审`);
     if (input.phase !== rec.phase) throw new WorkError(`当前阶段是「${PHASE_LABEL[rec.phase]}」，请先完成它再汇报（phase="${rec.phase}"）`);
     if (input.result === "fail" && rec.phase !== "review") throw new WorkError("只有评审阶段可以报告不通过；其他阶段请完成后再汇报");
     const key = this.key(i);
@@ -2812,7 +2830,15 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       // 工作项就会一边跑着一边显示「待办」，而且没有进行中的阶段，智能体汇报时会被拒。
       const newer = this.activeRun(i.id);
       const act = i.phases.findLast((r) => r.result === "active" || r.result === "blocked");
-      if (act) { act.result = task.status === "cancelled" ? "cancelled" : "fail"; act.endedAt = now(); act.note ||= task.status === "cancelled" ? "已停止" : task.error ?? ""; }
+      // 测试阶段由 Hub 跑：运行在等结果时结束（智能体的工具调用超时、提前收工），测试本身没有结论，
+      // 不能记成「测试失败」（12-01 OPS-379 就这样显示了一个没有原因的不通过）。记为中断；
+      // 验收还在跑的，保留 qaRun，续跑时智能体重新汇报执行完成，直接接上这次验收的结果
+      const qaLive = act?.phase === "test" && !!act.qaRun && ["queued", "running"].includes(this.qa?.run?.(act.qaRun)?.status ?? "");
+      if (act?.phase === "test" && task.status !== "cancelled") {
+        act.result = "cancelled"; act.endedAt = now();
+        act.note ||= qaLive ? `运行在等验收结果时结束，验收 ${act.qaRun} 还在进行，续跑时接上它的结果` : `运行在等验收结果时结束（${(task.error ?? "智能体提前收工").slice(0, 120)}），续跑时重新验收`;
+        if (qaLive) i.pendingQa = act.qaRun;
+      } else if (act) { act.result = task.status === "cancelled" ? "cancelled" : "fail"; act.endedAt = now(); act.note ||= task.status === "cancelled" ? "已停止" : task.error ?? ""; }
       // 不是人主动停止的（运行失败、提前收工）：记下中断的阶段，重试时接着做，不消耗轮次
       if (task.status !== "cancelled" && act) i.resumeFrom = resumePoint(act.phase);
       if (task.status !== "cancelled" && act?.phase === "test") i.retest = true;
@@ -3903,7 +3929,7 @@ const LIFECYCLE_GUIDE = `## 工作方式（生命周期）
 按顺序推进：需求理解 → 计划 → 执行 → 测试 → 评审。每个阶段完成后调用 report_phase 汇报结论：
 1. understand：${PHASE_HINT.understand}
 2. plan：${PHASE_HINT.plan}
-3. do：${PHASE_HINT.do} 完成后 Hub 会自动安排测试，并把结果作为 report_phase 的返回告诉你。
+3. do：${PHASE_HINT.do} 完成后 Hub 会自动安排测试，并把结果作为 report_phase 的返回告诉你。**这次调用会一直等到验收结束（常常要十几到几十分钟）**：单独调用它，不要和别的工具放在一起；在 codemode / 脚本里调用时把超时设到 1 小时（如 \`// @options: {"timeout_ms":3600000}\`）。中途被超时打断就再调用一次 report_phase(phase="do")，Hub 会接上同一次验收。测试由 Hub 执行，不要自己汇报测试阶段。
 4. review：${PHASE_HINT.review}
 评审通过后，输出最终交付内容作为回复。`;
 
