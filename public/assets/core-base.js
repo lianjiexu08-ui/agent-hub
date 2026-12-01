@@ -258,7 +258,16 @@ $("#tokenBtn").onclick = () => (session.authenticated ? logout() : showLogin());
 const state = { roots: [], selRoot: null, selNode: null, tree: null, topics: [], selTopic: null, agents: [] };
 
 // ---------- 视图切换 ----------
-document.querySelectorAll("nav button").forEach((b) => (b.onclick = () => { if (b.dataset.view === "goals") gv.id = null; showView(b.dataset.view); }));
+document.querySelectorAll("nav button[data-view]").forEach((b) => (b.onclick = () => { if (b.dataset.view === "goals") gv.id = null; showView(b.dataset.view); }));
+/** 侧边栏「更多」：展开状态记在本机；当前页面在「更多」里时自动展开，不然看不到自己在哪 */
+function setNavMore(open) {
+  $("#navMoreList").hidden = !open;
+  $("#navMore").setAttribute("aria-expanded", String(open));
+  $("#navMore").classList.toggle("open", open);
+  try { localStorage.setItem("hubNavMore", open ? "1" : ""); } catch { /* 隐私模式 */ }
+}
+$("#navMore").onclick = () => setNavMore($("#navMoreList").hidden);
+setNavMore((() => { try { return localStorage.getItem("hubNavMore") === "1"; } catch { return false; } })());
 
 // ---------- 任务列表 ----------
 async function loadRoots() {

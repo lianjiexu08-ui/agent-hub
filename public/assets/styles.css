@@ -931,3 +931,29 @@ details.handoffs[open] > summary::before { content: "▾ "; }
   .goal-row .gs { flex-basis: 100%; order: 5; padding-left: 24px; white-space: normal; }
   .goal-bar { flex-basis: 80px; }
 }
+
+/* ===== 工作项详情：目标、验收标准逐条、范围对照、折叠区 ===== */
+.dr-goal { font-size: 13px; margin: 6px 0 2px; }
+.dr-checks, .dr-scope { margin-top: 4px; }
+.dr-check { display: flex; gap: 8px; padding: 7px 0; border-top: 1px solid var(--border); font-size: 13px; }
+.dr-check:first-of-type { border-top: none; }
+.dr-check .ci { width: 16px; flex: 0 0 16px; text-align: center; font-weight: 600; }
+.dr-check .cb { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.dr-check .cm { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; font-size: 12px; }
+.dr-check .cm .how { overflow-wrap: anywhere; }
+.dr-check .cn { font-size: 12px; overflow-wrap: anywhere; }
+.dr-check .cnote summary { font-size: 12px; color: var(--muted); cursor: pointer; }
+.dr-check .cnote pre { font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel-2); border-radius: 6px; padding: 6px 8px; margin: 4px 0 0; max-height: 240px; overflow: auto; }
+.sc-row { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; font-size: 12.5px; }
+.sc-row code { font-size: 12px; overflow-wrap: anywhere; }
+.sc-row.out code { color: color-mix(in srgb, var(--cancelled) 85%, var(--text)); }
+.dr-fold { margin-top: 6px; }
+.dr-fold > summary { cursor: pointer; list-style: none; }
+.dr-fold > summary::-webkit-details-marker { display: none; }
+.dr-fold > summary::before { content: "▸ "; color: var(--muted); }
+.dr-fold[open] > summary::before { content: "▾ "; }
+
+/* 侧边栏「更多」：收起时隐藏，展开后按钮和上面的入口排在一起（侧边栏竖排、窄屏横排都适用） */
+.nav-more-list:not([hidden]) { display: contents; }
+.nav-more { opacity: .85; }
+.nav-more.open { color: var(--text); }

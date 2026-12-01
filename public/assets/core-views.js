@@ -23,6 +23,7 @@ function showView(v) {
     if (on) x.setAttribute("aria-current", "page"); else x.removeAttribute("aria-current");
   });
   document.querySelectorAll(".view").forEach((x) => x.classList.toggle("active", x.id === "view-" + v));
+  if ($("#navMoreList")?.querySelector(`button[data-view="${navV}"]`) && $("#navMoreList").hidden) setNavMore(true);
   if (v === "tasks") { if (state.selRoot) history.replaceState(null, "", "#task=" + state.selRoot); }
   else if (v === "goals" && gv.id) history.replaceState(null, "", "#goal=" + gv.id);
   else if (v !== "issues" || !ui.openKey) setHash(v, hashParamsOf(v));

@@ -36,9 +36,11 @@ test("页面冒烟：每个页面都能打开，没有脚本报错", { skip: !ch
     await page.fill("input[type=password]", "smoke-test-pass");
     await page.keyboard.press("Enter");
     await page.waitForSelector("nav button[data-view]", { state: "visible" });
+    // 侧边栏「更多」里的页面也要检查：先展开
+    if (await page.locator("#navMore").count() && await page.locator("#navMoreList[hidden]").count()) await page.click("#navMore");
     // 只点看得见的入口（有的入口按设置隐藏）
     const views = await page.$$eval("nav button[data-view]", (bs) => bs.filter((b) => (b as HTMLElement).offsetParent !== null).map((b) => (b as HTMLElement).dataset.view!));
-    assert.ok(views.length >= 5, `侧边栏只有 ${views.length} 个入口`);
+    assert.ok(views.length >= 10, `侧边栏（含「更多」）只有 ${views.length} 个入口`);
     for (const v of views) {
       await page.click(`nav button[data-view="${v}"]`);
       // 页面是异步渲染的（先取数据）：最多等 5 秒

@@ -21,8 +21,9 @@ function acceptancePanel(d) {
       fact("返工", `${d.cycle} 轮`), fact("花费", usd(d.cost))),
     d.pr?.guard ? h("div", { class: "callout warn" }, `🛡 安全护栏：${d.pr.guard}。未自动合并，确认无误后点上方按钮合并。`) : null,
     preview ? h("div", { class: "row" }, h("span", { class: "muted", style: "font-size:12.5px" }, "预览"), h("a", { class: "link", href: preview, target: "_blank", rel: "noopener" }, preview)) : null,
-    h("div", { class: "ac-sub" }, "验收标准"),
-    h("div", {}, crit.map((x) => h("div", { class: "ac-crit" }, h("span", { class: x.state === "pass" ? "ok-text" : x.state === "fail" ? "err-text" : "muted" }, { pass: "✓", fail: "✕", none: "○" }[x.state]), h("span", {}, x.c),
+    // 拆单写了检查方式的单，逐条结果在下面的「验收标准」里，这里不再按测试覆盖重复列一遍
+    d.checks?.length ? null : h("div", { class: "ac-sub" }, "验收标准"),
+    d.checks?.length ? null : h("div", {}, crit.map((x) => h("div", { class: "ac-crit" }, h("span", { class: x.state === "pass" ? "ok-text" : x.state === "fail" ? "err-text" : "muted" }, { pass: "✓", fail: "✕", none: "○" }[x.state]), h("span", {}, x.c),
       x.state === "none" ? h("span", { class: "muted", style: "font-size:12px;margin-left:auto" }, "未被测试覆盖，请人工确认") : null))),
     shots.length ? [h("div", { class: "ac-sub" }, "关键截图"), h("div", { class: "ac-shots" }, shots.map((s) => h("img", { src: s.src, title: s.title, onclick: () => zoomShot(s.src) })))] : null,
     deliver ? [h("div", { class: "ac-sub" }, "交付摘要"), h("div", { class: "text ac-deliver" }, deliver.body.split("\n").slice(0, 8).join("\n"))] : null,

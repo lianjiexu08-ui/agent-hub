@@ -346,6 +346,8 @@ async function renderDrawer(force = false) {
   const runBadge = (s) => h("span", { class: "badge s-" + (s === "cancelled" ? "cancelled" : s) }, STATUS[s] ?? s);
 
   const keepScroll = $("#drawer").scrollTop;
+  const fold = (k, title, body, openByDefault = false) => { const el = h("details", { class: "dr-fold", ontoggle: (e) => { ui.fold = { ...(ui.fold ?? {}), [k]: e.target.open }; } }, h("summary", { class: "section-title" }, title), body); el.open = ui.fold?.[k] ?? openByDefault; return el; };
+  const goal = d.goalId ? (S.goals ?? []).find((g) => g.id === d.goalId) : null;
   fill($("#drawer"), 
     h("div", { class: "dr-head" },
       h("a", { onclick: () => { closeDrawer(); showView("project"); }, title: "项目设置" }, d.projectName), h("span", {}, "/"),
@@ -356,7 +358,64 @@ async function renderDrawer(force = false) {
       h("button", { title: "关闭（Esc）", onclick: closeDrawer }, "✕")),
     titleIn,
     bar,
-    h("div", { class: "props" },
+    // 第一屏回答三个问题：在等谁、每条验收标准过了没有、改了哪些文件（docs/frontend-redesign.md 第 6 节）
+    d.goalId ? h("div", { class: "dr-goal" }, "属于目标：", h("a", { class: "link", onclick: () => { closeDrawer(); openGoal(d.goalId); } }, goal?.title ?? "打开目标"),
+      goal ? h("span", { class: "muted" }, ` · ${goal.done}/${goal.total} 张已合并`) : null) : null,
+    d.wait && !["done", "canceled"].includes(d.status) ? [waitLine(d.wait, { style: "margin:0" })] : null,
+    checksPanel(d),
+    scopePanel(d),
+    prSection(d),
+    fold("desc", "需求原文", h("div", {}, (() => { const q = assessRequirement(d); return h("div", { class: "section-title" }, "描述 · ", h("span", { class: "score " + (q.score >= 80 ? "hi" : q.score >= 60 ? "mid" : "lo"), title: q.dims.map((x) => `${x.ok ? "✓" : "✕"} ${x.name}`).join("\n") }, `需求评分 ${q.score}`),
+      q.dims.some((x) => !x.ok) ? h("span", { class: "muted", style: "font-weight:400" }, ` 缺少：${q.dims.filter((x) => !x.ok).map((x) => x.name).join("、")}`) : null); })(), desc), !d.checks?.length),
+    fold("process", `过程 · 第 ${d.cycle || 1} 轮 · ${usd(d.cost ?? 0)}`, h("div", {},
+    d.phases.length ? (() => {
+      const rounds = lifecycleRounds(d);
+      return [
+        h("div", { class: "section-title", style: "display:flex;align-items:center;gap:8px" },
+          `进度 · ${d.phase ? `${phaseLabel(d.phase)}中，` : ""}共 ${rounds.length} 轮`),
+        h("div", { class: "lc-cycles" }, rounds.slice().reverse().map((rd) => {
+          const failed = rd.cells.find((c) => c.state === "fail");
+          const live = rd.cells.some((c) => c.state === "active");
+          const pausedCell = rd.cells.find((c) => c.state === "paused");
+          return h("div", { class: "lc-cycle" },
+            h("div", { class: "hd" }, h("b", { style: "color:var(--text)" }, `第 ${rd.n} 轮`),
+              rd.why ? h("span", { class: "muted", style: "font-size:12px" }, rd.why) : null,
+              live ? h("span", { class: "live" }, "进行中") : pausedCell ? h("span", { class: "warn" }, pausedCell.why) : failed ? h("span", { class: "warn" }, `${failed.phase.label}未通过`) : rd.cells.every((c) => ["pass", "inherit"].includes(c.state)) ? h("span", { class: "s-completed", style: "font-size:12px" }, "全部通过") : null,
+              rd.interrupts ? h("span", { class: "muted", style: "font-size:11.5px" }, `中途中断 ${rd.interrupts} 次（重启 / 网络），已接着跑`) : null,
+              rd.run ? h("a", { class: "link", style: "margin-left:auto;font-size:12px", onclick: () => openRun(rd.run.id) }, `验收记录与截图（${caseCount(rd.run)}）→`) : null),
+            h("div", { class: "grid5", style: `grid-template-columns:repeat(${rd.cells.length}, minmax(0, 1fr))` }, rd.cells.map((c) => h("div", {}, h("div", { class: "muted", style: "font-size:11.5px;margin-bottom:2px" }, c.phase.label), phaseCell(c)))),
+            rd.fails.length ? h("ul", { class: "a-fails" }, rd.fails.map((c) => h("li", {}, h("b", {}, `${c.id} `), short(plainMd(c.title), 90), c.note ? h("div", { class: "muted" }, short(plainMd(c.note), 260)) : null))) : null);
+        }))];
+    })() : null,
+    (() => {
+      // 验收：一直显示（没验过也显示，可以手动发起），最上面一行是最近一次的结论
+      // 合并前检查和合并后页面验收都是验收段的检查，放在一起按时间排
+      const runs = qa.runsFor(d.key);
+      const last = runs[0];
+      const ST = { passed: "✅ 通过", failed: "❌ 未通过", running: "◌ 验收中", queued: "⏳ 排队中", cancelled: "⊘ 已取消" };
+      const busy = runs.some((r) => r.status === "queued" || r.status === "running");
+      return [
+        h("div", { class: "section-title", style: "display:flex;align-items:center;gap:8px" }, `验收 ${runs.length || ""}`.trim(),
+          ["done", "canceled", "backlog"].includes(d.status) || busy ? null
+            : h("button", { class: "ghost", style: "margin-left:auto;font-size:12px", onclick: (e) => { e.stopPropagation(); qa.enqueue(d).then(() => toast("已排队验收", "ok")).catch(fail); } }, "发起验收")),
+        last ? h("div", { class: "muted", style: "font-size:13px;margin:0 0 6px" }, `最近一次：${ST[last.status] ?? last.status} · 用例 ${caseCount(last)}`,
+            last.cases.some((c) => c.steps?.some((st) => st.shot)) ? ` · 截图 ${new Set(last.cases.flatMap((c) => c.steps.filter((st) => st.shot).map((st) => st.shot))).size} 张（点开查看）` : "")
+          : h("div", { class: "muted", style: "font-size:13px" }, "还没有验收记录。执行完成后 Hub 会自动开始验收；也可以点「发起验收」。"),
+      runs.map((r) => h("div", { class: "run-row", onclick: () => openRun(r.id) }, runBadge2(r.status), h("span", {}, `用例 ${caseCount(r)}`),
+        h("span", { class: "tag" }, r.trigger === "post-merge" ? "合并后页面验收" : r.trigger === "manual" ? "手动重跑" : isCheck(r) ? "合并前检查" : "交付验收"),
+        h("span", { class: "muted", style: "font-size:12px" }, r.browser === "local" ? "远程 Chrome" : r.browser ? `浏览器 ${r.browser}` : r.env === "CI" ? "CI" : "排队中"),
+        r.wait && r.status === "queued" ? h("span", { class: "muted", style: "font-size:12px" }, r.wait) : null, h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt))))]; })(),
+    d.handoffs?.length ? h("details", { class: "handoffs" }, h("summary", { class: "section-title", style: "cursor:pointer" }, `交接记录 ${d.handoffs.length}`),
+      h("div", { class: "timeline" }, d.handoffs.slice().reverse().map((x) => h("div", { class: "ev-sys" },
+        h("span", {}, h("b", {}, x.to === "none" ? (x.code.startsWith("orphan") ? "没人负责" : "—") : `${WAIT_TO[x.to]}${x.to === "agent" || x.to === "hub" ? ` ${x.owner}` : ""}`), " · ", x.reason,
+          h("span", { class: "muted" }, ` · ${x.endedAt ? runDur(x.at, x.endedAt) : "进行中"}${x.outcome === "rescued" ? " · 已自动恢复" : ""}`)),
+        time(x.at))))) : null,
+    h("div", {}, d.runList.length ? [h("div", { class: "section-title" }, `运行记录 ${d.runList.length}`),
+      d.runList.map((r) => h("div", { class: "run-row", title: "查看这次运行的调用树和对话记录", onclick: () => { closeDrawer(); location.hash = "#task=" + r.id; } },
+        runBadge(r.status), h("span", { class: "who" }, avatar(r.agent), r.agent), h("code", { class: "muted" }, r.id),
+        r.error ? h("span", { class: "s-failed", style: "font-size:12px" }, short(r.error, 40)) : null, time(r.startedAt)))] : null),
+    )),
+    fold("props", "属性", h("div", { class: "props" },
       h("label", {}, "状态"), select(statusOptions(), d.status, (v) => set({ status: v })),
       h("label", {}, "负责人"), select(assigneeOptions(), d.assignee ?? "", (v) => set({ assignee: v || null })),
       h("label", {}, "优先级"), select(prioOptions(), d.priority, (v) => set({ priority: Number(v) })),
@@ -383,62 +442,12 @@ async function renderDrawer(force = false) {
         : curProject()?.linear
           ? h("div", { class: "row" }, h("span", { class: "muted", style: "font-size:12.5px" }, "未关联"),
               linearPushable(curProject()) ? h("button", { onclick: () => issuesApi.pushToLinear(d.key).then(() => toast("已在 Linear 创建 issue", "ok")).catch(fail) }, "创建 Linear issue") : null)
-          : h("span", { class: "muted", style: "font-size:12.5px" }, "项目未绑定 Linear")),
-    d.phases.length ? (() => {
-      const rounds = lifecycleRounds(d);
-      return [
-        h("div", { class: "section-title", style: "display:flex;align-items:center;gap:8px" },
-          `进度 · ${d.phase ? `${phaseLabel(d.phase)}中，` : ""}共 ${rounds.length} 轮`),
-        h("div", { class: "lc-cycles" }, rounds.slice().reverse().map((rd) => {
-          const failed = rd.cells.find((c) => c.state === "fail");
-          const live = rd.cells.some((c) => c.state === "active");
-          const pausedCell = rd.cells.find((c) => c.state === "paused");
-          return h("div", { class: "lc-cycle" },
-            h("div", { class: "hd" }, h("b", { style: "color:var(--text)" }, `第 ${rd.n} 轮`),
-              rd.why ? h("span", { class: "muted", style: "font-size:12px" }, rd.why) : null,
-              live ? h("span", { class: "live" }, "进行中") : pausedCell ? h("span", { class: "warn" }, pausedCell.why) : failed ? h("span", { class: "warn" }, `${failed.phase.label}未通过`) : rd.cells.every((c) => ["pass", "inherit"].includes(c.state)) ? h("span", { class: "s-completed", style: "font-size:12px" }, "全部通过") : null,
-              rd.interrupts ? h("span", { class: "muted", style: "font-size:11.5px" }, `中途中断 ${rd.interrupts} 次（重启 / 网络），已接着跑`) : null,
-              rd.run ? h("a", { class: "link", style: "margin-left:auto;font-size:12px", onclick: () => openRun(rd.run.id) }, `验收记录与截图（${caseCount(rd.run)}）→`) : null),
-            h("div", { class: "grid5", style: `grid-template-columns:repeat(${rd.cells.length}, minmax(0, 1fr))` }, rd.cells.map((c) => h("div", {}, h("div", { class: "muted", style: "font-size:11.5px;margin-bottom:2px" }, c.phase.label), phaseCell(c)))),
-            rd.fails.length ? h("ul", { class: "a-fails" }, rd.fails.map((c) => h("li", {}, h("b", {}, `${c.id} `), short(plainMd(c.title), 90), c.note ? h("div", { class: "muted" }, short(plainMd(c.note), 260)) : null))) : null);
-        }))];
-    })() : null,
-    prSection(d),
-    (() => {
-      // 验收：一直显示（没验过也显示，可以手动发起），最上面一行是最近一次的结论
-      // 合并前检查和合并后页面验收都是验收段的检查，放在一起按时间排
-      const runs = qa.runsFor(d.key);
-      const last = runs[0];
-      const ST = { passed: "✅ 通过", failed: "❌ 未通过", running: "◌ 验收中", queued: "⏳ 排队中", cancelled: "⊘ 已取消" };
-      const busy = runs.some((r) => r.status === "queued" || r.status === "running");
-      return [
-        h("div", { class: "section-title", style: "display:flex;align-items:center;gap:8px" }, `验收 ${runs.length || ""}`.trim(),
-          ["done", "canceled", "backlog"].includes(d.status) || busy ? null
-            : h("button", { class: "ghost", style: "margin-left:auto;font-size:12px", onclick: (e) => { e.stopPropagation(); qa.enqueue(d).then(() => toast("已排队验收", "ok")).catch(fail); } }, "发起验收")),
-        last ? h("div", { class: "muted", style: "font-size:13px;margin:0 0 6px" }, `最近一次：${ST[last.status] ?? last.status} · 用例 ${caseCount(last)}`,
-            last.cases.some((c) => c.steps?.some((st) => st.shot)) ? ` · 截图 ${new Set(last.cases.flatMap((c) => c.steps.filter((st) => st.shot).map((st) => st.shot))).size} 张（点开查看）` : "")
-          : h("div", { class: "muted", style: "font-size:13px" }, "还没有验收记录。执行完成后 Hub 会自动开始验收；也可以点「发起验收」。"),
-      runs.map((r) => h("div", { class: "run-row", onclick: () => openRun(r.id) }, runBadge2(r.status), h("span", {}, `用例 ${caseCount(r)}`),
-        h("span", { class: "tag" }, r.trigger === "post-merge" ? "合并后页面验收" : r.trigger === "manual" ? "手动重跑" : isCheck(r) ? "合并前检查" : "交付验收"),
-        h("span", { class: "muted", style: "font-size:12px" }, r.browser === "local" ? "远程 Chrome" : r.browser ? `浏览器 ${r.browser}` : r.env === "CI" ? "CI" : "排队中"),
-        r.wait && r.status === "queued" ? h("span", { class: "muted", style: "font-size:12px" }, r.wait) : null, h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt))))]; })(),
-    (() => { const q = assessRequirement(d); return h("div", { class: "section-title" }, "描述 · ", h("span", { class: "score " + (q.score >= 80 ? "hi" : q.score >= 60 ? "mid" : "lo"), title: q.dims.map((x) => `${x.ok ? "✓" : "✕"} ${x.name}`).join("\n") }, `需求评分 ${q.score}`),
-      q.dims.some((x) => !x.ok) ? h("span", { class: "muted", style: "font-weight:400" }, ` 缺少：${q.dims.filter((x) => !x.ok).map((x) => x.name).join("、")}`) : null); })(), desc,
+          : h("span", { class: "muted", style: "font-size:12.5px" }, "项目未绑定 Linear"))),
     h("div", { class: "section-title" }, `子工作项 ${d.childList.length ? `${d.children.done}/${d.children.total}` : ""}`),
     h("div", {}, d.childList.map((c) => h("div", { class: "sub-row", onclick: () => openIssue(c.key) },
       sicon(c.status), h("span", { class: "ikey" }, c.key), h("span", { class: "t" }, c.title),
       c.activeRuns ? h("span", { class: "live" }, "执行中") : null, avatar(c.assignee)))),
     h("div", { class: "row", style: "margin-top:4px" }, h("a", { class: "link", onclick: () => openCreate({ parent: d.key, assignee: "" }) }, "+ 添加子工作项")),
-    d.wait && !["done", "canceled"].includes(d.status) ? [h("div", { class: "section-title" }, "现在在等谁"), waitLine(d.wait, { style: "margin:0" })] : null,
-    d.handoffs?.length ? h("details", { class: "handoffs" }, h("summary", { class: "section-title", style: "cursor:pointer" }, `交接记录 ${d.handoffs.length}`),
-      h("div", { class: "timeline" }, d.handoffs.slice().reverse().map((x) => h("div", { class: "ev-sys" },
-        h("span", {}, h("b", {}, x.to === "none" ? (x.code.startsWith("orphan") ? "没人负责" : "—") : `${WAIT_TO[x.to]}${x.to === "agent" || x.to === "hub" ? ` ${x.owner}` : ""}`), " · ", x.reason,
-          h("span", { class: "muted" }, ` · ${x.endedAt ? runDur(x.at, x.endedAt) : "进行中"}${x.outcome === "rescued" ? " · 已自动恢复" : ""}`)),
-        time(x.at))))) : null,
-    h("div", {}, d.runList.length ? [h("div", { class: "section-title" }, `运行记录 ${d.runList.length}`),
-      d.runList.map((r) => h("div", { class: "run-row", title: "查看这次运行的调用树和对话记录", onclick: () => { closeDrawer(); location.hash = "#task=" + r.id; } },
-        runBadge(r.status), h("span", { class: "who" }, avatar(r.agent), r.agent), h("code", { class: "muted" }, r.id),
-        r.error ? h("span", { class: "s-failed", style: "font-size:12px" }, short(r.error, 40)) : null, time(r.startedAt)))] : null),
     h("div", { class: "section-title" }, "动态"),
     h("div", { class: "timeline" }, d.activity.map((c) => c.kind === "system"
       ? h("div", { class: "ev-sys" }, h("span", {}, c.body), time(c.createdAt))
