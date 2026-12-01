@@ -3836,7 +3836,7 @@ function renderRun() {
       open: (runOpen.has(`${r.id}/${c.id}`) ? runOpen.get(`${r.id}/${c.id}`) : c.status === "failed" || (r.cursor && r.cursor.c === n)) || null,
       ontoggle: (e) => runOpen.set(`${r.id}/${c.id}`, e.currentTarget.open) },
       h("summary", {}, h("span", { class: "cst" }, { passed: "✓", failed: "✕", running: "●", skipped: "–", unverified: "◌", deferred: "⏭" }[c.status] ?? "○"),
-        h("span", { class: "ctitle" }, c.title), c.status === "deferred" ? h("span", { class: "tag" }, "留到合并后页面验收") : null, h("span", { class: "tag" }, { browser: "浏览器验收", unit: "自动化测试", check: "检查清单", health: "健康检查" }[c.kind]),
+        h("span", { class: "ctitle" }, mdInline(c.title)), c.status === "deferred" ? h("span", { class: "tag" }, c.dependsOn ? `依赖 ${c.dependsOn}` : "留到合并后页面验收") : null, h("span", { class: "tag" }, { browser: "浏览器验收", unit: "自动化测试", check: "检查清单", health: "健康检查" }[c.kind]),
         c.criterion != null ? h("span", { class: "muted", style: "font-size:11.5px" }, `标准 ${c.criterion + 1}`) : null),
       h("div", { class: "steps-list" }, c.steps.map((s, k) => h("div", { class: "step " + (s.status ?? "pending") },
         h("div", { class: "sl" }, h("span", { class: "cst" }, { passed: "✓", failed: "✕", skipped: "–" }[s.status] ?? (r.cursor && r.cursor.c === n && r.cursor.s === k ? "●" : "○")),

@@ -263,3 +263,40 @@ test("负责人没给出结论：按没发现缺陷放行，不交给人", async
   assert.match(r.work.detail(r.key).activity.map((a: { body: string }) => a.body).join("\n"), /按没发现缺陷放行/);
   r.done();
 });
+
+test("验收里依赖别的工作项的标准：挂到那张单上、出现在它的输入里；它交付后回头通知", async () => {
+  const s = leadSetup("决定：放行");
+  const p = s.work.saveProject({ name: "演示", key: "FU" });
+  const src = await s.work.create({ projectId: p.id, title: "缓存失效误诊", status: "backlog" });
+  const dep = await s.work.create({ projectId: p.id, title: "取证：回填真实审计数据", status: "backlog" });
+  s.work.qa = {
+    enqueue: () => "qr_x", runsFor: () => [], run: () => ({ status: "passed" }), failureReport: () => "",
+    wait: async () => ({ passed: true, note: "合并前检查 6/6 通过，1 条依赖 " + dep.key, cases: 7, deferredTo: [{ title: "D3 在回归重跑里不再出现", dependsOn: dep.key, note: "同型回归 2/2 通过，缺真实逐轮 usage" }] }),
+  } as never;
+  const i = s.work.find(src.key);
+  const t0 = new Date().toISOString();
+  Object.assign(i, { status: "in_progress", assignee: "developer", cycle: 1, phase: "test", reqConfirmed: true, phases: [
+    { phase: "do", cycle: 1, result: "pass", startedAt: t0, endedAt: t0, note: "" },
+    { phase: "test", cycle: 1, result: "active", startedAt: t0, endedAt: null, note: "", qaRun: "qr_x" },
+  ] });
+  s.store.docPut("issues", i.id, i);
+  const task = { id: "t-fu", agent: "developer", issueId: i.id, parentId: null, rootId: "t-fu", source: "issue" } as never;
+  const out = await (s.work as unknown as { awaitTest: (t: unknown, id: number, q: string, m: string, k: string, sig: AbortSignal) => Promise<string> }).awaitTest(task, i.id, "qr_x", "", src.key, new AbortController().signal);
+  assert.match(out, /已进入「评审」阶段/);
+  const d = s.work.find(dep.key);
+  assert.equal(d.followUps?.length, 1);
+  assert.match(s.work.detail(dep.key).activity.map((a: { body: string }) => a.body).join("\n"), new RegExp(`${src.key} 有 1 条验收标准要用这张单取回的数据`));
+  assert.match(s.work.detail(src.key).activity.map((a: { body: string }) => a.body).join("\n"), new RegExp(`已挂到 ${dep.key} 上`));
+  const input = (s.work as unknown as { buildInput: (i: unknown) => string }).buildInput(d);
+  assert.match(input, /别的工作项在等你的数据/);
+  assert.match(input, /D3 在回归重跑里不再出现/);
+  // 同一条不重复挂
+  (s.work as unknown as { linkFollowUps: (a: number, b: string, c: unknown[]) => void }).linkFollowUps(i.id, "qr_y", [{ title: "D3 在回归重跑里不再出现", dependsOn: dep.key, note: "" }]);
+  assert.equal(s.work.find(dep.key).followUps?.length, 1);
+  // 被依赖的单交付：回头通知
+  (s.work as unknown as { releaseDependents: (id: number) => void }).releaseDependents(d.id);
+  assert.equal(s.work.find(dep.key).followUps![0].done, true);
+  assert.match(s.work.detail(src.key).activity.map((a: { body: string }) => a.body).join("\n"), new RegExp(`依赖的 ${dep.key} 已交付`));
+  assert.doesNotMatch((s.work as unknown as { buildInput: (i: unknown) => string }).buildInput(s.work.find(dep.key)), /别的工作项在等你的数据/);
+  for (const k of [src.key, dep.key]) { const x = s.work.find(k); x.status = "done"; s.store.docPut("issues", x.id, x); }
+});

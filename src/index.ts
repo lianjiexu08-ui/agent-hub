@@ -134,6 +134,8 @@ qa.worktreeFor = (key) => {
   const dir = workspace.dir(p, v.hubKey);
   return existsSync(dir) ? dir : null;
 };
+// tester 报「依赖别的工作项」时校验编号
+qa.resolveIssue = (ref) => { try { const i = work.find(ref); return { key: work.key(i), hubKey: work.hubKey(i), status: i.status }; } catch { return null; } };
 work.qa = qa;
 { const n = work.resumePostMergeQa(); if (n) console.log(`[系统] ${n} 个被重启打断的合并后页面验收重新排队`); }
 void detectDevEye().then((ok) => { qa.cliDevEye = ok; });

@@ -15,7 +15,7 @@ import { priorityRank } from "./priority.ts";
 import type { Previews } from "./preview.ts";
 
 interface Step { desc: string; cmd: string; status: "passed" | "failed" | "skipped" | null; ms?: number; error?: string | null; found?: string; at?: string; locate?: boolean; assert?: boolean; /** 截图文件名（在截图目录下），作为这一步的证据 */ shot?: string }
-interface Case { id: string; criterion: number | null; kind: "browser" | "unit" | "check" | "health"; title: string; mutates: string[]; status: "passed" | "failed" | "running" | "skipped" | "unverified" | "deferred" | null; steps: Step[]; note?: string }
+interface Case { id: string; criterion: number | null; kind: "browser" | "unit" | "check" | "health"; title: string; mutates: string[]; status: "passed" | "failed" | "running" | "skipped" | "unverified" | "deferred" | null; steps: Step[]; note?: string; /** deferred 且依赖别的工作项取数据 / 环境：那张单的编号 */ dependsOn?: string }
 export interface QARun {
   id: string; /** Hub 内部编号（工作目录、预览隔离、反查工作项都按它） */ issueKey: string; /** 给人和智能体看的编号（来源系统的） */ displayKey?: string; title: string; projectId: string; pr: number | null; hotfix: boolean; priority: number;
   status: "queued" | "running" | "passed" | "failed" | "cancelled"; trigger: string; browser: string | null; env: string; account: string | null;
@@ -41,7 +41,7 @@ export interface QARun {
  * 按工作项自己的优先级排会一直轮不上（12-01 有验收排了 40 分钟没开始）。
  */
 const QA_PRIORITY = 1;
-export interface QAResult { passed: boolean; note: string; cases: number; onlyUnverified: boolean; unverified: string[] }
+export interface QAResult { passed: boolean; note: string; cases: number; onlyUnverified: boolean; unverified: string[]; /** 依赖别的工作项才能验的用例：Hub 挂到那张单上，数据回来后由它重跑 */ deferredTo?: { title: string; dependsOn: string; note: string }[] }
 type IssueLike = { key: string; /** Hub 内部编号：验收记录、工作目录、本机隔离都按它 */ hubKey?: string; title: string; description: string; labels: string[]; projectId: string; pr: { number: number } | null; priority: number; quality: { criteria: string[] } };
 
 const WEB = /页面|首页|导航|按钮|登录|博客|表单|移动端|样式|展示|定价|seo|前端|UI/i;
@@ -65,6 +65,8 @@ export class QA implements QAPort {
   previews: Previews | null = null;
   /** 工作项的 worktree 目录（由 index 注入） */
   worktreeFor: ((issueKey: string) => string | null) | null = null;
+  /** 按编号找工作项（tester 报「依赖别的工作项」时校验用）：返回显示编号、Hub 内部编号、状态；找不到返回 null */
+  resolveIssue: ((ref: string) => { key: string; hubKey: string; status: string } | null) | null = null;
   private waiters = new Map<string, ((r: QAResult) => void)[]>();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private browsers: { id: string; status: "idle" | "busy"; runId: string | null }[] = [];
@@ -201,7 +203,7 @@ export class QA implements QAPort {
       `环境：${r.env}${r.browser ? `，浏览器 ${r.browser}` : ""}${r.account ? `，测试账号 ${r.account}` : ""}${r.previewError ? `\n预览环境问题：${r.previewError.slice(0, 500)}` : ""}`];
     for (const c of r.cases) {
       if (c.status === "passed") { lines.push(`- ✓ ${c.id} ${c.title}`); continue; }
-      if (c.status === "deferred") { lines.push(`- ⏭ ${c.id} ${c.title}（留到合并后的页面验收，不是问题）`); continue; }
+      if (c.status === "deferred") { lines.push(`- ⏭ ${c.id} ${c.title}（${c.dependsOn ? `依赖 ${c.dependsOn}，数据回来后由它重跑` : "留到合并后的页面验收"}，不是问题）`); continue; }
       lines.push("", `#### ${c.status === "unverified" ? "◌" : "✕"} ${c.id} ${c.title}（${c.status === "unverified" ? "没验完，不是发现缺陷" : c.status ?? "未执行"}）`);
       if (c.note) lines.push(`tester 的结论与复现：\n${c.note.slice(0, 2500)}`);
       const bad = c.steps.filter((st) => st.status === "failed");
@@ -227,14 +229,18 @@ export class QA implements QAPort {
     const env = r.browser ? `（${r.browser === "local" ? "远程 Chrome" : "浏览器 " + r.browser}）` : r.env === "CI" ? "（CI）" : "";
     // 没有一条是「验过不符合预期」，只是有几条没验完：产品没发现问题，缺的是验证本身
     const onlyUnverified = !bad && unver.length > 0;
-    const later = r.cases.filter((c) => c.status === "deferred").length;
+    const deferred = r.cases.filter((c) => c.status === "deferred");
+    const later = deferred.length;
+    const toDeps = deferred.filter((c) => c.dependsOn);
+    const toPage = later - toDeps.length;
     const what = r.stage === "check" ? "合并前检查" : "验收";
-    const tail = later ? `，${later} 条留到合并后的页面验收` : "";
+    const tail = (toPage ? `，${toPage} 条留到合并后的页面验收` : "") + (toDeps.length ? `，${toDeps.length} 条依赖 ${[...new Set(toDeps.map((c) => c.dependsOn))].join("、")}（数据回来后由它重跑）` : "");
     const note = r.status === "passed" ? `${what} ${ok}/${r.cases.length - later} 通过${tail}${env}`
       : r.status === "cancelled" ? `${what}已取消`
       : onlyUnverified ? `${what} ${ok}/${r.cases.length - later} 通过${tail}，${unver.length} 条没验完（没发现缺陷）：${unver.map((c) => `「${c.title}」${c.note ?? ""}`).join("；").slice(0, 600)}`
       : `${what} ${ok}/${r.cases.length - later} 通过${tail}；「${bad?.title ?? "?"}」未通过：${err}`;
-    return { passed: r.status === "passed", cases: r.cases.length, note, onlyUnverified, unverified: unver.map((c) => c.id) };
+    return { passed: r.status === "passed", cases: r.cases.length, note, onlyUnverified, unverified: unver.map((c) => c.id),
+      ...(toDeps.length ? { deferredTo: toDeps.map((c) => ({ title: c.title, dependsOn: c.dependsOn!, note: c.note ?? "" })) } : {}) };
   }
 
   // ---------- 调度 ----------
@@ -364,6 +370,13 @@ export class QA implements QAPort {
     if (r.previewError) parts.push(`⚠ 本分支的预览环境没有启动成功：${r.previewError}\n请先判断原因：如果是这个分支的代码问题（构建失败、启动报错），把相关浏览器用例判为失败并写清原因；如果是环境问题，在结论里说明，并尽量用检查型方式（读代码、跑测试）验证。`);
     parts.push(`用例（逐条执行，每条完成后调用 report_case 汇报）：\n${r.cases.map((c) => `- ${c.id}：${c.title}`).join("\n")}`);
     // 只判这张单的事：别的工作项负责的问题、主干上本来就有的问题，不该让这张单返工（返工的开发会越界去改别人的范围）
+    // 依赖别的工作项才能验的标准（要真实批次数据、要另一张单回填的取证……）：直接标出来挂到那张单上，
+    // 不要一遍遍报「没验完」——补验多少次都一样（12-01 OPS-386 同一句话验了 10 次）
+    if (r.trigger !== "post-merge") parts.push([
+      "依赖别的工作项的标准：如果某条只能用另一张工作项取回的数据 / 环境才能验证（例如要求「在真实批次重跑里不再出现」，而那批数据的取证由 OPS-xxx 负责、还没回填），",
+      "先用能拿到的东西把能验的部分验掉（同型构造回归、单测、读代码），然后报 status=\"deferred\"，depends_on 填那张单的编号，note 写清已验了什么、还差什么数据。",
+      "Hub 会把这条挂到那张单上，数据回来后由它重跑。只有确实由别的工作项负责提供的才能这样报；本来能用现有代码、测试、环境验证的照常验，不确定该找哪张单就报 unverified。",
+    ].join("\n"));
     parts.push(`判定范围：只有**这个分支的改动引入的问题**，或**本单验收标准要求解决的问题**，才判 failed。健康检查等用例里看到的问题，如果主干上本来就有（不是这个分支引入的，可以用 git diff 主干 确认改动没碰到相关代码），或者明确属于下面其他未完成工作项的范围，报 passed，并在 note 里写明「已知问题，不是本分支引入」或「属于 XXX-N」。${r.others?.length ? `\n其他未完成的工作项（标了「依赖本单」的会在本单之后接着做）：\n${r.others.map((o) => `- ${o}`).join("\n")}` : ""}`);
     if (this.browserOn && (r.browserId || (r.env !== "CI" && r.env !== "preview")))
       parts.push(`用 browser 工具操作浏览器（已为你准备好一个独立的无头浏览器）：先 navigate goto <测试环境地址>，再 snapshot --interactive-only 拿到元素编号（e1、e2…），用 click --uid eN / type --uid eN "文本" --enter / select --uid eN "选项" / wait --text "文字" 操作与断言；点击、输入后会直接返回新的元素快照，编号以最新一次为准。console --level error 看控制台报错，network --status 5xx 看失败的接口，screenshot 截图。每条浏览器用例都要真的在页面上操作，并把看到的结果写进汇报。
@@ -438,14 +451,23 @@ export class QA implements QAPort {
     this.runtime.addTool({
       name: "report_case",
       description: "汇报一条验收用例的结果。status：passed = 验过且符合预期；failed = 验过，发现不符合预期（写清现象与复现）；unverified = 没能验（环境起不来、缺数据、没权限、浏览器工具不配合等），不是发现缺陷。拿不准时用 unverified，不要用 failed——failed 会让开发去改代码，unverified 只会把这条补验一次。",
-      input_schema: { type: "object", properties: { case_id: { type: "string" }, status: { type: "string", enum: ["passed", "failed", "unverified", "deferred"] }, note: { type: "string", description: "结论；failed 写明现象与复现步骤；unverified 写明还差什么才能验" } }, required: ["case_id", "status", "note"], additionalProperties: false },
+      input_schema: { type: "object", properties: { case_id: { type: "string" }, status: { type: "string", enum: ["passed", "failed", "unverified", "deferred"] }, depends_on: { type: "string", description: "status=deferred 且这条只能用别的工作项取回的数据 / 环境才能验证时，填那张单的编号（如 OPS-427）" }, note: { type: "string", description: "结论；failed 写明现象与复现步骤；unverified 写明还差什么才能验" } }, required: ["case_id", "status", "note"], additionalProperties: false },
     }, async (raw, { task }) => {
-      const p = z.object({ case_id: z.string(), status: z.enum(["passed", "failed", "unverified", "deferred"]), note: z.string() }).safeParse(raw);
+      const p = z.object({ case_id: z.string(), status: z.enum(["passed", "failed", "unverified", "deferred"]), note: z.string(), depends_on: z.string().optional() }).safeParse(raw);
       if (!p.success) return { content: `参数不合法：${p.error.message}`, isError: true };
       const r = runOf(task);
       if (!r) return { content: "当前不在验收任务中", isError: true };
-      if (p.data.status === "deferred" && r.stage !== "check")
-        return { content: "deferred 只能在合并前检查里用（合并后还会有页面验收）。这次验收就是最后一道，验不了请报 unverified 并写明原因。", isError: true };
+      let dependsOn: string | undefined;
+      if (p.data.status === "deferred" && p.data.depends_on?.trim()) {
+        // 依赖别的工作项：合并后的页面验收是最后一道，不能再往外推；被依赖的单要存在、不是自己、还没结束
+        if (r.trigger === "post-merge") return { content: "合并后的页面验收是最后一道，不能再留给别的工作项。验不了请报 unverified 并写明原因。", isError: true };
+        const dep = this.resolveIssue?.(p.data.depends_on.trim()) ?? null;
+        if (!dep) return { content: `找不到工作项 ${p.data.depends_on}。写被依赖那张单的编号（如 OPS-427）；不确定是哪张单就报 unverified。`, isError: true };
+        if (dep.hubKey === r.issueKey) return { content: "depends_on 不能是这张单自己。", isError: true };
+        if (dep.status === "done" || dep.status === "canceled") return { content: `${dep.key} 已经${dep.status === "done" ? "完成" : "取消"}了，它负责的数据 / 环境应该已经有了（或不会再有）：照常验证这条，验不了报 unverified。`, isError: true };
+        dependsOn = dep.key;
+      } else if (p.data.status === "deferred" && r.stage !== "check")
+        return { content: "deferred 只能在合并前检查里用（合并后还会有页面验收），或者在 depends_on 里写明依赖哪张工作项。这次验收就是最后一道，验不了请报 unverified 并写明原因。", isError: true };
       const c = r.cases.find((x) => x.id === p.data.case_id);
       if (!c) return { content: `用例 ${p.data.case_id} 不存在，可用：${r.cases.map((x) => x.id).join("、")}`, isError: true };
       if (c.kind === "browser" && p.data.status === "passed" && !c.steps.some((s) => s.shot)) claimShots(r, c, p.data.note);
@@ -453,6 +475,7 @@ export class QA implements QAPort {
         return { content: `${c.id} 是浏览器用例，报 passed 前先用 browser screenshot 在验证点截一张图作为证据，然后再汇报。`, isError: true };
       c.status = p.data.status;
       c.note = p.data.note;
+      if (dependsOn) c.dependsOn = dependsOn; else delete c.dependsOn;
       if (!c.steps.some((s) => s.status)) c.steps = [{ desc: p.data.note, cmd: "report_case", status: p.data.status === "passed" ? "passed" : p.data.status === "deferred" ? "skipped" : "failed", error: p.data.status === "passed" || p.data.status === "deferred" ? null : p.data.note, at: now() }];
       const next = r.cases.findIndex((x) => !x.status || x.status === "running");
       r.cursor = next >= 0 ? { c: next, s: 0 } : null;

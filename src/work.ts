@@ -91,6 +91,11 @@ export interface Issue {
   retest?: boolean;
   /** 运行结束时还在进行的验收：续跑时智能体重新汇报执行完成，直接接上这次的结果（不重新排队） */
   pendingQa?: string | null;
+  /**
+   * 别的工作项有验收标准要用这张单取回的数据 / 环境才能验证（验收时 tester 报了 depends_on 指向这里）：
+   * 这张单的智能体在输入里看到这些待办，做完后去重跑；这张单交付后 Hub 回头通知那些工作项
+   */
+  followUps?: { fromId: number; title: string; note: string; runId: string; at: string; done?: boolean }[];
   /** 因 CI 未通过被自动交回开发智能体的次数（上限 2） */
   ciFixes?: number;
   /** 因与主干冲突被自动交回开发智能体的次数（上限 2） */
@@ -246,7 +251,7 @@ const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lea
 
 export interface QAPort {
   enqueue(issue: ReturnType<Work["view"]>, trigger: string, opts?: { web?: boolean; others?: string[]; stage?: "check" }): string;
-  wait(runId: string, signal?: AbortSignal): Promise<{ passed: boolean; note: string; cases: number; /** 没有一条是「验过不符合预期」，只是有几条没验完 */ onlyUnverified?: boolean; unverified?: string[] }>;
+  wait(runId: string, signal?: AbortSignal): Promise<{ passed: boolean; note: string; cases: number; /** 没有一条是「验过不符合预期」，只是有几条没验完 */ onlyUnverified?: boolean; unverified?: string[]; /** 依赖别的工作项才能验的用例 */ deferredTo?: { title: string; dependsOn: string; note: string }[] }>;
   runsFor(key: string): { id: string; status: string; trigger?: string; cases: { status: string | null }[] }[];
   /** 一次验收的完整失败报告（返工上下文） */
   failureReport?(id: string, shotDir?: string): string;
@@ -576,6 +581,32 @@ export class Work {
     this.leadLog(p, `${key} ${stage}没验完的用例：${pick}${said ? "" : "（负责人没给出结论，按没发现缺陷放行）"}`);
     this.addComment(i.id, L.agent, "lead", `🧭 ${stage}没验完的用例：${pick}${said ? "" : "（没给出明确结论，按没发现缺陷放行）"}\n\n${reason}`);
     return { pick, reason, byDefault: !said };
+  }
+  /**
+   * 验收里有标准依赖别的工作项才能验（tester 报了 depends_on）：挂到那张单上。
+   * 那张单的智能体在输入里看到这条待办，拿到数据后重跑；它交付后 Hub 回头在这张单上留言（见 releaseDependents）。
+   * 同一张单的同一条标准只挂一次
+   */
+  private linkFollowUps(srcId: number, runId: string, list: { title: string; dependsOn: string; note: string }[]) {
+    const src = this.getIssue(srcId);
+    if (!src) return;
+    const byDep = new Map<number, typeof list>();
+    for (const x of list) {
+      let dep: Issue | undefined;
+      try { dep = this.find(x.dependsOn); } catch { continue; }
+      if (dep.id === src.id) continue;
+      byDep.set(dep.id, [...(byDep.get(dep.id) ?? []), x]);
+    }
+    for (const [depId, xs] of byDep) {
+      const dep = this.getIssue(depId)!;
+      const have = new Set((dep.followUps ?? []).filter((f) => f.fromId === src.id).map((f) => f.title));
+      const fresh = xs.filter((x) => !have.has(x.title));
+      if (!fresh.length) continue;
+      dep.followUps = [...(dep.followUps ?? []), ...fresh.map((x) => ({ fromId: src.id, title: x.title, note: x.note.slice(0, 1500), runId, at: now() }))];
+      this.save(dep);
+      this.addComment(dep.id, "system", "system", `📌 ${this.key(src)} 有 ${fresh.length} 条验收标准要用这张单取回的数据才能验证，挂到这里：\n${fresh.map((x) => `- 「${x.title}」`).join("\n")}\n这张单拿到数据后，用它重跑 ${this.key(src)} 的这几条，结果写到 ${this.key(src)} 上。`);
+      this.addComment(src.id, "system", "system", `📌 ${fresh.length} 条验收标准依赖 ${this.key(dep)} 取回的数据，这次没有验，已挂到 ${this.key(dep)} 上，数据回来后由它重跑：\n${fresh.map((x) => `- 「${x.title}」`).join("\n")}`, null);
+    }
   }
   /** 等你处理的工作项，等得最久的在前 */
   waiting() {
@@ -2211,6 +2242,17 @@ export class Work {
   }
   /** 某个工作项完成 / 合并后，唤醒依赖它、且依赖已全部满足的待办工作项 */
   private releaseDependents(depId: number) {
+    // 这张单负责的数据 / 环境有了：通知在等它的工作项（验收时挂过来的待办）
+    const d = this.getIssue(depId);
+    const owed = (d?.followUps ?? []).filter((f) => !f.done);
+    if (d && owed.length) {
+      for (const f of owed) f.done = true;
+      this.save(d);
+      for (const fromId of new Set(owed.map((f) => f.fromId))) {
+        const titles = owed.filter((f) => f.fromId === fromId).map((f) => `「${f.title}」`).join("、");
+        if (this.getIssue(fromId)) this.addComment(fromId, "system", "system", `📌 依赖的 ${this.key(d)} 已交付：${titles} 要用它取回的数据重跑验证。重跑结论见 ${this.key(d)} 写过来的留言；没看到结论的，请在 ${this.key(d)} 的记录里找它取回的数据再验一次。`);
+      }
+    }
     setImmediate(() => {
       for (const x of this.issues().filter((x) => x.dependsOn?.includes(depId))) {
         if (x.status !== "todo" || !x.assignee || this.activeRun(x.id) || this.depsPending(x).length) continue;
@@ -2507,6 +2549,8 @@ export class Work {
     const comments = this.comments(i.id).filter((c) => c.kind === "user" || c.kind === "lead").slice(-10);
     if (comments.length) parts.push(`## 讨论记录（较早 → 较新）\n${comments.map((c) => `[${c.author}] ${c.body.slice(0, 1500)}`).join("\n\n")}`);
     if (resume && i.phase) parts.push(`## 进度\n这是第 ${i.cycle} 轮，此前阶段的结论：\n${i.phases.filter((r) => r.cycle === i.cycle && r.result === "pass").map((r) => `- ${PHASE_LABEL[r.phase]}：${r.note}`).join("\n") || "（无）"}\n请从「${PHASE_LABEL[i.phase]}」阶段继续（工作目录里保留着之前的改动，先查看现状再接着做，不要从头重来）。`);
+    const owed = (i.followUps ?? []).filter((f) => !f.done);
+    if (owed.length) parts.push(`## 别的工作项在等你的数据\n下面这些验收标准要用这张单取回的数据 / 环境才能验证。这张单拿到数据后，在执行阶段里顺带用它重跑这几条，把结论（通过 / 仍然出现，附证据）用 comment_issue 写到对应的工作项上：\n${owed.map((f) => { const s = this.getIssue(f.fromId); return `- ${s ? this.key(s) : "?"}「${f.title}」：${f.note.slice(0, 600)}`; }).join("\n")}`);
     const fails = this.testFailures(i);
     if (fails.length) parts.push(`## 之前测试未通过的记录（返工时务必逐条对照，不要重复之前的改法）\n${fails.map((x) => `第 ${x.cycle} 轮：\n${x.report}`).join("\n\n").slice(0, 12000)}`);
     // 受保护路径的改动要人放行：让智能体知道边界，别把格式化、顺手重构带进这些文件，整张单因此卡在人这里
@@ -2582,6 +2626,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       }
       if (res.passed) {
         this.save(cur);
+        if (res.deferredTo?.length) this.linkFollowUps(cur.id, t.qaRun!, res.deferredTo);
         // 本地交付合并前只做代码层验收（没有截图），合并后还有页面验收：到那时一起回填一条，不发两次
         if (deliveryOf(this.proj(cur.projectId)!).mode !== "local") void this.postTestReport(issueId, [{ id: t.qaRun!, label: "测试验收" }]);
         // 前端工作项：功能验收过了，再让视觉评审看一眼成品（截图）；要改就带着具体改法回到执行阶段

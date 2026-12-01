@@ -121,3 +121,32 @@ test("测试智能体没跑起来（余额不足等）或没汇报就结束：�
     assert.match(qa.run(id)!.cases[1].note!, re);
   }
 });
+
+test("依赖别的工作项：deferred + depends_on 不算没验完、不补验；校验编号；合并后页面验收不允许", async () => {
+  const issues: Record<string, { key: string; hubKey: string; status: string }> = {
+    "OPS-427": { key: "OPS-427", hubKey: "OPS-545", status: "in_progress" },
+    "OPS-100": { key: "OPS-100", hubKey: "OPS-100", status: "done" },
+    "OPS-9": { key: "OPS-9", hubKey: "OPS-9", status: "in_progress" },
+  };
+  const { qa, store, id } = run(CASES("passed", null), "qr_dep");
+  const r = qa.run(id)!; r.trigger = "lifecycle"; store.docPut("qa_runs", id, r);
+  qa.resolveIssue = (ref) => issues[ref] ?? null;
+  const bad = async (dep: string, re: RegExp) => { const o = await report(qa, store, id, { case_id: "c2", status: "deferred", note: "x", depends_on: dep }); assert.equal(o.isError, true, dep); assert.match(o.content, re); };
+  await bad("OPS-999", /找不到工作项/);
+  await bad("OPS-9", /不能是这张单自己/);
+  await bad("OPS-100", /已经完成/);
+  const ok = await report(qa, store, id, { case_id: "c2", status: "deferred", note: "同型回归通过，缺真实批次", depends_on: "OPS-427" });
+  assert.ok(!ok.isError, ok.content);
+  qa["finish"](qa.run(id)!);
+  const res = await qa.wait(id);
+  assert.equal(res.passed, true);
+  assert.equal(res.onlyUnverified, false);
+  assert.match(res.note, /1 条依赖 OPS-427/);
+  assert.deepEqual(res.deferredTo, [{ title: "标准2", dependsOn: "OPS-427", note: "同型回归通过，缺真实批次" }]);
+  // 合并后的页面验收：不能再往外推
+  const pm = run(CASES("passed", null), "qr_dep_pm");
+  pm.qa.resolveIssue = (ref) => issues[ref] ?? null;
+  const o = await report(pm.qa, pm.store, "qr_dep_pm", { case_id: "c2", status: "deferred", note: "x", depends_on: "OPS-427" });
+  assert.equal(o.isError, true);
+  assert.match(o.content, /最后一道/);
+});
