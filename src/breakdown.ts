@@ -201,3 +201,26 @@ export function planDescription(x: PlanItem): string {
     ...x.criteria.map((c) => `- ${c.text}（检查：${CHECK_LABEL[c.check]}${c.how ? ` · ${c.how}` : ""}）`),
   ].filter(Boolean).join("\n").trim();
 }
+
+/** 一条验收标准最近一次的检查结果（下标与工作项的 checks 对应） */
+export interface CheckResult {
+  status: "pass" | "fail" | "pending";
+  /** 依据：命令输出、测试位置、评审理由、验收记录编号 */
+  note: string;
+  at: string;
+  /** 由谁给出：Hub 跑命令 / Hub 核对测试 / 独立评审 / 页面验收 */
+  by: "cmd" | "test" | "review" | "page";
+}
+
+/** 测试类检查的 how：「文件::用例」或「文件::类::用例」，只有文件时用例为空 */
+export function testRef(how: string): { file: string; name: string } {
+  const [file, ...rest] = how.split("::").map((x) => x.trim());
+  return { file: normPath(file ?? ""), name: (rest.at(-1) ?? "").replace(/\(.*\)$/, "").trim() };
+}
+
+/** 独立评审逐条给出的结论：「标准 N：通过 / 不通过 — 理由」 */
+export function parseJudgements(text: string): Map<number, { pass: boolean; why: string }> {
+  const out = new Map<number, { pass: boolean; why: string }>();
+  for (const m of text.matchAll(/标准\s*(\d+)\s*[:：]\s*(通过|不通过)\s*[—\-–:：]*\s*(.*)/g)) out.set(Number(m[1]), { pass: m[2] === "通过", why: m[3].trim().slice(0, 500) });
+  return out;
+}

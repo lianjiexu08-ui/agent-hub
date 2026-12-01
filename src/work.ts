@@ -15,7 +15,7 @@ import type { Agent, HubEvent, Task } from "./types.ts";
 import { assessRequirement, extractCriteria } from "./quality.ts";
 import { byPriority, priorityRank } from "./priority.ts";
 import { AREA_SKILLS, devArea, pickDevRole } from "./roles.ts";
-import { breakdownPrompt, parsePlan, planDescription, planLayers, retryPrompt, validatePlan, type PlanCriterion, type PlanItem, type PlanScope } from "./breakdown.ts";
+import { breakdownPrompt, CHECK_LABEL, parseJudgements, parsePlan, planDescription, planLayers, retryPrompt, testRef, validatePlan, type CheckResult, type PlanCriterion, type PlanItem, type PlanScope } from "./breakdown.ts";
 import { classify, sameWait, type Facts, type Wait } from "./handoff.ts";
 import { parseRetro, retroPrompt, SKILL_MAX, type Retro, type ReworkEvent } from "./retro.ts";
 import type { HandoffRow } from "./db.ts";
@@ -127,6 +127,8 @@ export interface Issue {
   scope?: PlanScope;
   /** 拆单时定的验收标准与检查方式 */
   checks?: PlanCriterion[];
+  /** 每条验收标准最近一次的检查结果，下标与 checks 对应 */
+  checkResults?: (CheckResult | null)[];
   /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
   boost?: { at: string; reason: string; to: string } | null;
 }
@@ -2871,6 +2873,24 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       const t = i.phases.at(-1)!;
       // 先跑不花钱的本地验证：过不了就不必让 tester 用模型从头验一遍，直接带着输出退回执行
       const pre = await this.runtime.waiting(task.id, () => this.precheck(i));
+      // 拆单时写了检查方式的：命令逐条跑、测试核对写了没有。验证命令没过时不必再跑
+      const planned = pre && !pre.ok ? null : await this.runtime.waiting(task.id, () => this.runPlannedChecks(i, pre ? pre.ok : null));
+      if (planned?.failed.length) {
+        const cur = this.getIssue(i.id)!;
+        const trec = cur.phases.findLast((r) => r.phase === "test" && r.result === "active")!;
+        trec.result = "fail"; trec.endedAt = now(); trec.note = `${planned.failed.length} 条验收标准的检查没通过`;
+        if (cur.pr) cur.pr.checks = "failing";
+        const fixes = cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "test" && r.result === "fail").length;
+        if (fixes >= MAX_FIXES) return this.newRound(cur, task, `检查连续 ${fixes} 次未通过（最后一次是验收标准的检查）`);
+        this.enterPhase(cur, "do");
+        this.save(cur);
+        this.emit("phase", { key, result: "fail", phase: "test" });
+        return [
+          `${prMsg ?? ""}${pre ? `验证命令 \`${pre.cmd}\` 通过了，但` : ""}有 ${planned.failed.length} 条验收标准的检查没有通过（本轮第 ${fixes} 次返工）：`,
+          planned.report,
+          `逐条改好，在工作目录里自己按上面的检查方式确认一遍，再调用 report_phase(phase="do")。`,
+        ].join("\n\n");
+      }
       if (pre && !pre.ok) {
         const cur = this.getIssue(i.id)!;
         const trec = cur.phases.findLast((r) => r.phase === "test" && r.result === "active")!;
@@ -2904,6 +2924,65 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       return this.awaitTest(task, i.id, t.qaRun!, prMsg ?? "", key, signal);
     }
     return `已记录「${PHASE_LABEL[rec.phase]}」。`;
+  }
+  /**
+   * 拆单时写好的检查方式逐条执行：命令类在工作目录里跑；测试类核对测试文件和用例写了没有（是否通过以验证命令为准）；
+   * 页面操作留给合并后的页面验收，评审判断留给独立评审。没有拆单检查的单返回 null。
+   * preOk：验证命令的结果（null = 项目没有验证命令）
+   */
+  private async runPlannedChecks(i: Issue, preOk: boolean | null): Promise<{ failed: number[]; report: string } | null> {
+    const checks = i.checks ?? [];
+    const p = this.proj(i.projectId);
+    if (!checks.length || !p?.repo || this.simulate) return null;
+    const dir = this.workspace.dir(p, this.hubKey(i));
+    if (!existsSync(dir)) return null;
+    let wrap = (c: string) => c;
+    const G = this.settings.guard();
+    if ((G.isolation === "sandbox" || G.isolation === "container") && sandboxAvailable()) {
+      const f = join(this.workspace.root, "tmp", `checks-${this.hubKey(i)}.sb`);
+      mkdirSync(join(f, ".."), { recursive: true });
+      writeFileSync(f, sandboxProfile(writablePaths({ cwd: dir, extra: G.writeAllow ?? [] })));
+      wrap = (c) => `/usr/bin/sandbox-exec -f ${JSON.stringify(f)} /bin/sh -c ${JSON.stringify(c)}`;
+    }
+    const results: (CheckResult | null)[] = [];
+    const lines: string[] = [];
+    const failed: number[] = [];
+    for (const [k, c] of checks.entries()) {
+      const at = now();
+      let r: CheckResult;
+      if (c.check === "cmd") {
+        const out = await this.workspace.runIn(dir, wrap(c.how), 5 * 60_000, { CI: "true", HUB_ISSUE_KEY: this.hubKey(i) });
+        r = { status: out.ok ? "pass" : "fail", note: out.ok ? `\`${c.how}\` 退出码 0` : `\`${c.how}\` 没通过：\n${failureExcerpt(out.output).slice(-1500)}`, at, by: "cmd" };
+      } else if (c.check === "test") {
+        const { file, name } = testRef(c.how);
+        const body = (() => { try { return readFileSync(join(dir, file), "utf8"); } catch { return null; } })();
+        if (body === null) r = { status: "fail", note: `没有找到测试文件 ${file}`, at, by: "test" };
+        else if (name && !body.includes(name)) r = { status: "fail", note: `${file} 里没有用例 ${name}`, at, by: "test" };
+        else r = preOk ? { status: "pass", note: `${c.how} 已写，验证命令通过`, at, by: "test" }
+          : { status: "pending", note: `${c.how} 已写；项目没有验证命令，是否通过由评审核对`, at, by: "test" };
+      } else if (c.check === "page") r = { status: "pending", note: "合并后由页面验收执行", at, by: "page" };
+      else r = { status: "pending", note: "合并前由独立评审判断", at, by: "review" };
+      results.push(r);
+      if (r.status === "fail") { failed.push(k); lines.push(`${k + 1}. ${c.text}（${CHECK_LABEL[c.check]}）\n${r.note}`); }
+    }
+    const cur = this.getIssue(i.id)!;
+    cur.checkResults = results;
+    this.save(cur);
+    i.checkResults = results;
+    const n = (st: string) => results.filter((x) => x?.status === st).length;
+    this.addComment(i.id, "system", "system", `📋 验收标准逐条检查：${n("pass")} 条通过${n("fail") ? `、${n("fail")} 条没通过` : ""}${n("pending") ? `、${n("pending")} 条留给评审或页面验收` : ""}${lines.length ? `\n\n${lines.join("\n\n")}` : ""}`);
+    return { failed, report: lines.join("\n\n") };
+  }
+  /** 把某种来源的结果写回对应的验收标准（评审判断、页面验收） */
+  private recordChecks(i: Issue, by: CheckResult["by"], pick: (c: PlanCriterion, k: number) => { pass: boolean; note: string } | null) {
+    const checks = i.checks ?? [];
+    if (!checks.length) return;
+    const res = [...(i.checkResults ?? checks.map(() => null))];
+    for (const [k, c] of checks.entries()) {
+      const v = pick(c, k);
+      if (v) res[k] = { status: v.pass ? "pass" : "fail", note: v.note, at: now(), by };
+    }
+    i.checkResults = res;
   }
   /** 检查都过了：这张单在 Hub 这边的开发就结束了，接下来是交付（独立评审、合并） */
   private finishChecks(i: Issue, head: string): string {
@@ -3431,6 +3510,11 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       `请对 ${key}「${i.title}」的 PR #${i.pr.number}（分支 ${i.pr.branch} → ${baseOf(p)}）做一次全面的资深评审。${why.startsWith("单会话") ? `这张单走${why}：开发智能体一个会话做完，Hub 的验证命令已通过，你是合并前唯一的独立检查` : `它被安全护栏拦下：${why}`}。你的结论将代替人工决定是否合并。`,
       dir ? `代码在本机目录 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD\` 查看全部改动。` : `用 \`gh pr diff ${i.pr.number} -R ${p.repo?.fullName}\` 查看全部改动。`,
       `需求与验收标准：\n${i.description.slice(0, 4000)}`,
+      ...(i.checks?.length ? [[
+        "验收标准逐条的检查情况（Hub 已经跑过的附结果）：",
+        ...i.checks.map((c, k) => { const r = i.checkResults?.[k]; return `标准 ${k + 1}：${c.text}（${CHECK_LABEL[c.check]}${c.how ? ` · ${c.how}` : ""}）${r ? ` —— ${r.status === "pass" ? "已通过" : r.status === "fail" ? "没通过" : "待判断"}：${r.note.split("\n")[0].slice(0, 200)}` : ""}`; }),
+        "对其中检查方式是「评审判断」的，以及「测试」类里没有验证命令可跑的，逐条看代码给出结论，各写一行：「标准 N：通过 — 理由」或「标准 N：不通过 — 理由」。其余已通过的不用再判。",
+      ].join("\n")] : []),
       "重点：是否满足需求、正确性与边界、数据库迁移是否可升级 / 回滚且与主干上已有迁移不冲突、鉴权与数据安全、并发与幂等、是否有与需求无关的改动、测试是否覆盖关键路径。只读代码，不要修改、提交或推送。",
       "最后一行必须是「结论：通过」或「结论：需要修改」。需要修改时，在前面逐条列出必须修改的问题（位置、原因、改法）；建议性的问题不要阻塞。",
     ].join("\n\n");
@@ -3442,6 +3526,11 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const text = (r.result ?? "").trim();
     const last = lastLine(text);
     i.seniorSkipped = false;
+    // 评审逐条给的结论记到对应的验收标准上（评审判断类，以及没有验证命令可跑的测试类）
+    if (i.checks?.length && r.status === "completed") {
+      const js = parseJudgements(text);
+      this.recordChecks(i, "review", (_c, k) => { const j = js.get(k + 1); return j && (i.checkResults?.[k]?.status !== "pass") ? { pass: j.pass, note: `独立评审：${j.why}` } : null; });
+    }
     if (r.status === "completed" && /结论[:：]\s*通过/.test(last)) {
       this.addComment(i.id, R.agent, "lead", `🔍 资深评审通过\n\n${text.slice(-3000)}`);
       return "pass";
@@ -3674,6 +3763,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         if (j.pick === "放行") res = { ...res, passed: true, note: `${res.note}；负责人放行${j.byDefault ? "（默认）" : ""}` };
         else res = { ...res, note: `${res.note}\n\n负责人要求：\n${j.reason}` };
       }
+      // 页面操作类的验收标准：以这次页面验收的结论为准
+      this.recordChecks(cur, "page", (c) => (c.check === "page" ? { pass: res.passed, note: `页面验收 ${runId}：${res.note.slice(0, 300)}` } : null));
       if (res.passed) {
         cur.pageQaRetries = 0;
         this.save(cur);
@@ -4088,6 +4179,7 @@ const SINGLE_GUIDE = `## 和 Hub 的约定（单会话流程）
 - 五个步骤都在这一个会话里由你完成。不要调用 report_phase 汇报 understand、plan、review——Hub 只在你全部做完时接手。
 - 全部确认后调用 report_phase(phase="do")，note 里逐条写明每条验收标准是怎么验证的。Hub 会提交代码并跑项目的验证命令，结果作为这次调用的返回告诉你。**这次调用会一直等到检查结束**：单独调用它，不要和别的工具放在一起，超时设 1 小时（如 // @options: {"timeout_ms":3600000}）。
 - 检查通过就结束，输出最终交付内容（改了什么、怎么验证的、做了哪些假设）；没通过就按返回的失败输出改，改完再调用一次。
+- 描述里每条验收标准后面写了检查方式（拆单时定的）：「命令」Hub 会在工作目录里原样执行，退出码 0 才算过；「测试」要按给的文件和用例名写，Hub 会核对它存在并跑验证命令；「页面操作」合并后由页面验收执行；「评审判断」由合并前的独立评审逐条判断。汇报前按这些方式自己先过一遍。
 - 不要把实现、测试或评审委托给别的智能体（code-reviewer、security-auditor、tester 等）：合并前 Hub 会安排一次独立评审，重复评审只是多花钱。
 - 没有人看着这次运行：需要别人拍板时调用 ask_lead 当场拿答复，不要停下来等人。`;
 

@@ -211,3 +211,17 @@ test("单会话流程：被护栏拦下已经做过资深评审的，不重复�
   assert.equal(s.asked.length, 1);
   assert.deepEqual(s.merged, [50]);
 });
+
+test("拆单检查：独立评审看到逐条检查情况，对评审判断类逐条给结论并记下", async () => {
+  const checks = [
+    { text: "接口返回 429", check: "test", how: "tests/t.py::test_429" },
+    { text: "样式一致", check: "judge", how: "对比现有控件" },
+  ];
+  const checkResults = [{ status: "pass", note: "已写，验证命令通过", at: "", by: "test" }, { status: "pending", note: "合并前由独立评审判断", at: "", by: "review" }];
+  const s = await scenario("标准 2：不通过 — 没用统一的下拉组件\n结论：需要修改", ["src/a.ts"], { preset: { pr: smallPr(), checks, checkResults } });
+  assert.match(s.asked[0], /标准 1：接口返回 429（测试 · tests\/t\.py::test_429） —— 已通过/);
+  assert.match(s.asked[0], /标准 2：样式一致（评审判断 · 对比现有控件） —— 待判断/);
+  assert.equal(s.i.checkResults![0]!.status, "pass", "已通过的不被评审覆盖");
+  assert.equal(s.i.checkResults![1]!.status, "fail");
+  assert.match(s.i.checkResults![1]!.note, /没用统一的下拉组件/);
+});
