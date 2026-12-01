@@ -142,7 +142,7 @@ export interface Issue {
 export const modelLabel = (t: { runtime?: string | null; model?: string | null }): string | null =>
   t.runtime == null ? null : t.model ? t.model : t.runtime === "builtin" ? "内置" : `${t.runtime} 默认`;
 export interface Comment { id: number; issueId: number; author: string; kind: "user" | "agent" | "lead" | "system"; body: string; runId: string | null; createdAt: string }
-export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean; /** 分诊：判定很小的改动走直通流程（执行 + 合并前检查，跳过需求理解、计划、评审、页面验收） */ express?: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; /** 等人超过多少分钟后交给负责人代为决定（受保护路径、测试 / CI 没过、需求问题除外）；0 = 只等人。缺省 30 */ humanWaitMin?: number; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
+export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean; /** 分诊：判定很小的改动走直通流程（执行 + 合并前检查，跳过需求理解、计划、评审、页面验收） */ express?: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; /** 等人超过多少分钟后交给负责人代为决定（受保护路径、测试 / CI 没过除外；需求问题 1 分钟就交）；0 = 只等人。缺省 30 */ humanWaitMin?: number; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
 export interface LinearBinding {
   teamId: string; teamKey: string; teamName: string;
   mode: "two_way" | "import" | "push" | "off";
@@ -545,7 +545,7 @@ export class Work {
       `需求与验收标准：\n${i.description.slice(0, 3000)}`,
       (() => { const dv = deliveryOf(p); const ci = i.pr?.ci; return `这个项目的合并门禁：${dv.ci === "local" ? `只用本地验证（\`${dv.testCmd ?? ""}\`），GitHub CI 不作为门禁` : "GitHub CI（跑不起来时有本地验证命令就改用本地验证）"}。${ci ? `当前结果：${ci.source === "local" ? "本地验证" : "GitHub CI"} ${ci.state === "passing" ? "通过" : ci.state}${ci.sha ? `（提交 ${ci.sha.slice(0, 7)}）` : ""}。` : ""}判断能否合并时以门禁为准；验收标准里另有对 CI 的要求时，单独说明。`; })(),
       `最近的记录：\n${recent}`,
-      `可选的决定：${choices.map((c) => `「${c}」`).join("、")}。${choices.includes("再给一轮") ? "\n- 再给一轮：3 轮已用完；离通过已经很近（只差一两条、方向是对的）时追加一轮，从现在的代码接着改，不从头来。写清这一轮只需要解决什么。" : ""}\n- 合并：你确认这次改动符合需求、风险可接受，代替人放行（测试和 CI 仍然必须通过）。\n- 退回：有必须修改的问题，写清楚要改什么，交回开发。\n- 重试：问题是偶发的或已经解除，让智能体从中断处接着做。\n- 等人：这件事确实需要人来判断（拿不准、涉及产品方向或高风险改动），写明需要人看什么。`,
+      `可选的决定：${choices.map((c) => `「${c}」`).join("、")}。${choices.includes("再给一轮") ? "\n- 再给一轮：3 轮已用完；离通过已经很近（只差一两条、方向是对的）时追加一轮，从现在的代码接着改，不从头来。写清这一轮只需要解决什么。" : ""}\n- 合并：你确认这次改动符合需求、风险可接受，代替人放行（测试和 CI 仍然必须通过）。\n- 退回：有必须修改的问题，写清楚要改什么，交回开发。\n- 重试：问题是偶发的或已经解除，让智能体从中断处接着做。`,
       `没有人会接手，必须在这几个选项里选一个；拿不准时选风险最小的那个（能重试先重试，其次退回，最后才合并）。最后一行必须是「决定：${choices.join(" / ")}」之一，例如「决定：${choices[0]}」。`,
     ].filter(Boolean).join("\n\n");
     const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 20 * 60_000, priority: 1 }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
