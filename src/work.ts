@@ -267,6 +267,8 @@ export interface QAPort {
   /** 一次验收里通过的浏览器用例留下的截图文件名 */
   shots?(id: string): string[];
   run?(id: string): { status: string; cases?: { title: string; status: string | null; note?: string; steps: { shot?: string }[] }[] } | null | undefined;
+  /** 按现在的规则重判一次已结束的验收（本机验不了的按通过）：改判了返回新结论 */
+  rejudge?(id: string): string | null;
 }
 
 export class Work {
@@ -743,6 +745,37 @@ export class Work {
     this.addComment(i.id, L.agent, "lead", `🧭 答复 ${asker}：\n\n${answer.slice(0, 4000)}`, runId);
     this.leadLog(p, `答复 ${key} 的 ${asker}：${answer.replace(/\s+/g, " ").slice(0, 80)}`);
     return answer;
+  }
+  /**
+   * 规则改了之后，回头处理之前被「本机验不了」卡住的单：最近一次合并前检查只差本机验不了的标准
+   * （tester 跑过、至少一条通过、没发现缺陷），按现在的规则改判为通过，直接进入评审接着走，不再重跑验收。
+   * 返回处理了哪些单
+   */
+  async rejudgeUnverified(): Promise<string[]> {
+    const done: string[] = [];
+    for (const i of this.issues().filter((x) => (x.status === "todo" || x.status === "in_progress") && !this.activeRun(x.id) && !x.lifecycleDone)) {
+      const rec = i.phases.findLast((r) => r.phase === "test" && r.qaRun);
+      // 这一轮最后一个有结论的阶段就是这次测试（之后没有再提交过新代码）
+      const after = i.phases.slice(i.phases.lastIndexOf(rec!) + 1).filter((r) => r.cycle === i.cycle && (r.result === "pass" || r.phase !== "do"));
+      if (!rec || rec.cycle !== i.cycle || after.length) continue;
+      const note = this.qa?.rejudge?.(rec.qaRun!);
+      if (!note) continue;
+      const cur = this.getIssue(i.id)!;
+      const r2 = cur.phases.findLast((r) => r.phase === "test" && r.qaRun === rec.qaRun)!;
+      r2.result = "pass"; r2.endedAt ??= now(); r2.note = `${note}（按现在的规则重判）`;
+      // 测试之后因为「没验完」退回执行留下的记录作废
+      for (const r of cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "do" && cur.phases.indexOf(r) > cur.phases.indexOf(r2) && r.result !== "pass")) { r.result = "cancelled"; r.endedAt ??= now(); }
+      cur.status = "in_progress";
+      cur.stuck = null; cur.waitingSlot = false; cur.resumeFrom = null; cur.testRetries = 0;
+      this.enterPhase(cur, "review");
+      if (cur.pr) cur.pr.checks = "passing";
+      this.save(cur);
+      this.addComment(cur.id, "system", "system", `✓ 按现在的规则重判 ${rec.qaRun}：${note}。本机验不了的标准不拦验收，直接进入「评审」`);
+      await this.startRun(this.getIssue(cur.id)!, "规则重判", { resume: true });
+      done.push(this.key(cur));
+    }
+    this.emit("issue");
+    return done;
   }
   /** 等你处理的工作项，等得最久的在前 */
   waiting() {

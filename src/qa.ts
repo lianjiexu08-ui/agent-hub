@@ -189,6 +189,18 @@ export class QA implements QAPort {
     return r.id;
   }
   rerun(id: string, issue: IssueLike) { return this.enqueue(issue, "manual"); }
+  /**
+   * 按现在的规则重判一次已结束的验收：当时因为「没验完」判了不通过、但没验完的都是 tester 判断本机验不了的
+   * （至少一条通过、没有缺陷），现在应算通过。改判了返回新结论，否则 null
+   */
+  rejudge(id: string): string | null {
+    const r = this.run(id);
+    if (!r || r.status !== "failed" || !unverifiedPasses(r)) return null;
+    r.status = "passed";
+    this.save(r);
+    this.emit();
+    return this.result(r).note;
+  }
   cancel(id: string) {
     const r = this.run(id);
     if (!r || !["queued", "running"].includes(r.status)) return;

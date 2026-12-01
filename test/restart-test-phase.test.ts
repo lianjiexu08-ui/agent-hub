@@ -410,3 +410,36 @@ test("智能体停下来等人拍板：Hub 替它问负责人，答复交回同�
   assert.equal(s.asked.length, 2);
   const cur = s.work.find(v.key); cur.status = "done"; s.store.docPut("issues", cur.id, cur);
 });
+
+test("规则重判：最近一次测试只差本机验不了的标准 → 改判通过、直接进评审；之后又交付过新代码的不动", async () => {
+  const s = leadSetup(null);
+  const p = s.work.saveProject({ name: "演示", key: "RJ" });
+  const mk = async (title: string, extra: Record<string, unknown>) => {
+    const v = await s.work.create({ projectId: p.id, title, status: "backlog" });
+    const i = s.work.find(v.key); Object.assign(i, { status: "todo", assignee: "developer", reqConfirmed: true, ...extra }); s.store.docPut("issues", i.id, i); return v.key;
+  };
+  const t0 = new Date().toISOString();
+  const a = await mk("只差本机验不了", { cycle: 4, phases: [
+    { phase: "do", cycle: 4, result: "pass", startedAt: t0, endedAt: t0, note: "" },
+    { phase: "test", cycle: 4, result: "fail", startedAt: t0, endedAt: t0, note: "6/7", qaRun: "qr_a" },
+    { phase: "do", cycle: 4, result: "fail", startedAt: t0, endedAt: t0, note: "" },
+  ] });
+  const b = await mk("之后又交付过", { cycle: 2, phases: [
+    { phase: "test", cycle: 2, result: "fail", startedAt: t0, endedAt: t0, note: "", qaRun: "qr_b" },
+    { phase: "do", cycle: 2, result: "pass", startedAt: t0, endedAt: t0, note: "" },
+  ] });
+  s.work.qa = { rejudge: (id: string) => (id === "qr_a" || id === "qr_b" ? "合并前检查 6/6 通过，1 条本机验不了" : null), runsFor: () => [], run: () => null, enqueue: () => "x", wait: () => new Promise(() => {}) } as never;
+  const starts: string[] = [];
+  const real = s.work.startRun.bind(s.work);
+  s.work.startRun = (async (i: { id: number }, by: string, o: { resume?: boolean }) => { starts.push(`${s.work.list().find((x) => x.id === i.id)!.key}:${o?.resume}`); return null; }) as never;
+  const done = await s.work.rejudgeUnverified();
+  assert.deepEqual(done, [a]);
+  const ca = s.work.find(a);
+  assert.equal(ca.phase, "review");
+  assert.equal(ca.phases.find((r) => r.qaRun === "qr_a")!.result, "pass");
+  assert.equal(ca.phases[2].result, "cancelled", "没验完退回执行的记录作废");
+  assert.deepEqual(starts, [`${a}:true`]);
+  assert.equal(s.work.find(b).phase ?? null, null, "之后又交付过新代码：不动");
+  s.work.startRun = real;
+  for (const k of [a, b]) { const x = s.work.find(k); x.status = "done"; s.store.docPut("issues", x.id, x); }
+});
