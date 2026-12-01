@@ -19,7 +19,7 @@ export interface Wait {
   /** 没有负责者：持续一段时间还在这个状态，就按 rescue 接着推 */
   orphan?: boolean;
   /** 期限到了（或确认是孤儿）之后做什么：start 接着运行 · retry 重试失败的运行 · deliver 重做交付收尾 · lead-accept 负责人验收 · lead 交给负责人决定 */
-  rescue?: "start" | "retry" | "deliver" | "lead-accept" | "page-qa" | "lead" | null;
+  rescue?: "start" | "retry" | "deliver" | "lead-accept" | "page-qa" | "lead" | "confirm" | null;
 }
 
 export interface Facts {
@@ -96,6 +96,7 @@ export function classify(f: Facts): Wait {
   if (f.run) {
     if (f.blocked) return f.leadDeciding && f.lead
       ? { to: "agent", owner: f.lead, code: "need-requirement", reason: "需求不够明确，负责人正在代为确认", dueMin: 15 }
+      : f.lead ? { to: "agent", owner: f.lead, code: "need-requirement", reason: "需求不够明确，交给负责人代为确认", dueMin: 1, rescue: "confirm" }
       : human("need-requirement", "需求不够明确，等你回答问题", false);
     if (f.qa) return { to: "qa", owner: f.qa.id, code: "qa", reason: f.qa.status === "queued" ? "执行完成，验收排队中" : "执行完成，正在验收", dueMin: 45 };
     if (f.hubOp) return { to: "hub", owner: f.hubOp, code: `hub-${f.hubOp}`, reason: HUB_OP[f.hubOp] ?? f.hubOp, dueMin: 30 };
@@ -116,7 +117,7 @@ export function classify(f: Facts): Wait {
     if (f.waitingDeps) return orphan("start", "依赖都已满足，但没有开始");
     if (f.quotaUntil) return { to: "timer", owner: "模型额度", code: "quota", reason: "模型额度用完，等恢复后自动继续", dueMin: Math.max(1, Math.ceil((Date.parse(f.quotaUntil) - Date.now()) / 60000) + 3), rescue: "retry" };
     if (!f.lastRun) return orphan("start", "已指派但还没有开始运行");
-    if (f.lastRun.status === "cancelled") return human("stopped", "运行被停止，等你决定是否继续", false);
+    if (f.lastRun.status === "cancelled") return human("stopped", "运行被停止，决定是否继续");
     const err = f.lastRun.error ?? "";
     if (/需求|预算|轮仍未通过/.test(err)) return human("run-failed", `运行失败，需要你处理：${err.slice(0, 80)}`);
     if (f.failStreak > f.retryLimit && !f.canBoost) return human("run-failed", `连续 ${f.failStreak} 次没有跑完${err ? `（${err.slice(0, 60)}）` : ""}，自动重试已用完`);

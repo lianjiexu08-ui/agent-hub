@@ -470,6 +470,13 @@ export class Work {
     this.waitCache = null;
     if (h.rescue === "retry") return this.retryFailed(key);
     if (h.rescue === "lead-accept") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，补做一次`); await this.leadAccept(i, "巡检补做"); return true; }
+    if (h.rescue === "confirm") {
+      // 需求问题停在等人（之前负责人拿不准转给了人）：重新交给负责人，这次它必须全部定下来
+      if (!i.blocked?.length || i.leadDeciding) return false;
+      const asker = this.runsOf(i.id).at(-1)?.agent ?? i.assignee ?? "";
+      void this.leadConfirm(i.id, i.blocked, asker);
+      return true;
+    }
     if (h.rescue === "page-qa") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，补做页面验收`); this.postMergeQa(i.id); return true; }
     if (h.rescue === "deliver") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，重新进行`); await this.afterDeliver(i); return true; }
     if (h.rescue === "start") {
@@ -505,7 +512,7 @@ export class Work {
     const mins = Math.round((Date.now() - Date.parse(h.at)) / 60000);
     const canMerge = (h.code === "guard-size" || h.code === "guard-other" || h.code === "merge") && i.pr?.state === "open";
     const canReturn = h.code.startsWith("guard-") && !!i.assignee;
-    const canRetry = ["stuck", "run-failed", "no-pr"].includes(h.code) && !!i.assignee;
+    const canRetry = ["stuck", "run-failed", "no-pr", "stopped"].includes(h.code) && !!i.assignee;
     // 全流程无人值守：有可执行的选项就不给「等人」（负责人拿不准时会一律选它，最后还是落到人身上）
     const actionable = [canMerge ? "合并" : "", canReturn ? "退回" : "", canRetry ? "重试" : ""].filter(Boolean);
     if (!actionable.length) return false;
@@ -2105,19 +2112,19 @@ export class Work {
     if (L.mode === "off" || !this.store.getAgent(L.agent)) return toHuman(questions);
     i.leadDeciding = true;
     this.save(i);
-    this.addComment(i.id, L.agent, "lead", "项目负责人正在根据需求描述和项目知识回答这些问题，拿不准的再转给你。");
+    this.addComment(i.id, L.agent, "lead", "项目负责人正在根据需求描述和项目知识回答这些问题，替需求方定下来。");
     this.emit("issue");
     const knowledge = this.settings.knowledge(p.id).filter((k) => k.on).map((k) => `- [${k.kind}] ${k.text}`).join("\n");
     const talk = this.comments(i.id).filter((c) => c.kind === "user" || c.kind === "lead").slice(-10).map((c) => `[${c.author}] ${c.body.slice(0, 1500)}`).join("\n\n");
     const prompt = [
       `你是项目「${p.name}」的负责人。开发智能体 ${asker} 在开始做 ${key} 之前，认为需求不够具体，提了几个问题。`,
-      "请你代替需求方回答：能根据需求描述、项目知识、已有讨论和项目常识定下来的，直接给出明确的决定；只有涉及业务取舍、产品口径、外部系统账号或你确实无法判断的，才留给人。",
-      "不要为了让开发继续而编造需求方没表达过的业务规则。拿不准就留给人。",
+      "请你代替需求方回答，每个问题都要给出明确的决定：没有人会再来回答，全流程由 AI 推进。能根据需求描述、项目知识、已有讨论和项目常识定的，直接定；涉及业务取舍、产品口径拿不准的，选最保守、改动最小、事后最容易调整的做法，并把这个假设写清楚（写成「假设：…，如需调整另开单」）；需要外部系统账号或真实数据才能做的部分，写明先用什么替代（夹具 / 模拟数据 / 只做到哪一步），剩下的拆成依赖项写在补充需求里。",
+      "不要编造需求方没表达过的业务规则：拿不准的不是去猜，而是选保守做法并写明假设，让人事后能一眼看出、要改另开单。",
       `## 工作项\n${key}：${i.title}\n\n${i.description.slice(0, 6000)}`,
       knowledge ? `## 项目知识（必须遵守）\n${knowledge}` : "",
       talk ? `## 已有讨论\n${talk}` : "",
       `## 开发提的问题\n${questions.map((x, n) => `${n + 1}. ${x}`).join("\n")}`,
-      '最后只输出一个 JSON（不要别的文字）：{"answer":"你能确定的部分，写成补充需求，含可验证的验收标准","ask":["仍需人回答的问题，写具体，不要泛泛而问"]}。全部能定时 ask 为空数组；一条都定不了时 answer 为空字符串。',
+      '最后只输出一个 JSON（不要别的文字）：{"answer":"写成补充需求：每个问题的决定、做的假设、可验证的验收标准"}。',
     ].filter(Boolean).join("\n\n");
     let out: { answer?: string; ask?: string[] } | null = null;
     try {
@@ -2128,18 +2135,16 @@ export class Work {
     const cur = this.getIssue(id);
     if (cur && !cur.blocked) { cur.leadDeciding = false; this.save(cur); }
     if (!cur?.blocked) return; // 期间人已经回答了
-    if (!out) return toHuman(questions, "项目负责人没能给出结论，转给你确认。");
-    const answer = String(out.answer ?? "").trim();
-    const ask = (Array.isArray(out.ask) ? out.ask : []).map((x) => String(x).trim()).filter(Boolean);
-    if (answer && !ask.length) {
-      this.leadLog(p, `代为确认 ${key} 的需求，开发继续`);
+    // 全流程无人：负责人没给出结论，或者还留了问题，也不转给人——按需求描述 + 保守假设继续，问题记在补充需求里
+    const answer0 = String(out?.answer ?? "").trim();
+    const ask = (Array.isArray(out?.ask) ? out!.ask : []).map((x) => String(x).trim()).filter(Boolean);
+    const answer = [answer0 || "负责人没能给出结论：按现有需求描述实现，下面的问题按最保守、改动最小的做法处理。",
+      ...(ask.length || !answer0 ? [`\n未定的问题（按保守做法处理，写明假设；需要调整的另开单）：\n${(ask.length ? ask : questions).map((x) => `- ${x}`).join("\n")}`] : [])].join("\n");
+    if (cur) {
+      this.leadLog(p, `代为确认 ${key} 的需求，开发继续${ask.length || !answer0 ? "（有问题按保守假设处理）" : ""}`);
       this.confirmRequirement(cur.id, answer, L.agent);
       return;
     }
-    // 能定的先写进讨论，剩下的交给人；人回答时会和负责人的结论一起补进需求
-    if (answer) { this.addComment(cur.id, L.agent, "lead", `项目负责人已确定的部分：\n${answer}`); cur.leadDraft = answer; this.save(cur); }
-    toHuman(ask.length ? ask : questions, `以下 ${ask.length || questions.length} 个问题项目负责人拿不准，需要你确认。`);
-    this.leadLog(p, `${key} 的需求有 ${ask.length || questions.length} 个问题拿不准，已转给你`);
   }
 
   confirmRequirement(ref: string | number, answer: string, by: string = ME) {

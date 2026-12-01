@@ -54,7 +54,9 @@ test("等人：30 分钟后交给负责人；红线（受保护路径、测试 /
     assert.equal(w.to, "human"); assert.equal(w.rescue, null, g); assert.equal(w.dueMin, null, g);
   }
   const req = classify(f({ status: "in_progress", blocked: true, run: { agent: "developer", pending: false } }));
-  assert.equal(req.code, "need-requirement"); assert.equal(req.rescue, null);
+  assert.equal(req.code, "need-requirement"); assert.equal(req.rescue, "confirm", "需求问题也交给负责人定");
+  assert.equal(req.to, "agent");
+  assert.equal(classify(f({ status: "in_progress", blocked: true, lead: null, run: { agent: "developer", pending: false } })).to, "human", "没有负责人才等人");
   assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }), humanWaitMin: 0 })).rescue, null, "项目设为一直等人");
   assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }), lead: null })).rescue, null, "没有负责人");
   assert.equal(guardCode("CI 没能启动（GitHub：spending limit）"), "guard-ci");
