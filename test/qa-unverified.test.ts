@@ -82,13 +82,26 @@ test("合并后的页面验收不能报 deferred：这是最后一道", async ()
   assert.match(out.content, /只能在合并前检查里用/);
 });
 
-test("验收超时：Hub 停掉测试任务，没汇报的用例记为没验完（不是缺陷），可以补验", async () => {
+test("验收超时：从测试任务真正开始跑算起（排队不计）；超时停掉，没汇报的用例记为没验完，可以补验", async () => {
   const { qa, store, id } = run(CASES("passed", null), "qr_to");
   const r = qa.run(id)!;
-  r.taskId = "t-timeout"; r.startedAt = new Date(Date.now() - 41 * 60_000).toISOString();
+  r.taskId = "t-timeout"; r.startedAt = new Date(Date.now() - 90 * 60_000).toISOString();
   store.docPut("qa_runs", id, r);
   const cancelled: string[] = [];
   (qa as unknown as { runtime: { cancel: (id: string) => void } }).runtime.cancel = (tid) => { cancelled.push(tid); };
+  // 测试任务还在排队等名额：排了 90 分钟也不算超时
+  const task = { id: "t-timeout", status: "pending" } as Record<string, unknown>;
+  const realGet = store.getTask.bind(store);
+  store.getTask = ((tid: string) => (tid === "t-timeout" ? task : realGet(tid))) as never;
+  qa.tick();
+  assert.deepEqual(cancelled, [], "还没开始跑，不计时");
+  assert.equal(qa.run(id)!.runningAt, undefined);
+  // 开始跑了：记下开始时间
+  task.status = "running";
+  qa.tick();
+  assert.ok(qa.run(id)!.runningAt, "开始跑时记下时间");
+  // 真正跑满 40 分钟才停
+  const r2 = qa.run(id)!; r2.runningAt = new Date(Date.now() - 41 * 60_000).toISOString(); store.docPut("qa_runs", id, r2);
   qa.tick();
   assert.deepEqual(cancelled, ["t-timeout"]);
   assert.equal(qa.run(id)!.timedOut, true);

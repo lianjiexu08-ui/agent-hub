@@ -23,6 +23,8 @@ export interface QARun {
   simulated: boolean; taskId?: string; failAt?: number; boosted?: boolean;
   /** 超过验收时限被 Hub 停掉的：没汇报的用例记为没验完（不是缺陷） */
   timedOut?: boolean;
+  /** 测试任务真正开始跑的时间（拿到运行名额之后）。验收时限从这里算，排队等名额不计时 */
+  runningAt?: string;
   /**
    * check = 本地交付合并前的代码层检查（测试阶段的一步，不是「验收」）：不开浏览器，只能在页面上验证的标准
    * 报 deferred 留给合并后的页面验收。「验收」板块不显示它，显示在工作项详情的「合并前检查」里
@@ -34,6 +36,11 @@ export interface QARun {
   web?: boolean;
 }
 /** 一次验收的结论。onlyUnverified = 没有一条是「验过不符合预期」，只是有几条没验完 */
+/**
+ * 测试任务一律按「紧急」排 CLI 名额：验收是流水线的咽喉，开发智能体把名额占满时，
+ * 按工作项自己的优先级排会一直轮不上（12-01 有验收排了 40 分钟没开始）。
+ */
+const QA_PRIORITY = 1;
 export interface QAResult { passed: boolean; note: string; cases: number; onlyUnverified: boolean; unverified: string[] }
 type IssueLike = { key: string; /** Hub 内部编号：验收记录、工作目录、本机隔离都按它 */ hubKey?: string; title: string; description: string; labels: string[]; projectId: string; pr: { number: number } | null; priority: number; quality: { criteria: string[] } };
 
@@ -258,7 +265,15 @@ export class QA implements QAPort {
     // 超时就停掉，没汇报的用例记为没验完——没发现缺陷，补验即可，不退回开发
     const limit = Math.max(5, s.timeoutMin ?? 40) * 60_000;
     for (const r of running) {
-      if (r.simulated || r.timedOut || !r.taskId || !r.startedAt || Date.now() - Date.parse(r.startedAt) < limit) continue;
+      if (r.simulated || r.timedOut || !r.taskId) continue;
+      // 时限从测试任务真正开始跑算起：还在排队等 CLI 名额的不计时（否则没开始就被判超时，循环排队）
+      if (!r.runningAt) {
+        if (this.store.getTask(r.taskId)?.status !== "running") continue;
+        r.runningAt = now();
+        this.save(r);
+        continue;
+      }
+      if (Date.now() - Date.parse(r.runningAt) < limit) continue;
       r.timedOut = true;
       this.save(r);
       this.runtime.cancel(r.taskId);
@@ -309,7 +324,7 @@ export class QA implements QAPort {
       const agent = this.store.getAgent("tester") ? "tester" : this.store.listAgents()[0]?.name;
       if (!agent) return this.finish(r, "failed");
       if (r.env === "preview") { this.save(r); void this.startWithPreview(r.id, agent); this.emit(); return; }
-      const t = this.runtime.submit(agent, this.taskInput(r), { source: "qa" as Task["source"], priority: r.priority });
+      const t = this.runtime.submit(agent, this.taskInput(r), { source: "qa" as Task["source"], priority: QA_PRIORITY });
       r.taskId = t.id;
       this.save(r);
     }
@@ -336,7 +351,7 @@ export class QA implements QAPort {
     r = { ...this.run(id)!, previewUrl: r.previewUrl, env: r.env, browserId: r.browserId, previewError: r.previewError, wait: null };
     // 准备期间被取消了：收拾掉预览
     if (r.status !== "running") { this.previews?.stop(r.id); this.save(r); return; }
-    const t = this.runtime.submit(agent, this.taskInput(r), { source: "qa" as Task["source"], priority: r.priority });
+    const t = this.runtime.submit(agent, this.taskInput(r), { source: "qa" as Task["source"], priority: QA_PRIORITY });
     r.taskId = t.id;
     this.save(r);
     this.emit();
