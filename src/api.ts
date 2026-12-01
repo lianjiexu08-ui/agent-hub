@@ -47,6 +47,7 @@ export function buildApi(s: Services) {
     attention: work.attention(),
     /** 等你处理（交接记录里在等人的）与最近 7 天时间花在等谁上 */
     waiting: work.waiting(),
+    goals: work.goals(),
     waitStats: work.waitStats(),
     health: work.health(),
     butler: assistant.conversation(),
@@ -85,6 +86,10 @@ export function buildApi(s: Services) {
     "work.activity": (limit, pid) => work.activity(limit, pid),
     "work.create": (input) => work.create(input),
     "work.update": (ref, patch) => work.update(ref, patch),
+    "work.createGoal": (input) => work.createGoal(input),
+    "work.goals": (projectId, opts) => work.goals(projectId || undefined, opts ?? {}),
+    "work.goal": (id) => work.goal(String(id)),
+    "work.setGoalState": (id, state) => work.setGoalState(String(id), state),
     "work.comment": (ref, body) => work.comment(ref, body),
     "work.run": (ref) => work.run(ref),
     "work.stop": (ref) => work.stop(ref),

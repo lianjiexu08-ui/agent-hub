@@ -3170,18 +3170,34 @@ async function butlerReply(text) {
   return { text: "可以多说一点吗？比如要做什么、属于哪个项目、希望什么时候完成。\n也可以让我：汇总各项目进展、调整某个工作项（如「把 WEB-3 优先级调成紧急」）、开启或关闭某个项目的持续迭代。" };
 }
 
+/** 按依赖分批（计划内序号从 1 开始）：同一批的单会同时开始 */
+function planLayersOf(items) {
+  const depth = [];
+  items.forEach((x, k) => { depth[k] = Math.max(0, ...(x.dependsOn ?? []).filter((d) => d >= 1 && d <= k).map((d) => depth[d - 1] + 1)); });
+  const out = [];
+  depth.forEach((d, k) => (out[d] ??= []).push(k + 1));
+  return out.filter(Boolean);
+}
 async function createPlan(card) {
   const keys = [];
+  // 一次计划建一个目标：首页和目标页按它汇总进度、花费、用时
+  const on = card.items.filter((x) => x.on && x.title.trim());
+  const goal = on.length ? await rpc("work.createGoal", {
+    projectId: card.projectId, text: card.breakdown?.goal ?? "",
+    title: card.breakdown ? "" : on.length > 1 ? `${on[0].title} 等 ${on.length} 项` : on[0].title,
+    planLayers: card.layers?.length ? card.layers : planLayersOf(card.items), planCost: card.breakdown?.cost ?? 0,
+  }) : null;
   // 计划内序号（从 1 开始）→ 已创建的工作项编号；没勾选的项不创建，依赖它的项也就不再依赖它
   const byIndex = new Map();
   for (const [n, x] of card.items.entries()) {
     if (!x.on || !x.title.trim()) continue;
     const dependsOn = (x.dependsOn ?? []).map((d) => byIndex.get(d)).filter(Boolean);
-    const i = await issuesApi.create({ projectId: card.projectId, title: x.title.trim(), description: x.description, priority: Number(x.priority), assignee: x.assignee || null, labels: x.labels, dependsOn, ...(x.scope ? { scope: x.scope } : {}), ...(x.checks?.length ? { checks: x.checks } : {}), status: card.startNow ? undefined : "backlog", github: !!issuesApi.project(card.projectId)?.repo && issuesApi.project(card.projectId).sync.pushNew, linear: linearPushable(issuesApi.project(card.projectId)) && issuesApi.project(card.projectId).linear.pushNew });
+    const i = await issuesApi.create({ projectId: card.projectId, title: x.title.trim(), description: x.description, priority: Number(x.priority), assignee: x.assignee || null, labels: x.labels, dependsOn, ...(x.scope ? { scope: x.scope } : {}), ...(x.checks?.length ? { checks: x.checks } : {}), ...(goal ? { goal: { id: goal.id, index: n + 1 } } : {}), status: card.startNow ? undefined : "backlog", github: !!issuesApi.project(card.projectId)?.repo && issuesApi.project(card.projectId).sync.pushNew, linear: linearPushable(issuesApi.project(card.projectId)) && issuesApi.project(card.projectId).linear.pushNew });
     keys.push(i.key);
     byIndex.set(n + 1, i.key);
   }
   card.created = keys;
+  if (goal) card.goalId = goal.id;
   saveButler();
   return keys;
 }

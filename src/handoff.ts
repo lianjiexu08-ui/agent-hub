@@ -67,6 +67,8 @@ export interface Facts {
   humanWaitMin: number;
   /** 正在准备工作目录（开始运行之前） */
   preparing: boolean;
+  /** 所属目标暂停了：不开始新单 */
+  goalPaused?: boolean;
 }
 
 const PHASE: Record<string, string> = { understand: "需求理解", plan: "计划", do: "执行", test: "测试", review: "评审" };
@@ -109,6 +111,7 @@ export function classify(f: Facts): Wait {
 
   if (f.status === "todo") {
     if (!f.assignee) return none("unassigned", "待办，还没有指派");
+    if (f.goalPaused) return none("goal-paused", "所属目标已暂停，继续后自动开始");
     if (f.budgetHold) return { to: "timer", owner: "预算", code: "budget", reason: "预算熔断，等额度重置或调高预算", dueMin: null };
     if (f.waitingRestart) return { to: "timer", owner: "重启", code: "restart", reason: "服务即将重启，重启后自动开始", dueMin: 30, rescue: "start" };
     if (f.depsPending.length) return { to: "deps", owner: f.depsPending.join("、"), code: "deps", reason: `等依赖 ${f.depsPending.join("、")} 完成`, dueMin: null };

@@ -15,6 +15,7 @@ import type { Agent, HubEvent, Task } from "./types.ts";
 import { assessRequirement, extractCriteria } from "./quality.ts";
 import { byPriority, priorityRank } from "./priority.ts";
 import { AREA_SKILLS, devArea, pickDevRole } from "./roles.ts";
+import { goalFiles, summarize, type Goal, type GoalIssue } from "./goals.ts";
 import { breakdownPrompt, CHECK_LABEL, parseJudgements, parsePlan, planDescription, planLayers, retryPrompt, testRef, validatePlan, type CheckResult, type PlanCriterion, type PlanItem, type PlanScope } from "./breakdown.ts";
 import { classify, sameWait, type Facts, type Wait } from "./handoff.ts";
 import { parseRetro, retroPrompt, SKILL_MAX, type Retro, type ReworkEvent } from "./retro.ts";
@@ -129,6 +130,10 @@ export interface Issue {
   checks?: PlanCriterion[];
   /** 每条验收标准最近一次的检查结果，下标与 checks 对应 */
   checkResults?: (CheckResult | null)[];
+  /** 所属目标（拆分计划创建的单才有） */
+  goalId?: string;
+  /** 实际改动的文件（每次提交后按与基线的差异记录） */
+  changedFiles?: string[];
   /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
   boost?: { at: string; reason: string; to: string } | null;
 }
@@ -400,7 +405,7 @@ export class Work {
     const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "queued" || r.status === "running");
     const quota = !run && last?.status === "failed" && i.status === "todo" ? this.quotaOf(last) : null;
     return {
-      status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone,
+      status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, goalPaused: this.goalPaused(i),
       budgetHold: !!i.budgetHold, waitingDeps: !!i.waitingDeps, waitingRestart: !!i.waitingRestart, waitingSlot: !!i.waitingSlot && (i.status === "todo" || i.status === "in_review"),
       quotaUntil: quota && quota.getTime() > Date.now() ? quota.toISOString() : null,
       depsPending: i.status === "todo" || i.status === "backlog" ? this.depsPending(i).map((d) => this.key(d)) : [],
@@ -944,6 +949,69 @@ export class Work {
     o.status = "tried";
     this.putOnboard(o);
     return o;
+  }
+  // ---------- 目标：一次拆分计划建出来的一组工作项（docs/frontend-redesign.md） ----------
+  /** 拆分计划创建前先建目标；之后逐张 create 时带上 goal: { id, index } 挂上来。planLayers 是计划里的序号（从 1 开始）按批分组 */
+  createGoal(input: { projectId: string; title?: string; text?: string; planLayers?: number[][]; planCost?: number }, actor = ME): Goal {
+    const p = this.proj(input.projectId);
+    if (!p) throw new WorkError("项目不存在");
+    const text = String(input.text ?? "").trim();
+    const title = String(input.title ?? "").trim() || text.split("\n").map((l) => l.trim()).find((l) => l && !/^（/.test(l))?.slice(0, 60) || "未命名目标";
+    const planLayers = (input.planLayers ?? []).map((l) => l.map(Number).filter(Number.isInteger)).filter((l) => l.length);
+    const g: Goal & { planLayers: number[][] } = { id: `g_${randomUUID().slice(0, 8)}`, projectId: p.id, title, text, layers: planLayers.map(() => []), planLayers, issueIds: [], createdAt: now(), createdBy: actor, state: "active", planCost: Number(input.planCost) || 0 };
+    this.store.docPut("goals", g.id, g);
+    return g;
+  }
+  private goalsRaw(): Goal[] { return this.store.docList<Goal>("goals"); }
+  /** 只取属于这些目标的工作项（view 不便宜，状态接口每次都会调） */
+  private goalIssues(goals: Goal[]): GoalIssue[] {
+    const ids = new Set(goals.flatMap((g) => g.issueIds));
+    return this.issues().filter((i) => ids.has(i.id)).map((i) => this.view(i) as unknown as GoalIssue);
+  }
+  /** 目标列表（新的在前）。默认不含已取消的、和 7 天前就做完的 */
+  goals(projectId?: string, opts: { all?: boolean } = {}) {
+    const weekAgo = Date.now() - 7 * 86400_000;
+    const gs = this.goalsRaw().filter((g) => !projectId || g.projectId === projectId);
+    const its = this.goalIssues(gs);
+    return gs
+      .map((g) => summarize({ ...g, layers: g.layers.filter((l) => l.length) }, its))
+      .filter((x) => opts.all || (x.status !== "canceled" && !(x.status === "done" && Date.parse(x.createdAt) < weekAgo)))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  goal(id: string) {
+    const g = this.store.docGet<Goal>("goals", id);
+    if (!g) throw new WorkError("目标不存在");
+    const its = this.goalIssues([g]);
+    const layers = g.layers.filter((l) => l.length);
+    const byId = new Map(its.map((i) => [i.id, i]));
+    const pick = (i: GoalIssue) => ({ id: i.id, key: i.key, title: i.title, status: i.status, phase: i.phase, cost: i.cost, cycle: i.cycle, wait: i.wait ?? null, live: (i as unknown as { live?: unknown }).live ?? null,
+      checks: { pass: (i.checkResults ?? []).filter((r) => r?.status === "pass").length, total: i.checks?.length ?? 0 }, pr: i.pr, leadAccepted: !!i.leadAccepted });
+    return {
+      ...summarize({ ...g, layers }, its), text: g.text, planCost: g.planCost,
+      batchesDetail: layers.map((l) => l.map((id) => byId.get(id)).filter((x): x is GoalIssue => !!x).map(pick)),
+      files: goalFiles({ ...g, layers }, its),
+    };
+  }
+  /** 暂停：不再开始新单（进行中的做完）；继续：把等着的单接着开始；取消：没开始的单都取消 */
+  async setGoalState(id: string, state: Goal["state"]) {
+    const g = this.store.docGet<Goal>("goals", id);
+    if (!g) throw new WorkError("目标不存在");
+    if (!["active", "paused", "canceled"].includes(state)) throw new WorkError("状态不对");
+    g.state = state;
+    this.store.docPut("goals", g.id, g);
+    const its = g.issueIds.map((x) => this.getIssue(x)).filter((x): x is Issue => !!x);
+    if (state === "canceled") {
+      for (const i of its) if ((i.status === "todo" || i.status === "backlog") && !this.activeRun(i.id)) await this.update(i.id, { status: "canceled", reason: "目标已取消" }).catch(() => null);
+    }
+    if (state === "active") {
+      for (const i of its) if (i.status === "todo" && i.assignee && !this.activeRun(i.id) && !this.depsPending(i).length) void this.startRun(i, "目标继续").catch(() => null);
+    }
+    this.emit("issue");
+    return this.goal(id);
+  }
+  private goalPaused(i: Issue): boolean {
+    if (!i.goalId) return false;
+    return this.store.docGet<Goal>("goals", i.goalId)?.state === "paused";
   }
   /**
    * 目标拆单：在项目仓库的专用工作目录里，让拆单智能体（planner，没有就用 architect）读代码后把目标拆成工作项，
@@ -2018,7 +2086,7 @@ export class Work {
     return name;
   }
 
-  async create(input: { projectId: string; title: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; github?: boolean; linear?: boolean; hotfix?: boolean; dependsOn?: (string | number)[]; scope?: PlanScope; checks?: PlanCriterion[] }, actor = ME): Promise<ReturnType<Work["view"]>> {
+  async create(input: { projectId: string; title: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; github?: boolean; linear?: boolean; hotfix?: boolean; dependsOn?: (string | number)[]; scope?: PlanScope; checks?: PlanCriterion[]; goal?: { id: string; index: number } }, actor = ME): Promise<ReturnType<Work["view"]>> {
     const p = this.proj(input.projectId);
     if (!p) throw new WorkError("请先选择项目");
     if (!input.title?.trim()) throw new WorkError("标题不能为空");
@@ -2030,6 +2098,8 @@ export class Work {
     if (input.dependsOn?.length) i.dependsOn = this.resolveDeps(i, input.dependsOn);
     if (input.scope) i.scope = input.scope;
     if (input.checks?.length) i.checks = input.checks;
+    const goal = input.goal ? this.store.docGet<Goal & { planLayers: number[][] }>("goals", input.goal.id) : null;
+    if (goal && goal.projectId === p.id) i.goalId = goal.id;
     if (input.hotfix) {
       i.labels = [...new Set(["hotfix", ...i.labels])];
       i.priority = 1;
@@ -2037,6 +2107,13 @@ export class Work {
       i.status = "todo";
     }
     this.save(i);
+    // 挂到目标上：按它在计划里的序号放进对应的批
+    if (goal && i.goalId) {
+      const layer = goal.planLayers.findIndex((l) => l.includes(input.goal!.index));
+      goal.layers[layer < 0 ? goal.layers.length : layer] = [...(goal.layers[layer < 0 ? goal.layers.length : layer] ?? []), i.id];
+      goal.issueIds = [...goal.issueIds, i.id];
+      this.store.docPut("goals", goal.id, goal);
+    }
     const n = (input.github ?? (actor !== ME && flowOf(this.proj(i.projectId)!).agentPush.github)) ? await this.pushNew(i).catch(() => null) : null;
     // 界面建单会明确传勾选结果，按勾选决定；没传的（智能体、本机 Claude Code 等拿令牌调接口建的）
     // 一律按项目「新建工作项时同时创建 Linear issue」的设置——不能因为接口默认记成「我」就漏推
@@ -2357,6 +2434,8 @@ export class Work {
       }
       return null;
     }
+    // 所属目标暂停了：不开始新单（继续中的不受影响）；目标继续时再开始
+    if (!opts.resume && this.goalPaused(i)) return null;
     // 依赖没满足就不开始（指派、负责人分诊、Linear 自动执行都走这里）；继续中的生命周期不受影响
     const pending = opts.resume ? [] : this.depsPending(i);
     if (pending.length) {
@@ -3015,6 +3094,9 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       const res = await this.workspace.commitAndPush(p, this.hubKey(i), `${this.key(i)}: ${i.title}`);
       if (!res) return null;
       if ("conflict" in res && res.conflict) return { conflict: res.conflict };
+      // 实际改了哪些文件（相对基线）：目标页对照计划范围、找出撞车
+      const diff = await this.workspace.runIn(this.workspace.dir(p, this.hubKey(i)), `git diff --name-only origin/${baseOf(p)}...HEAD`, 30_000).catch(() => null);
+      if (diff?.ok) i.changedFiles = diff.output.split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 500);
       const dv = deliveryOf(p);
       const gen = res.generated.lines ? `（其中 ${res.generated.files} 个锁文件 / 生成文件共 ${res.generated.lines} 行，不计入改动行数）` : "";
       if (dv.mode !== "pr") {
