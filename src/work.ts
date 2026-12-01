@@ -755,16 +755,17 @@ export class Work {
     const done: string[] = [];
     for (const i of this.issues().filter((x) => (x.status === "todo" || x.status === "in_progress") && !this.activeRun(x.id) && !x.lifecycleDone)) {
       const rec = i.phases.findLast((r) => r.phase === "test" && r.qaRun);
-      // 这一轮最后一个有结论的阶段就是这次测试（之后没有再提交过新代码）
-      const after = i.phases.slice(i.phases.lastIndexOf(rec!) + 1).filter((r) => r.cycle === i.cycle && (r.result === "pass" || r.phase !== "do"));
-      if (!rec || rec.cycle !== i.cycle || after.length) continue;
+      // 这次测试之后没有再交付过新代码、也没有再测过（可以跨轮：新一轮只走了需求理解 / 计划、执行一直没完成也算）
+      if (!rec) continue;
+      const after = i.phases.slice(i.phases.lastIndexOf(rec) + 1);
+      if (after.some((r) => (r.phase === "do" && r.result === "pass") || r.phase === "test" || r.phase === "review")) continue;
       const note = this.qa?.rejudge?.(rec.qaRun!);
       if (!note) continue;
       const cur = this.getIssue(i.id)!;
       const r2 = cur.phases.findLast((r) => r.phase === "test" && r.qaRun === rec.qaRun)!;
       r2.result = "pass"; r2.endedAt ??= now(); r2.note = `${note}（按现在的规则重判）`;
       // 测试之后因为「没验完」退回执行留下的记录作废
-      for (const r of cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "do" && cur.phases.indexOf(r) > cur.phases.indexOf(r2) && r.result !== "pass")) { r.result = "cancelled"; r.endedAt ??= now(); }
+      for (const r of cur.phases.filter((r) => r.phase === "do" && cur.phases.indexOf(r) > cur.phases.indexOf(r2) && r.result !== "pass")) { r.result = "cancelled"; r.endedAt ??= now(); }
       cur.status = "in_progress";
       cur.stuck = null; cur.waitingSlot = false; cur.resumeFrom = null; cur.testRetries = 0;
       this.enterPhase(cur, "review");
