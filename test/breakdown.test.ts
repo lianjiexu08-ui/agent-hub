@@ -144,3 +144,21 @@ test("创建：计划里的范围与检查方式存进工作项", async () => {
   assert.deepEqual(i.scope?.modify, ["src/a.ts"]);
   assert.equal(i.checks?.[0].check, "cmd");
 });
+
+test("拆单进行中，PLAN 工作目录不会被定期清扫回收", async () => {
+  const s = setup();
+  const removed: string[] = [];
+  const ws = s.work["workspace"] as unknown as { keys: (p: unknown) => string[]; remove: (p: unknown, k: string) => Promise<boolean> };
+  ws.keys = () => ["PLAN"];
+  ws.remove = async (_p, k) => { removed.push(k); return true; };
+  let release!: () => void;
+  s.runtime.callAgent = (async () => { await new Promise<void>((r) => (release = r)); return { taskId: "", status: "completed", result: json([raw("A", ["src/x.ts"])]), error: null, timedOut: false }; }) as never;
+  const run = s.work.breakdown(s.p.id, "目标");
+  await new Promise((r) => setTimeout(r, 20));
+  await s.work.sweepWorkspaces();
+  assert.deepEqual(removed, [], "使用中不回收");
+  release();
+  await run;
+  await s.work.sweepWorkspaces();
+  assert.deepEqual(removed, ["PLAN"], "用完之后可以回收");
+});

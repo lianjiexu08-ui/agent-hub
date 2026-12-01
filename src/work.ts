@@ -896,6 +896,9 @@ export class Work {
   }
   /** 试跑候选命令：在接入用的工作目录里依次执行（写入隔离下），记录成败和耗时，总时长 15 分钟 */
   async trialOnboard(projectId: string, opts: { budgetMs?: number } = {}): Promise<Onboard> {
+    return this.withDir(projectId, "ONBOARD", () => this.trialOnboardIn(projectId, opts));
+  }
+  private async trialOnboardIn(projectId: string, opts: { budgetMs?: number } = {}): Promise<Onboard> {
     const p = this.proj(projectId);
     const o = this.onboardOf(projectId) ?? await this.inspectRepo(projectId);
     if (!p?.repo) throw new WorkError("项目还没有绑定仓库");
@@ -951,10 +954,16 @@ export class Work {
     if (!p.repo) throw new WorkError("项目还没有绑定仓库，拆单要先读代码");
     const who = this.store.getAgent("planner") ? "planner" : this.store.getAgent("architect") ? "architect" : null;
     if (!who) throw new WorkError("没有拆单智能体（需要 planner 或 architect）");
+    return this.withDir(projectId, "PLAN", () => this.breakdownIn(p, who, goal));
+  }
+  private async breakdownIn(p: Project, who: string, goal: string): Promise<Awaited<ReturnType<Work["breakdown"]>>> {
+    const projectId = p.id;
     const dir = this.simulate ? "" : await this.workspace.prepare(p, "PLAN");
+    // 目录可能是上次拆单留下的：重置到刚取下来的基线，读到的是最新代码
+    if (dir) await this.workspace.runIn(dir, `git reset -q --hard origin/${baseOf(p)} && git clean -qfd`, 60_000);
     const knowledge = this.settings.knowledge(projectId).filter((k) => k.on).map((k) => `- [${k.kind}] ${k.text}`).join("\n");
     const exists = dir ? (f: string) => existsSync(join(dir, f)) : undefined;
-    let input = breakdownPrompt({ project: p.name, repo: p.repo.fullName, dir, base: baseOf(p), goal, knowledge, testCmd: deliveryOf(p).testCmd?.trim() });
+    let input = breakdownPrompt({ project: p.name, repo: p.repo?.fullName ?? "", dir, base: baseOf(p), goal, knowledge, testCmd: deliveryOf(p).testCmd?.trim() });
     let cost = 0, attempts = 0;
     let plan: ReturnType<typeof parsePlan> = null;
     let check = { errors: ["拆单智能体没有交回计划"], warnings: {} as Record<number, string[]> };
@@ -981,6 +990,9 @@ export class Work {
   }
   /** 项目知识初稿：交给负责人（没有就用 architect）读仓库后写 3 到 8 条 */
   async draftKnowledge(projectId: string): Promise<Onboard> {
+    return this.withDir(projectId, "ONBOARD", () => this.draftKnowledgeIn(projectId));
+  }
+  private async draftKnowledgeIn(projectId: string): Promise<Onboard> {
     const p = this.proj(projectId);
     const o = this.onboardOf(projectId) ?? await this.inspectRepo(projectId);
     if (!p?.repo) throw new WorkError("项目还没有绑定仓库");
@@ -1364,6 +1376,13 @@ export class Work {
     return { removed, freed };
   }
 
+  /** 不属于工作项、但正在用的工作目录（拆单的 PLAN、接入的 ONBOARD）：清扫时跳过。键为「项目 id:目录名」 */
+  private dirsInUse = new Set<string>();
+  private async withDir<T>(projectId: string, key: string, f: () => Promise<T>): Promise<T> {
+    const k = `${projectId}:${key}`;
+    this.dirsInUse.add(k);
+    try { return await f(); } finally { this.dirsInUse.delete(k); }
+  }
   /** 定期清扫：工作项已结束、已删除，或已不存在的 worktree 一并回收。返回回收的数量 */
   async sweepWorkspaces(): Promise<number> {
     let n = 0;
@@ -1372,7 +1391,7 @@ export class Work {
       for (const key of this.workspace.keys(p)) {
         const i = byKey.get(key);
         const live = i && !["done", "canceled"].includes(i.status);
-        if (live || (i && this.activeRun(i.id)) || this.preparing.has(i?.id ?? -1)) continue;
+        if (live || (i && this.activeRun(i.id)) || this.preparing.has(i?.id ?? -1) || this.dirsInUse.has(`${p.id}:${key}`)) continue;
         if (await this.workspace.remove(p, key).catch(() => false)) n++;
       }
     }
