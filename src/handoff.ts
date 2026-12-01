@@ -79,7 +79,10 @@ export function guardCode(guard: string): string {
 }
 
 export function classify(f: Facts): Wait {
-  const human = (code: string, reason: string, takeover = true): Wait => ({ to: "human", owner: "你", code, reason, dueMin: takeover && f.humanWaitMin > 0 && f.lead ? f.humanWaitMin : null, rescue: takeover && f.humanWaitMin > 0 && f.lead ? "lead" : null });
+  // 能交给负责人的「等人」：实际是负责人在处理（1 分钟后它来决定），不显示成等你。只有负责人管不了的才真的等人
+  const human = (code: string, reason: string, takeover = true): Wait => takeover && f.humanWaitMin > 0 && f.lead
+    ? { to: "agent", owner: f.lead, code, reason: `交给负责人决定：${reason}`, dueMin: f.humanWaitMin, rescue: "lead" }
+    : { to: "human", owner: "你", code, reason, dueMin: null, rescue: null };
   const orphan = (rescue: NonNullable<Wait["rescue"]>, reason: string): Wait => ({ to: "none", owner: "", code: `orphan-${rescue}`, reason, dueMin: 3, orphan: true, rescue });
   const none = (code: string, reason: string): Wait => ({ to: "none", owner: "", code, reason, dueMin: null });
 

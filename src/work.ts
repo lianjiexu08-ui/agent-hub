@@ -510,12 +510,12 @@ export class Work {
     const actionable = [canMerge ? "合并" : "", canReturn ? "退回" : "", canRetry ? "重试" : ""].filter(Boolean);
     if (!actionable.length) return false;
     const choices = actionable;
-    this.addComment(i.id, "system", "system", `🧭 已经等你 ${mins} 分钟（${h.reason}）。按项目设置交给 ${L.agent} 代为决定`);
+    this.addComment(i.id, "system", "system", `🧭 ${h.reason.replace(/^交给负责人决定：/, "")}。交给 ${L.agent} 决定`);
     this.emit("issue");
     const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
     const recent = this.comments(i.id).slice(-8).map((c) => `[${c.author}] ${c.body.slice(0, 600)}`).join("\n\n");
     const input = [
-      `你是项目「${p.name}」的负责人。${key}「${i.title}」停在等人处理已经 ${mins} 分钟：${h.reason}。人暂时没有回应，请你代为决定下一步。`,
+      `你是项目「${p.name}」的负责人。${key}「${i.title}」停住了：${h.reason.replace(/^交给负责人决定：/, "")}。由你决定下一步。`,
       i.pr ? `PR #${i.pr.number}（分支 ${i.pr.branch}）。${dir ? `代码在 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD --stat\` 看改动范围，需要时再看具体文件。` : ""}只读，不要修改、提交或推送。` : "",
       `需求与验收标准：\n${i.description.slice(0, 3000)}`,
       (() => { const dv = deliveryOf(p); const ci = i.pr?.ci; return `这个项目的合并门禁：${dv.ci === "local" ? `只用本地验证（\`${dv.testCmd ?? ""}\`），GitHub CI 不作为门禁` : "GitHub CI（跑不起来时有本地验证命令就改用本地验证）"}。${ci ? `当前结果：${ci.source === "local" ? "本地验证" : "GitHub CI"} ${ci.state === "passing" ? "通过" : ci.state}${ci.sha ? `（提交 ${ci.sha.slice(0, 7)}）` : ""}。` : ""}判断能否合并时以门禁为准；验收标准里另有对 CI 的要求时，单独说明。`; })(),
@@ -532,7 +532,7 @@ export class Work {
     const cur = this.getIssue(i.id)!;
     // 等负责人的这段时间里人已经处理了（状态变了）：不再动
     const now0 = classify(this.facts(cur));
-    if (now0.code !== h.code || now0.to !== "human") { this.addComment(cur.id, "system", "system", "🧭 负责人给出决定前这张单已经有了新进展，决定作废"); return false; }
+    if (now0.code !== h.code || now0.rescue !== "lead") { this.addComment(cur.id, "system", "system", "🧭 负责人给出决定前这张单已经有了新进展，决定作废"); return false; }
     if (!pick) {
       // 只剩「合并」可选、负责人又没放行：不替它合并，也不交给人；下次巡检再问一次
       this.addComment(cur.id, L.agent, "lead", `🧭 负责人没有放行合并（${(r as { error?: string }).error ?? "最后一行不是「决定：合并」"}），下次巡检再看\n\n${text.slice(-2000)}`);
@@ -4039,7 +4039,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   private reconcile() {
     // 负责人代为决定是内置底座的调用，重启时不会交接：做到一半被打断的，记录已标为「问过」、再也不会问。
     // 还在等人的统统重新交给负责人（决定过的单状态已经变了，不会有未结束的等人记录）
-    const reopened = this.store.handoffsOpen().filter((h) => h.to === "human" && h.rescue === "lead" && h.handled);
+    const reopened = this.store.handoffsOpen().filter((h) => h.rescue === "lead" && h.handled);
     for (const h of reopened) this.store.handoffPatch(h.id, { handled: 0 });
     if (reopened.length) console.log(`[系统] ${reopened.length} 条等人的记录重新交给负责人决定`);
     const healed = this.healActiveRuns();

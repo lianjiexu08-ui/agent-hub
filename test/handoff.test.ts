@@ -30,7 +30,8 @@ test("判定：六种去向", () => {
   assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ reviewed: false }), hubOp: "ci" })).to, "hub");
   assert.equal(classify(f({ depsPending: ["S-1"] })).to, "deps");
   assert.equal(classify(f({ budgetHold: true })).to, "timer");
-  assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }) })).to, "human");
+  assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }) })).to, "agent", "能交给负责人的：在等负责人，不是等你");
+  assert.equal(classify(f({ status: "in_review", lifecycleDone: true, lead: null, humanWaitMin: 0, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }) })).to, "human", "没有负责人：等人");
   assert.equal(classify(f({ status: "done" })).code, "closed");
   assert.equal(classify(f({ status: "backlog", assignee: null })).to, "none");
 });
@@ -82,10 +83,11 @@ test("记录：状态变化时自动写一条交接记录，界面能读到当�
   s.work["save"](i);
   await tick();
   const w = s.work.view(s.work.find(v.key)).wait!;
-  assert.equal(w.to, "human");
-  assert.match(w.reason, /超过自动合并上限/);
-  assert.ok(w.due, "等人有期限");
-  assert.ok(s.work.waiting().some((x) => x.key === v.key), "出现在「等你处理」");
+  assert.equal(w.to, "agent", "交给负责人决定，不是等你");
+  assert.equal(w.owner, "project-lead");
+  assert.match(w.reason, /交给负责人决定：.*超过自动合并上限/);
+  assert.ok(w.due, "到期交给负责人");
+  assert.ok(!s.work.waiting().some((x) => x.key === v.key), "不出现在「等你处理」");
 });
 
 test("孤儿：巡检先记下，期限到了接着推；一小时内恢复两次后交给人", async () => {
@@ -141,12 +143,12 @@ test("等人超时：交给负责人代为决定；不再给「等人」选项�
   await s.work.watch(); expire(s, i.id);
   assert.equal(await s.work.watch(), 1);
   assert.equal(asked.length, 1);
-  assert.match(asked[0], /已经等你|停在等人处理已经/);
+  assert.match(asked[0], /停住了：被安全护栏拦下/);
   assert.match(asked[0], /「合并」、「退回」/);
   assert.doesNotMatch(asked[0], /「等人」/);
   assert.match(asked[0], /没有人会接手/);
   const log = s.work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n");
-  assert.match(log, /按项目设置交给 project-lead 代为决定/);
+  assert.match(log, /交给 project-lead 决定/);
   assert.match(log, /代为决定：退回（负责人没给出可执行的决定，按默认处理）/);
   assert.equal(started, 1, "退回开发、重新开跑");
   assert.equal(s.work.find(v.key).resumeFrom, "do");
