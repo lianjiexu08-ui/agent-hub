@@ -409,7 +409,9 @@ export class QA implements QAPort {
   private finishReal(r: QARun, t: Task) {
     const mins = Math.max(5, this.settings.get().qa.timeoutMin ?? 40);
     if (r.timedOut) for (const c of r.cases) if (c.status === null || c.status === "running") { c.status = "unverified"; c.note = `验收超过 ${mins} 分钟还没做完，Hub 停掉了（没发现缺陷，补验即可）`; }
-    for (const c of r.cases) if (c.status === null || c.status === "running") { c.status = "failed"; c.note = t.status === "completed" ? "测试智能体没有汇报这条用例" : `测试运行${t.status === "cancelled" ? "已取消" : `失败：${t.error}`}`; }
+    // 测试智能体没给结论（没跑起来：没模型 / 余额不足 / 被取消；或者没汇报就结束）：没验完，不是发现缺陷。
+    // 记成 failed 会算一次「测试没过」、退回开发，满 3 次还会开新一轮（12-01 OPS-380 第 1 轮就这样被推进了第 2 轮）
+    for (const c of r.cases) if (c.status === null || c.status === "running") { c.status = "unverified"; c.note = t.status === "completed" ? "测试智能体没有汇报这条用例（没验完，补验即可）" : `测试运行${t.status === "cancelled" ? "已取消" : `失败：${(t.error ?? "").slice(0, 300)}`}（没验完，补验即可）`; }
     this.finish(r);
   }
   private finish(r: QARun, status?: QARun["status"]) {

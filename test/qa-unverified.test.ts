@@ -110,3 +110,14 @@ test("验收超时：从测试任务真正开始跑算起（排队不计）；�
   assert.equal(res.onlyUnverified, true, "超时不算发现缺陷");
   assert.match(res.note, /验收超过 40 分钟还没做完/);
 });
+
+test("测试智能体没跑起来（余额不足等）或没汇报就结束：没给结论的用例记为没验完，不算发现缺陷", async () => {
+  for (const [st, err, re] of [["failed", "429 insufficient_quota", /测试运行失败：429/], ["completed", null, /没有汇报这条用例/], ["cancelled", "cancelled", /测试运行已取消/]] as const) {
+    const { qa, id } = run(CASES("passed", null, null), `qr_inf_${st}`);
+    qa["finishReal"](qa.run(id)!, { status: st, error: err } as never);
+    const res = await qa.wait(id);
+    assert.equal(res.onlyUnverified, true, `${st}：不是缺陷`);
+    assert.deepEqual(res.unverified, ["c2", "c3"]);
+    assert.match(qa.run(id)!.cases[1].note!, re);
+  }
+});
