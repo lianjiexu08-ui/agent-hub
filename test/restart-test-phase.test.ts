@@ -201,3 +201,65 @@ test("运行在等验收时结束（工具超时）：测试不记失败；验�
   assert.match(out, /c1 有刷新竞态|测试未通过/);
   const end = work.find(v.key); end.status = "done"; store.docPut("issues", end.id, end);
 });
+
+function leadSetup(answer: string | null) {
+  const store = new Store(":memory:");
+  for (const name of ["developer", "project-lead"]) store.upsertAgent(AgentSchema.parse({ name, description: name }));
+  const settings = new Settings(store);
+  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
+  const asked: string[] = [];
+  (runtime as unknown as { callAgent: unknown }).callAgent = async (_a: string, input: string) => { asked.push(input); return answer == null ? { status: "failed", result: null, error: "boom" } : { status: "completed", result: answer }; };
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const enqueued: string[] = [];
+  work.qa = {
+    enqueue: () => { enqueued.push("x"); return "qr_again"; },
+    wait: async () => ({ passed: false, note: "合并前检查 5/6 通过，1 条没验完（没发现缺陷）：要真实批次数据", cases: 6, onlyUnverified: true, unverified: ["c5"] }),
+    runsFor: () => [], run: () => ({ status: "failed" }), failureReport: () => "◌ c5 没验完：需要 audit 4516 的真实探针",
+  } as never;
+  return { store, work, runtime, asked, enqueued };
+}
+async function unverifiedRun(answer: string | null) {
+  const s = leadSetup(answer);
+  const p = s.work.saveProject({ name: "演示", key: "LJ" });
+  s.work.setLead(p.id, { mode: "on_demand" });
+  const v = await s.work.create({ projectId: p.id, title: "判据误判", status: "backlog" });
+  const i = s.work.find(v.key);
+  const t0 = new Date().toISOString();
+  Object.assign(i, { status: "in_progress", assignee: "developer", cycle: 3, phase: "test", reqConfirmed: true, testRetries: 2, phases: [
+    { phase: "do", cycle: 3, result: "pass", startedAt: t0, endedAt: t0, note: "" },
+    { phase: "test", cycle: 3, result: "active", startedAt: t0, endedAt: null, note: "", qaRun: "qr_3" },
+  ] });
+  s.store.docPut("issues", i.id, i);
+  const task = { id: "t-lj", agent: "developer", issueId: i.id, parentId: null, rootId: "t-lj", source: "issue" } as never;
+  const out = await (s.work as unknown as { awaitTest: (t: unknown, id: number, q: string, m: string, k: string, sig: AbortSignal) => Promise<string> }).awaitTest(task, i.id, "qr_3", "", v.key, new AbortController().signal);
+  const cur = s.work.find(v.key);
+  const done = () => { cur.status = "done"; s.store.docPut("issues", cur.id, cur); };
+  return { ...s, out, cur, done, key: v.key };
+}
+
+test("补验用完仍没验完：交给项目负责人，放行就进评审（不退回开发、不交给人）", async () => {
+  const r = await unverifiedRun("这条要 run 58 的真实探针，本机拿不到；同型回归 2/2 已覆盖修复逻辑，上线后由定时准入检测复核。\n决定：放行");
+  assert.equal(r.asked.length, 1);
+  assert.match(r.asked[0], /没有人会接手/);
+  assert.match(r.out, /已进入「评审」阶段/);
+  assert.equal(r.cur.phase, "review");
+  assert.equal(r.cur.phases.find((x) => x.qaRun === "qr_3")!.result, "pass");
+  assert.match(r.work.detail(r.key).activity.map((a: { body: string }) => a.body).join("\n"), /没验完的用例：放行/);
+  assert.deepEqual(r.enqueued, [], "不再补验");
+  r.done();
+});
+
+test("负责人退回：带着它的要求回到执行", async () => {
+  const r = await unverifiedRun("可以从生产库导出 audit 4516 的脱敏探针做回放夹具，先补上这个。\n决定：退回");
+  assert.equal(r.cur.phase, "do");
+  assert.match(r.out, /导出 audit 4516 的脱敏探针/);
+  assert.equal(r.cur.phases.find((x) => x.qaRun === "qr_3")!.result, "fail");
+  r.done();
+});
+
+test("负责人没给出结论：按没发现缺陷放行，不交给人", async () => {
+  const r = await unverifiedRun(null);
+  assert.equal(r.cur.phase, "review");
+  assert.match(r.work.detail(r.key).activity.map((a: { body: string }) => a.body).join("\n"), /按没发现缺陷放行/);
+  r.done();
+});

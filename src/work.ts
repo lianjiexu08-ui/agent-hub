@@ -481,8 +481,10 @@ export class Work {
     const canMerge = (h.code === "guard-size" || h.code === "guard-other") && i.pr?.state === "open";
     const canReturn = h.code.startsWith("guard-") && !!i.assignee;
     const canRetry = ["stuck", "run-failed", "no-pr"].includes(h.code) && !!i.assignee;
-    const choices = [canMerge ? "合并" : "", canReturn ? "退回" : "", canRetry ? "重试" : "", "等人"].filter(Boolean);
-    if (choices.length === 1) return false;
+    // 全流程无人值守：有可执行的选项就不给「等人」（负责人拿不准时会一律选它，最后还是落到人身上）
+    const actionable = [canMerge ? "合并" : "", canReturn ? "退回" : "", canRetry ? "重试" : ""].filter(Boolean);
+    if (!actionable.length) return false;
+    const choices = actionable;
     this.addComment(i.id, "system", "system", `🧭 已经等你 ${mins} 分钟（${h.reason}）。按项目设置交给 ${L.agent} 代为决定`);
     this.emit("issue");
     const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
@@ -494,23 +496,27 @@ export class Work {
       (() => { const dv = deliveryOf(p); const ci = i.pr?.ci; return `这个项目的合并门禁：${dv.ci === "local" ? `只用本地验证（\`${dv.testCmd ?? ""}\`），GitHub CI 不作为门禁` : "GitHub CI（跑不起来时有本地验证命令就改用本地验证）"}。${ci ? `当前结果：${ci.source === "local" ? "本地验证" : "GitHub CI"} ${ci.state === "passing" ? "通过" : ci.state}${ci.sha ? `（提交 ${ci.sha.slice(0, 7)}）` : ""}。` : ""}判断能否合并时以门禁为准；验收标准里另有对 CI 的要求时，单独说明。`; })(),
       `最近的记录：\n${recent}`,
       `可选的决定：${choices.map((c) => `「${c}」`).join("、")}。\n- 合并：你确认这次改动符合需求、风险可接受，代替人放行（测试和 CI 仍然必须通过）。\n- 退回：有必须修改的问题，写清楚要改什么，交回开发。\n- 重试：问题是偶发的或已经解除，让智能体从中断处接着做。\n- 等人：这件事确实需要人来判断（拿不准、涉及产品方向或高风险改动），写明需要人看什么。`,
-      `拿不准就选「等人」。最后一行必须是「决定：${choices.join(" / ")}」之一，例如「决定：${choices[0]}」。`,
+      `没有人会接手，必须在这几个选项里选一个；拿不准时选风险最小的那个（能重试先重试，其次退回，最后才合并）。最后一行必须是「决定：${choices.join(" / ")}」之一，例如「决定：${choices[0]}」。`,
     ].filter(Boolean).join("\n\n");
     const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 20 * 60_000, priority: 1 }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
     const text = (r.result ?? "").trim();
-    const pick = /决定[:：]\s*(合并|退回|重试|等人)/.exec(text.split("\n").filter((l) => l.trim()).at(-1) ?? "")?.[1];
+    const said = /决定[:：]\s*(合并|退回|重试|等人)/.exec(text.split("\n").filter((l) => l.trim()).at(-1) ?? "")?.[1];
+    // 没给出能执行的决定：按保守默认（重试 → 退回），不交给人；只有「合并」可选时不替它合并，下次巡检再问
+    const fallback = choices.includes("重试") ? "重试" : choices.includes("退回") ? "退回" : undefined;
+    const pick = said && choices.includes(said) ? said : fallback;
     const cur = this.getIssue(i.id)!;
     // 等负责人的这段时间里人已经处理了（状态变了）：不再动
     const now0 = classify(this.facts(cur));
     if (now0.code !== h.code || now0.to !== "human") { this.addComment(cur.id, "system", "system", "🧭 负责人给出决定前这张单已经有了新进展，决定作废"); return false; }
-    if (r.status !== "completed" || !pick || !choices.includes(pick) || pick === "等人") {
-      this.addComment(cur.id, L.agent, "lead", pick === "等人" ? `🧭 负责人看过了，这件事需要你来决定\n\n${text.slice(-3000)}` : `🧭 负责人没有给出明确决定（${(r as { error?: string }).error ?? "最后一行不是「决定：…」"}），继续等你`);
-      this.notify.push("review", `${key} 需要你决定`, `${cur.title}：${h.reason}。负责人看过后认为需要人来判断。`, key);
-      this.leadLog(p, `${key} 等人超时，看过后仍需你决定`);
+    if (!pick) {
+      // 只剩「合并」可选、负责人又没放行：不替它合并，也不交给人；下次巡检再问一次
+      this.addComment(cur.id, L.agent, "lead", `🧭 负责人没有放行合并（${(r as { error?: string }).error ?? "最后一行不是「决定：合并」"}），下次巡检再看\n\n${text.slice(-2000)}`);
+      this.leadLog(p, `${key} 负责人没有放行合并，下次巡检再看`);
       return true;
     }
-    this.leadLog(p, `${key} 等人 ${mins} 分钟无回应，代为决定：${pick}`);
-    this.addComment(cur.id, L.agent, "lead", `🧭 代为决定：${pick}\n\n${text.slice(-4000)}`);
+    const byDefault = pick !== said;
+    this.leadLog(p, `${key} 等人 ${mins} 分钟无回应，代为决定：${pick}${byDefault ? "（负责人没给出可执行的决定，按默认）" : ""}`);
+    this.addComment(cur.id, L.agent, "lead", `🧭 代为决定：${pick}${byDefault ? `（负责人没给出可执行的决定${r.status !== "completed" ? `：${((r as { error?: string }).error ?? "").slice(0, 120)}` : ""}，按默认处理）` : ""}\n\n${text.slice(-4000)}`);
     cur.stuck = null;
     if (pick === "合并") {
       cur.mergeApproved = { by: L.agent, at: now() };
@@ -530,6 +536,46 @@ export class Work {
       else await this.startRun(this.getIssue(cur.id)!, L.agent);
     }
     return true;
+  }
+  /**
+   * 补验用完仍有用例没验完（没发现缺陷）：交给项目负责人裁定「放行」还是「退回」，不交给人。
+   * 常见是这台机器上就验不了的标准（要真实批次数据、要线上环境），补验多少次都一样。
+   * 负责人没给出结论时按「放行」：没发现缺陷，后面还有评审和合并后的页面验收。
+   */
+  private async leadJudgeUnverified(i: Issue, runId: string, note: string, stage: "合并前检查" | "合并后页面验收"): Promise<{ pick: "放行" | "退回"; reason: string; byDefault: boolean }> {
+    const L = this.leadOf(i), p = this.proj(i.projectId);
+    const key = this.key(i);
+    if (!L || !p || !this.store.getAgent(L.agent)) {
+      this.addComment(i.id, "system", "system", `◌ ${stage}补验后仍有用例没验完（没发现缺陷），项目没有可用的负责人智能体，按没发现缺陷放行`);
+      return { pick: "放行", reason: "项目没有负责人智能体，按没发现缺陷放行", byDefault: true };
+    }
+    this.addComment(i.id, "system", "system", `◌ ${stage}补验后仍有用例没验完（没发现缺陷）：${note.slice(0, 300)}\n交给 ${L.agent} 裁定放行还是退回`);
+    this.emit("issue");
+    const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
+    const input = [
+      `你是项目「${p.name}」的负责人。${key}「${i.title}」的${stage}补验了 2 次，没有发现缺陷，但下面这些用例仍然没验完。没有人会接手，由你裁定。`,
+      `验收记录：\n${(this.qa?.failureReport?.(runId, this.shotDir) ?? note).slice(0, 6000)}`,
+      `需求与验收标准：\n${i.description.slice(0, 3000)}`,
+      dir ? `代码在 ${dir}，可以只读查看（不要修改、提交）。` : "",
+      `最近的记录：\n${this.comments(i.id).slice(-6).map((c) => `[${c.author}] ${c.body.slice(0, 500)}`).join("\n\n")}`,
+      [
+        "可选的决定：",
+        "- 放行：这几条在当前环境确实验不了（要真实批次数据、线上环境、人工签字等），已有证据（同型回归、单测、代码）足以说明改动是对的。写清放行依据，以及这条标准后面由哪一步验证（合并后页面验收 / 上线后的定时任务 / 下一张单）。",
+        "- 退回：开发还能做点什么让它变得可验（补回放夹具、补测试、补证据），或者你从证据里看出了没被报出来的问题。写清楚具体要做什么，开发会照着改。",
+        "不要选两次都会卡在同一处的做法：如果退回后开发也拿不到所需的数据，就应该放行并写明后续怎么验。",
+        "最后一行必须是「决定：放行」或「决定：退回」。",
+      ].join("\n"),
+    ].filter(Boolean).join("\n\n");
+    const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 20 * 60_000, priority: 1 })
+      .catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
+    const text = (r.result ?? "").trim();
+    const lines = text.split("\n").filter((l) => l.trim());
+    const said = /决定[:：]\s*(放行|退回)/.exec(lines.at(-1) ?? "")?.[1] as "放行" | "退回" | undefined;
+    const reason = (said ? lines.slice(0, -1) : lines).join("\n").trim().slice(-3000) || (r as { error?: string }).error || "（没有说明）";
+    const pick = said ?? "放行";
+    this.leadLog(p, `${key} ${stage}没验完的用例：${pick}${said ? "" : "（负责人没给出结论，按没发现缺陷放行）"}`);
+    this.addComment(i.id, L.agent, "lead", `🧭 ${stage}没验完的用例：${pick}${said ? "" : "（没给出明确结论，按没发现缺陷放行）"}\n\n${reason}`);
+    return { pick, reason, byDefault: !said };
   }
   /** 等你处理的工作项，等得最久的在前 */
   waiting() {
@@ -2497,13 +2543,43 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   /** 等测试结果并据此推进：通过进入评审，不通过带着完整失败记录退回执行 */
   private async awaitTest(task: Task, issueId: number, qaRun: string, prMsg: string, key: string, signal: AbortSignal): Promise<string> {
     const t = { qaRun };
-      const res = await this.runtime.waiting(task.id, () => this.qa!.wait(t.qaRun!, signal));
-      const cur = this.getIssue(issueId)!;
+      let res = await this.runtime.waiting(task.id, () => this.qa!.wait(t.qaRun!, signal));
+      let cur = this.getIssue(issueId)!;
       const trec = cur.phases.findLast((r) => r.phase === "test" && r.result === "active")!;
       trec.result = res.passed ? "pass" : "fail";
       trec.endedAt = now();
       trec.note = res.note;
       if (cur.pr) { cur.pr.checks = res.passed ? "passing" : "failing"; cur.pr.tests = res.note.match(/\d+\/\d+/)?.[0] ?? null; }
+      // 补验用完仍没验完（没发现缺陷）：交给项目负责人裁定，不当成「测试没过」退回开发，也不交给人
+      if (!res.passed && res.onlyUnverified && (cur.testRetries ?? 0) >= 2) {
+        cur.testRetries = 0;
+        trec.result = "active"; trec.endedAt = null;
+        this.save(cur);
+        const j = await this.runtime.waiting(task.id, () => this.leadJudgeUnverified(this.getIssue(issueId)!, t.qaRun!, res.note, "合并前检查"));
+        cur = this.getIssue(issueId)!;
+        const tr = cur.phases.findLast((r) => r.phase === "test" && r.qaRun === t.qaRun) ?? cur.phases.findLast((r) => r.phase === "test")!;
+        tr.endedAt = now();
+        if (j.pick === "放行") {
+          tr.result = "pass";
+          tr.note = `${res.note}；负责人放行${j.byDefault ? "（默认）" : ""}`;
+          if (cur.pr) cur.pr.checks = "passing";
+          res = { ...res, passed: true, note: tr.note };
+        } else {
+          tr.result = "fail";
+          tr.note = `${res.note}；负责人退回`;
+          const n = cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "test" && r.result === "fail").length;
+          if (n >= MAX_FIXES) return this.newRound(cur, task, `测试连续 ${n} 次未通过（最后一次是负责人退回没验完的用例）`);
+          this.enterPhase(cur, "do");
+          this.save(cur);
+          this.emit("phase", { key, result: "fail", phase: "test" });
+          return [
+            `测试没发现缺陷，但有用例补验 2 次仍没验完，项目负责人看过后要求你先做下面这些，让它变得可验（本轮第 ${n} 次返工）：`,
+            j.reason,
+            `验收记录：\n${(this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note).slice(0, 6000)}`,
+            `做完后在本地自己确认一遍，再调用 report_phase(phase="do")。`,
+          ].join("\n\n");
+        }
+      }
       if (res.passed) {
         this.save(cur);
         // 本地交付合并前只做代码层验收（没有截图），合并后还有页面验收：到那时一起回填一条，不发两次
@@ -3494,23 +3570,13 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const runId = this.qa.enqueue(this.view(i), "post-merge", { web: true, others: this.openSiblings(i) });
     this.addComment(i.id, "system", "system", "🧪 已排队页面验收：在本机开发服务上逐条操作并截图（多张单时一个一个来）");
     this.emit("issue");
-    void this.qa.wait(runId).then(async (res) => {
-      const cur = this.getIssue(id);
+    void this.qa.wait(runId).then(async (res0) => {
+      let res = res0;
+      let cur = this.getIssue(id);
       if (!cur) return;
       const key = this.key(cur);
-      if (res.passed) {
-        cur.pageQaRetries = 0;
-        this.save(cur);
-        const pre = cur.phases.findLast((r) => r.phase === "test" && r.result === "pass" && r.qaRun)?.qaRun;
-        void this.postTestReport(cur.id, [...(pre ? [{ id: pre, label: "合并前检查（代码层）" }] : []), { id: runId, label: "页面验收（已合并本地 dev）" }]);
-        this.addComment(cur.id, "system", "system", `✓ 页面验收通过：${res.note}。截图在「验收」里这次验收的记录中。等人工提测：提测通过在 Linear 上改为 Done 即完成；不通过在 Linear 上打回并写明问题，会自动退回修复`);
-        this.notify.push("review", `${key} 已合并本地 dev，页面验收通过，可以提测`, cur.title, key);
-        void this.linearHandoff(cur.id, "deliver");
-        this.emit("issue");
-        return;
-      }
       if (/已取消/.test(res.note)) return;
-      // 没发现缺陷、只是有几条没验完：补验一次就行，不必让开发白跑一轮（它没东西可改）
+      // 没发现缺陷、只是有几条没验完：补验两次；还不行交给项目负责人裁定放行还是退回（不交给人）
       if (res.onlyUnverified) {
         const tries = (cur.pageQaRetries ?? 0) + 1;
         cur.pageQaRetries = tries;
@@ -3522,9 +3588,19 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
           setTimeout(() => this.postMergeQa(id), 3000);
           return;
         }
-        this.addComment(cur.id, "lead", "lead", `◌ 页面验收补验 ${tries - 1} 次后仍有没验完的用例，没有发现缺陷：${res.note}
-代码已在本地 dev 上，停在待审核等人看截图决定是否提测。`);
-        this.notify.push("review", `${key} 有 ${res.unverified?.length ?? 0} 条没验完，需要你看一眼`, cur.title, key);
+        const j = await this.leadJudgeUnverified(cur, runId, res.note, "合并后页面验收");
+        cur = this.getIssue(id);
+        if (!cur) return;
+        if (j.pick === "放行") res = { ...res, passed: true, note: `${res.note}；负责人放行${j.byDefault ? "（默认）" : ""}` };
+        else res = { ...res, note: `${res.note}\n\n负责人要求：\n${j.reason}` };
+      }
+      if (res.passed) {
+        cur.pageQaRetries = 0;
+        this.save(cur);
+        const pre = cur.phases.findLast((r) => r.phase === "test" && r.result === "pass" && r.qaRun)?.qaRun;
+        void this.postTestReport(cur.id, [...(pre ? [{ id: pre, label: "合并前检查（代码层）" }] : []), { id: runId, label: "页面验收（已合并本地 dev）" }]);
+        this.addComment(cur.id, "system", "system", `✓ 页面验收通过：${res.note}。截图在「验收」里这次验收的记录中。等人工提测：提测通过在 Linear 上改为 Done 即完成；不通过在 Linear 上打回并写明问题，会自动退回修复`);
+        this.notify.push("review", `${key} 已合并本地 dev，页面验收通过，可以提测`, cur.title, key);
         void this.linearHandoff(cur.id, "deliver");
         this.emit("issue");
         return;

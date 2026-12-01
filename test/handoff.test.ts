@@ -127,7 +127,7 @@ test("总开关关掉：只记录，不处理", async () => {
   assert.equal(s.work.view(s.work.find(v.key)).wait?.code, "orphan-start");
 });
 
-test("等人超时：交给负责人代为决定；负责人说等人就继续等，并通知人", async () => {
+test("等人超时：交给负责人代为决定；不再给「等人」选项，负责人拿不准时按保守默认（退回），不交给人", async () => {
   const s = setup();
   const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });
   const i = s.work.find(v.key);
@@ -135,15 +135,21 @@ test("等人超时：交给负责人代为决定；负责人说等人就继续�
   i.pr = { number: 3, branch: "b", state: "open", checks: "passing", tests: null, reviewed: true, guard: "改动 900 行，超过自动合并上限 800 行", simulated: true } as never;
   s.store.docPut("issues", i.id, i);
   const asked: string[] = [];
+  let started = 0;
+  s.work.startRun = (async () => { started++; return null; }) as never;
   s.runtime.callAgent = (async (_a: string, q: string) => { asked.push(q); return { taskId: "t", status: "completed", result: "改动集中在导入模块，但我拿不准迁移是否安全。\n决定：等人", error: null, timedOut: false }; }) as never;
   await s.work.watch(); expire(s, i.id);
   assert.equal(await s.work.watch(), 1);
   assert.equal(asked.length, 1);
   assert.match(asked[0], /已经等你|停在等人处理已经/);
-  assert.match(asked[0], /「合并」、「退回」、「等人」/);
+  assert.match(asked[0], /「合并」、「退回」/);
+  assert.doesNotMatch(asked[0], /「等人」/);
+  assert.match(asked[0], /没有人会接手/);
   const log = s.work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n");
   assert.match(log, /按项目设置交给 project-lead 代为决定/);
-  assert.match(log, /负责人看过了，这件事需要你来决定/);
+  assert.match(log, /代为决定：退回（负责人没给出可执行的决定，按默认处理）/);
+  assert.equal(started, 1, "退回开发、重新开跑");
+  assert.equal(s.work.find(v.key).resumeFrom, "do");
   await s.work.watch(); expire(s, i.id); await s.work.watch();
   assert.equal(asked.length, 1, "同一条交接只问一次");
 });
