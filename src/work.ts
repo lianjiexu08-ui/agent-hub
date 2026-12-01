@@ -2237,7 +2237,10 @@ export class Work {
     let free = limit - this.activeIssues().length;
     if (free <= 0) return 0;
     let n = 0;
-    for (const i of this.issues().filter((x) => x.waitingSlot && x.status === "todo" && x.assignee).sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority))) {
+    // 先收尾、再开新：越接近做完的越先放行（已过的阶段越多、代码已经交付过的优先），同一档再按优先级。
+    // 只按优先级排时，代码早就做完、只差一次验收的单会被一串还没开工的新单挡在后面（12-01 OPS-386）
+    const progress = (x: Issue) => (x.pr ? 100 : 0) + (x.phases ?? []).filter((r) => r.cycle === x.cycle && r.result === "pass").length * 10 + (x.cycle ?? 0);
+    for (const i of this.issues().filter((x) => x.waitingSlot && x.status === "todo" && x.assignee).sort((a, b) => progress(b) - progress(a) || priorityRank(a.priority) - priorityRank(b.priority))) {
       if (free <= 0) break;
       if (await this.startRun(i, "名额空出")) { n++; free--; }
     }

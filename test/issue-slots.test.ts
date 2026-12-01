@@ -68,3 +68,19 @@ test("续跑不占新名额：做到一半的单不会被卡在外面", async ()
   work.pauseStarts = true;
   for (const t of store.listTasks({})) runtime.cancel(t.id);
 });
+
+test("名额空出时先放行快做完的（代码已交付过、阶段走得多的），再按优先级放新单", async () => {
+  const { store, work, keys } = await setup(1);
+  // 都在排队；keys[3] 优先级最低但代码已经交付过、只差验收
+  for (const [n, k] of keys.entries()) {
+    const i = work.find(k);
+    Object.assign(i, { waitingSlot: true, priority: n === 3 ? 4 : 1 });
+    if (n === 3) Object.assign(i, { cycle: 4, pr: { number: 0, branch: "agent/sl-4", state: "open", local: "local" }, phases: [{ phase: "do", cycle: 4, result: "pass", startedAt: "", endedAt: "", note: "" }], resumeFrom: "do" });
+    store.docPut("issues", i.id, i);
+  }
+  const started: string[] = [];
+  work.startRun = (async (i: { id: number }) => { started.push(work.list().find((x) => x.id === i.id)!.key); return { id: "t" }; }) as never;
+  (work as unknown as { activeIssues: () => unknown[] }).activeIssues = () => [];
+  await work.startQueued();
+  assert.equal(started[0], keys[3], "快做完的先放行");
+});
