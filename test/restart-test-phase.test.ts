@@ -300,3 +300,29 @@ test("验收里依赖别的工作项的标准：挂到那张单上、出现在�
   assert.doesNotMatch((s.work as unknown as { buildInput: (i: unknown) => string }).buildInput(s.work.find(dep.key)), /别的工作项在等你的数据/);
   for (const k of [src.key, dep.key]) { const x = s.work.find(k); x.status = "done"; s.store.docPut("issues", x.id, x); }
 });
+
+test("负责人最终验收（本地交付）：页面验收通过即验收，Hub 里结束、不等人；Linear 留在 In Review", async () => {
+  const s = leadSetup("决定：放行");
+  const p = s.work.saveProject({ name: "演示", key: "LA" });
+  s.work.setLead(p.id, { mode: "on_demand", acceptance: "lead" });
+  const v = await s.work.create({ projectId: p.id, title: "对账页", status: "backlog" });
+  const i = s.work.find(v.key);
+  Object.assign(i, { status: "in_review", lifecycleDone: true, assignee: "developer", linear: { id: "lin-9", identifier: "ENG-9", url: "x", state: "open", syncedAt: new Date().toISOString() },
+    pr: { number: 0, branch: "agent/la-1", state: "merged", checks: "passing", tests: null, local: "local" } });
+  s.store.docPut("issues", i.id, i);
+  let page = "failed";
+  s.work.qa = { runsFor: () => [{ id: "qr_pm", status: page, trigger: "post-merge", cases: [] }], run: () => null, enqueue: () => "qr_pm2", wait: () => new Promise(() => {}) } as never;
+  const la = s.work as unknown as { leadAccepts: (i: unknown) => boolean; leadAccept: (i: unknown, w: string) => Promise<void> };
+  assert.equal(la.leadAccepts(s.work.find(v.key)), false, "页面验收没过：不验收");
+  page = "passed";
+  assert.equal(la.leadAccepts(s.work.find(v.key)), true);
+  await la.leadAccept(s.work.find(v.key), "合并后页面验收通过");
+  const cur = s.work.find(v.key);
+  assert.equal(cur.status, "in_review", "Linear 上留在 In Review，Hub 状态跟它一致");
+  assert.ok(cur.leadAccepted);
+  assert.match(s.work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n"), /负责人验收完成.*Hub 这边结束/);
+  assert.notEqual(s.work.view(cur).wait?.to, "human", "不再等人");
+  assert.ok(!s.work.attention().some((a) => a.issue.key === v.key), "不进收件箱");
+  assert.equal(la.leadAccepts(cur), false, "不重复验收");
+  cur.status = "done"; s.store.docPut("issues", cur.id, cur);
+});

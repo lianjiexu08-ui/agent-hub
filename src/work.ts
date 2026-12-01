@@ -91,6 +91,8 @@ export interface Issue {
   retest?: boolean;
   /** 运行结束时还在进行的验收：续跑时智能体重新汇报执行完成，直接接上这次的结果（不重新排队） */
   pendingQa?: string | null;
+  /** 负责人已验收完成（Hub 这边结束）；Linear 上留在 In Review 等测试同学提测，提测打回时清掉 */
+  leadAccepted?: { by: string; at: string } | null;
   /**
    * 别的工作项有验收标准要用这张单取回的数据 / 环境才能验证（验收时 tester 报了 depends_on 指向这里）：
    * 这张单的智能体在输入里看到这些待办，做完后去重跑；这张单交付后 Hub 回头通知那些工作项
@@ -399,7 +401,8 @@ export class Work {
       stuck: i.stuck?.reason ?? null,
       pr: i.pr ? { number: i.pr.number, state: i.pr.state, guard: i.pr.guard ?? null, reviewed: !!i.pr.reviewed, local: !!i.pr.local, ciFailing: i.pr.ci?.state === "failing" || i.pr.checks === "failing" } : null,
       seniorSkipped: !!i.seniorSkipped, hasRepo: !!p?.repo && !this.simulate,
-      lead: L?.agent ?? null, autoMerge: !!L && (L.mergePolicy === "auto" || !!i.mergeApproved || i.labels.includes("hotfix")), leadAccepts: this.leadAccepts(i),
+      lead: L?.agent ?? null, autoMerge: !!L && (L.mergePolicy === "auto" || !!i.mergeApproved || i.labels.includes("hotfix")), leadAccepts: this.leadAccepts(i), leadAccepted: !!i.leadAccepted,
+      needPageQa: !!L && L.acceptance === "lead" && i.status === "in_review" && i.pr?.local === "local" && i.pr.state === "merged" && !i.leadAccepted && !qa && this.lastPageQa(i) !== "passed",
       sla: { understand: 15, plan: 15, do: 45, test: 30, review: 20, ...R?.phaseTimeout?.sla },
       humanWaitMin: L ? L.humanWaitMin ?? 30 : 0,
       preparing: this.preparing.has(i.id),
@@ -452,7 +455,7 @@ export class Work {
     if (recent >= 2) {
       i.stuck = { at: now(), reason: h.reason };
       this.save(i);
-      this.addComment(i.id, "system", "system", `🧭 一小时内已经自动恢复 ${recent} 次，仍然卡住（${h.reason}）。不再自动处理，交给你`);
+      this.addComment(i.id, "system", "system", `🧭 一小时内已经自动恢复 ${recent} 次，仍然卡住（${h.reason}）。${this.leadOf(i) ? "交给项目负责人决定" : "交给你"}`);
       this.notify.push("review", `${key} 卡住了，需要你处理`, `${i.title}：${h.reason}。已自动恢复 ${recent} 次仍未解决。`, key);
       this.emit("issue");
       return true;
@@ -462,6 +465,7 @@ export class Work {
     this.waitCache = null;
     if (h.rescue === "retry") return this.retryFailed(key);
     if (h.rescue === "lead-accept") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，补做一次`); await this.leadAccept(i, "巡检补做"); return true; }
+    if (h.rescue === "page-qa") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，补做页面验收`); this.postMergeQa(i.id); return true; }
     if (h.rescue === "deliver") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，重新进行`); await this.afterDeliver(i); return true; }
     if (h.rescue === "start") {
       if (!i.assignee || this.activeRun(i.id)) return false;
@@ -483,7 +487,7 @@ export class Work {
     if (!L || !p || !this.store.getAgent(L.agent)) return false;
     const key = this.key(i);
     const mins = Math.round((Date.now() - Date.parse(h.at)) / 60000);
-    const canMerge = (h.code === "guard-size" || h.code === "guard-other") && i.pr?.state === "open";
+    const canMerge = (h.code === "guard-size" || h.code === "guard-other" || h.code === "merge") && i.pr?.state === "open";
     const canReturn = h.code.startsWith("guard-") && !!i.assignee;
     const canRetry = ["stuck", "run-failed", "no-pr"].includes(h.code) && !!i.assignee;
     // 全流程无人值守：有可执行的选项就不给「等人」（负责人拿不准时会一律选它，最后还是落到人身上）
@@ -1193,6 +1197,8 @@ export class Work {
     const before = i.status;
     if (before === to) { this.save(i); return; }
     i.status = to;
+    // 离开待审核（提测打回、关单）：负责人那次验收作废
+    if (to !== "in_review") i.leadAccepted = null;
     if (["done", "canceled", "backlog"].includes(to)) { i.phase = null; i.blocked = null; }
     this.save(i);
     this.addComment(i.id, "system", "system", `↙ ${why}：状态 ${STATUS_LABEL[before]} → ${STATUS_LABEL[to]}`);
@@ -1599,8 +1605,14 @@ export class Work {
   /** 负责人可以代人做最终验收：设置开启、PR 已由 AI 合并（不是人手工合并的分支 / 本地交付）、测试与 CI 没有失败、不在阻塞中 */
   private leadAccepts(i: Issue): boolean {
     const L = this.leadOf(i);
-    return !!L && L.acceptance === "lead" && i.status === "in_review" && i.pr?.state === "merged" && !i.pr.local && !i.blocked
-      && i.pr.checks !== "failing" && i.pr.ci?.state !== "failing";
+    return !!L && L.acceptance === "lead" && i.status === "in_review" && i.pr?.state === "merged" && !i.blocked && !i.leadAccepted
+      && i.pr.checks !== "failing" && i.pr.ci?.state !== "failing"
+      // 本地交付：合并后的页面验收通过了才算（没有 CI 可看，页面验收就是合并后的门禁）
+      && (!i.pr.local || this.lastPageQa(i) === "passed");
+  }
+  /** 最近一次合并后页面验收的结果 */
+  private lastPageQa(i: Issue): string | null {
+    return this.qa?.runsFor(this.hubKey(i)).find((r) => r.trigger === "post-merge" && r.status !== "cancelled")?.status ?? null;
   }
   private leadAccept(i: Issue, why: string) { return this.op(i.id, "lead-accept", () => this.leadAcceptInner(i, why)); }
   private async leadAcceptInner(i: Issue, why: string) {
@@ -1608,6 +1620,19 @@ export class Work {
     if (!cur || !this.leadAccepts(cur)) return;
     const L = this.leadOf(cur)!;
     const key = this.key(cur);
+    // 关联了 Linear 的：Linear 上留在 In Review、指派给测试同学提测（流转规则），Hub 这边记为负责人已验收、不再等人。
+    // 测试同学在 Linear 上改 Done 时同步过来关单；改回 In Progress 就是提测打回，照常退回开发
+    if (cur.linear) {
+      cur.leadAccepted = { by: L.agent, at: now() };
+      this.save(cur);
+      this.addComment(cur.id, L.agent, "lead", `✅ 负责人验收完成：测试、评审均已通过，代码已合并${cur.pr!.local ? "本地 dev，合并后页面验收通过" : ` PR #${cur.pr!.number}`}（${why}）。Hub 这边结束；Linear 上留在 In Review 等测试同学提测，打回会自动退回开发。`);
+      if (this.linear.available()) await this.linear.comment(cur.linear.id, `**✅ 已由项目负责人（${L.agent}）自动验收**\n\n测试、评审均已通过，代码已合并${cur.pr!.local ? "到 dev，合并后的页面验收也已通过（截图见上一条测试报告）" : `（PR #${cur.pr!.number}）`}。请提测抽查：通过改为 Done；有问题改回 In Progress 并写明原因，会自动退回开发。`).catch(() => {});
+      void this.linearHandoff(cur.id, "deliver");
+      const p = this.proj(cur.projectId);
+      if (p) this.leadLog(p, `✅ ${key} 已由负责人验收完成，等测试同学在 Linear 上提测`);
+      this.emit("issue");
+      return;
+    }
     cur.status = "done";
     this.save(cur);
     await this.syncStatusRemote(cur).catch(() => []);
@@ -3648,6 +3673,8 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         this.notify.push("review", `${key} 已合并本地 dev，页面验收通过，可以提测`, cur.title, key);
         void this.linearHandoff(cur.id, "deliver");
         this.emit("issue");
+        // 最终验收交给负责人：通过就在 Hub 这边结束，不等人
+        if (this.leadAccepts(this.getIssue(id)!)) void this.leadAccept(this.getIssue(id)!, "合并后页面验收通过");
         return;
       }
       // 退回修复：分支已经合过一次，修好的新提交会再合进来，所以把合并状态放回「未合并」

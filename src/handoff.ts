@@ -19,7 +19,7 @@ export interface Wait {
   /** 没有负责者：持续一段时间还在这个状态，就按 rescue 接着推 */
   orphan?: boolean;
   /** 期限到了（或确认是孤儿）之后做什么：start 接着运行 · retry 重试失败的运行 · deliver 重做交付收尾 · lead-accept 负责人验收 · lead 交给负责人决定 */
-  rescue?: "start" | "retry" | "deliver" | "lead-accept" | "lead" | null;
+  rescue?: "start" | "retry" | "deliver" | "lead-accept" | "page-qa" | "lead" | null;
 }
 
 export interface Facts {
@@ -57,6 +57,10 @@ export interface Facts {
   autoMerge: boolean;
   /** 已合并、按设置由负责人验收 */
   leadAccepts: boolean;
+  /** 负责人已经验收完成（Linear 上仍是 In Review，等测试同学提测）：Hub 这边结束了，不等人 */
+  leadAccepted: boolean;
+  /** 本地交付已合并、负责人验收打开、但合并后页面验收还没通过也没在跑：要补做页面验收 */
+  needPageQa: boolean;
   /** 各阶段时限（分钟） */
   sla: Record<string, number>;
   /** 等人多久后交给负责人决定；0 = 只等人 */
@@ -105,7 +109,7 @@ export function classify(f: Facts): Wait {
     if (f.depsPending.length) return { to: "deps", owner: f.depsPending.join("、"), code: "deps", reason: `等依赖 ${f.depsPending.join("、")} 完成`, dueMin: null };
     if (f.waitingDeps) return orphan("start", "依赖都已满足，但没有开始");
     if (f.quotaUntil) return { to: "timer", owner: "模型额度", code: "quota", reason: "模型额度用完，等恢复后自动继续", dueMin: Math.max(1, Math.ceil((Date.parse(f.quotaUntil) - Date.now()) / 60000) + 3), rescue: "retry" };
-    if (!f.lastRun) return human("not-started", "已指派但还没有开始运行", false);
+    if (!f.lastRun) return orphan("start", "已指派但还没有开始运行");
     if (f.lastRun.status === "cancelled") return human("stopped", "运行被停止，等你决定是否继续", false);
     const err = f.lastRun.error ?? "";
     if (/需求|预算|轮仍未通过/.test(err)) return human("run-failed", `运行失败，需要你处理：${err.slice(0, 80)}`);
@@ -118,14 +122,19 @@ export function classify(f: Facts): Wait {
   if (f.status === "in_review") {
     if (!f.lifecycleDone) return orphan("start", "显示待审核，但生命周期没有走完");
     if (!f.pr) return f.hasRepo && f.assignee ? human("no-pr", "代码没有提交成 PR，需要你检查分支") : human("accept", "已交付，等你最终验收", false);
-    if (f.pr.state === "merged") return f.leadAccepts ? orphan("lead-accept", "已合并，应由负责人验收，但没有在进行") : human("accept", `PR #${f.pr.number} 已合并，等你最终验收`, false);
+    if (f.pr.state === "merged") {
+      if (f.leadAccepted) return none("lead-accepted", "负责人已验收完成，Linear 上留在 In Review 等测试同学提测");
+      if (f.leadAccepts) return orphan("lead-accept", "已合并，应由负责人验收，但没有在进行");
+      if (f.needPageQa) return orphan("page-qa", "已合并本地 dev，合并后的页面验收没有通过也没在进行");
+      return human("accept", `PR #${f.pr.number} 已合并，等你最终验收`, false);
+    }
     if (f.pr.state !== "open") return human("pr-closed", `PR #${f.pr.number} 已关闭，等你处理`, false);
     // 红线：受保护路径、测试 / CI 没过，永远等人，负责人不能代为决定
     if (f.pr.guard) { const c = guardCode(f.pr.guard); return human(c, `被安全护栏拦下：${f.pr.guard}`, c !== "guard-path" && c !== "guard-ci"); }
     if (f.seniorSkipped) return human("guard-size", "资深评审没有放行，等你决定是否合并");
     if (!f.pr.reviewed && f.lead && f.autoMerge) return orphan("deliver", "交付收尾（等 CI、审核、合并）没有在进行");
     if (!f.pr.reviewed && f.lead) return orphan("deliver", "交付后的审核没有在进行");
-    return human("merge", `审核已通过，等你验收并合并 PR #${f.pr.number}`, false);
+    return human("merge", `审核已通过，等你验收并合并 PR #${f.pr.number}`);
   }
   return human("unknown", `未知状态 ${f.status}`, false);
 }

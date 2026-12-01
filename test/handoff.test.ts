@@ -19,7 +19,7 @@ import { classify, guardCode, type Facts } from "../src/handoff.ts";
 const base: Facts = {
   status: "todo", assignee: "developer", phase: null, lifecycleDone: false, blocked: false, leadDeciding: false, budgetHold: false, waitingDeps: false, waitingRestart: false,
   quotaUntil: null, depsPending: [], run: null, qa: null, hubOp: null, lastRun: null, failStreak: 0, retryLimit: 1, canBoost: false, stuck: null, pr: null,
-  seniorSkipped: false, hasRepo: true, lead: "project-lead", autoMerge: true, leadAccepts: false, sla: { do: 45 }, humanWaitMin: 30, preparing: false,
+  seniorSkipped: false, hasRepo: true, lead: "project-lead", autoMerge: true, leadAccepts: false, leadAccepted: false, needPageQa: false, sla: { do: 45 }, humanWaitMin: 30, preparing: false,
 };
 const f = (o: Partial<Facts>): Facts => ({ ...base, ...o });
 const pr = (o: Partial<NonNullable<Facts["pr"]>> = {}) => ({ number: 7, state: "open", guard: null, reviewed: true, local: false, ciFailing: false, ...o });
@@ -170,4 +170,19 @@ test("等人超时：负责人决定退回，交回开发", async () => {
   assert.equal(cur.status, "todo");
   assert.equal(cur.resumeFrom, "do");
   assert.equal(cur.pr?.guard, null);
+});
+
+test("全流程无人：已合并的单按负责人验收流转；已指派没开始直接开始；等人合并可交给负责人", () => {
+  const merged = { ...base, status: "in_review", lifecycleDone: true, pr: { number: 0, state: "merged", guard: null, reviewed: true, local: true, ciFailing: false } } as Facts;
+  assert.equal(classify({ ...merged, leadAccepted: true }).to, "none", "负责人验收过：Hub 这边结束，不等人");
+  assert.equal(classify({ ...merged, leadAccepted: true }).code, "lead-accepted");
+  assert.equal(classify({ ...merged, leadAccepts: true }).rescue, "lead-accept");
+  assert.equal(classify({ ...merged, needPageQa: true }).rescue, "page-qa", "页面验收没过也没在跑：补做");
+  assert.equal(classify(merged).code, "accept", "没开负责人验收：照旧等人");
+  const started = classify({ ...base, status: "todo", lastRun: null });
+  assert.equal(started.rescue, "start");
+  assert.notEqual(started.to, "human");
+  const waitMerge = classify({ ...base, status: "in_review", lifecycleDone: true, pr: { number: 3, state: "open", guard: null, reviewed: true, local: false, ciFailing: false } });
+  assert.equal(waitMerge.code, "merge");
+  assert.equal(waitMerge.rescue, "lead", "等人合并：到期交给负责人");
 });
