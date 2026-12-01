@@ -154,4 +154,6 @@ const HUB_OP: Record<string, string> = {
 };
 
 /** 两次判定是不是同一次交接（对象、具体是谁、原因归类都没变） */
-export const sameWait = (a: { to: string; owner: string; code: string }, b: { to: string; owner: string; code: string }) => a.to === b.to && a.owner === b.owner && a.code === b.code;
+/** 同一次交接：去向、对象、原因代码一样，而且「该怎么接着推」也一样（规则改了、原来只等人的现在能交给负责人，要重记一条才会到期交接） */
+export const sameWait = (a: { to: string; owner: string; code: string; rescue?: string | null }, b: { to: string; owner: string; code: string; rescue?: string | null }) =>
+  a.to === b.to && a.owner === b.owner && a.code === b.code && (a.rescue ?? null) === (b.rescue ?? null);
