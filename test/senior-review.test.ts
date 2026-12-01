@@ -190,3 +190,24 @@ test("只用本地验证：不看 GitHub CI；本地失败交回开发，带上�
   assert.match(s.log, /本地验证没有通过/);
   assert.match(s.log, /FAILED tests\/test_x\.py::test_a/);
 });
+
+const smallPr = () => ({ number: 50, branch: "agent/sr-1", state: "open", checks: "passing", tests: "1/1", additions: 20, deletions: 0, files: 1 });
+test("单会话流程：没被护栏拦下的单，合并前也做一次独立评审，通过后合并", async () => {
+  const s = await scenario("没有必须修改的问题。\n结论：通过", ["src/a.ts"], { preset: { single: true, express: true, pr: smallPr() } });
+  assert.equal(s.asked.length, 1);
+  assert.match(s.asked[0], /单会话流程.*你是合并前唯一的独立检查/s);
+  assert.deepEqual(s.merged, [50]);
+  assert.match(s.log, /独立评审，结论通过/);
+});
+
+test("单会话流程：独立评审要求修改就交回开发，不合并", async () => {
+  const s = await scenario("1. 漏了空值处理\n结论：需要修改", ["src/a.ts"], { preset: { single: true, express: true, pr: smallPr() } });
+  assert.deepEqual(s.merged, []);
+  assert.equal(s.i.resumeFrom, "do");
+});
+
+test("单会话流程：被护栏拦下已经做过资深评审的，不重复评审", async () => {
+  const s = await scenario("结论：通过", ["src/a.ts"], { preset: { single: true, express: true } });
+  assert.equal(s.asked.length, 1);
+  assert.deepEqual(s.merged, [50]);
+});

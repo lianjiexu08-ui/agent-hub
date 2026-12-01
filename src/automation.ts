@@ -24,7 +24,7 @@ export interface Rules {
 export interface Job { id: string; name: string; cron: string; action: "sentinel" | "sync" | "report" | "create" | "regression" | "lead" | "retro"; system?: boolean; on: boolean; projectId?: string; params?: { title: string; description: string; assignee: string }; history: { at: string; ok: boolean; result: string; manual: boolean }[]; lastAt?: string; nextAt?: string | null }
 
 const DEFAULT_RULES: Rules = {
-  phaseTimeout: { on: true, sla: { understand: 15, plan: 15, do: 45, test: 30, review: 20 }, chain: ["nudge", "restart", "reassign", "escalate"] },
+  phaseTimeout: { on: true, sla: { do: 90, test: 30 }, chain: ["nudge", "restart", "reassign", "escalate"] },
   heartbeat: { on: true, minutes: 10 },
   queueWait: { on: true, minutes: 15 },
   retryFailed: { on: true, times: 1 },
@@ -190,13 +190,6 @@ export class Automation {
       // 只超时、心跳正常 = 还在干活，只是慢：只提醒和上报，不重启 / 改派（会打断正在写的代码）；
       // 两步之间至少隔半个时限，走完一遍就不再重复。没有心跳才是真卡住，走完整的处理链
       const alive = !noBeat;
-      // 活着但在理解 / 计划阶段拖到两倍时限：多半是模型在原地打转，换强模型从这个阶段重来（每张单只做一次）
-      if (alive && overSla && (x.phase === "understand" || x.phase === "plan") && x.phaseMin >= sla * 2 && x.canBoost) {
-        await this.work.sentinelAct(x.key, "boost", { minutes: Math.round(x.phaseMin) });
-        this.addLog("upgrade", `${x.key} 「${x.phase}」已 ${Math.round(x.phaseMin)} 分钟（时限 ${sla} 分钟）→ 换用升级模型重来`, x.key);
-        acted++;
-        continue;
-      }
       let chain = noBeat && st.level === 0 ? ["restart", ...R.phaseTimeout.chain.filter((a) => a !== "restart" && a !== "nudge")] : R.phaseTimeout.chain;
       if (alive) {
         chain = chain.filter((a) => a === "nudge" || a === "escalate");

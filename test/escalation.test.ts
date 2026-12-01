@@ -102,34 +102,3 @@ test("可以指定升级到的模型", async () => {
   assert.equal(r.task.model, "opus");
 });
 
-test("哨兵：在理解阶段拖太久，打断并换强模型从这个阶段重来", async () => {
-  const used: string[] = [];
-  const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "dev", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro" }));
-  const settings = new Settings(store);
-  const runtime = new Runtime(store, { create: async () => { throw new Error("不应调用内置模型"); } }, { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
-  runtime.cli = {
-    run: (task, agent, ctx) => {
-      used.push(agent.runtime);
-      // pi 一直不结束（原地打转）；升级后的那次正常返回
-      if (agent.runtime === "pi") return new Promise((_, rej) => ctx.signal.addEventListener("abort", () => rej(new Error("aborted"))));
-      return Promise.resolve({ result: "好", transcript: [{ role: "user", content: task.input }, { role: "assistant", content: "好" }] });
-    },
-  };
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: true });
-  const p = work.saveProject({ name: "演示", key: "ST" });
-  const v = await work.create({ projectId: p.id, title: "批量导入", description: GOOD, status: "backlog" });
-  const i = work.find(v.key);
-  Object.assign(i, { assignee: "developer", reqConfirmed: true });
-  store.docPut("issues", i.id, i);
-  await work.startRun(work.find(v.key), "测试");
-  await new Promise((r) => setTimeout(r, 30));
-  assert.equal(work.health().find((h) => h!.key === v.key)?.canBoost, true);
-  await work.sentinelAct(v.key, "boost", { minutes: 31 });
-  await new Promise((r) => setTimeout(r, 150));
-  assert.equal(used[0], "pi");
-  assert.ok(used.slice(1).length >= 1 && used.slice(1).every((u) => u === "claude-code"), used.join("|"));
-  const log = work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n");
-  assert.match(log, /⬆ 「需求理解」阶段已经 31 分钟还没有结论，这张单之后改由 claude-code 接手/);
-  for (const t of store.listTasks({})) runtime.cancel(t.id);
-});

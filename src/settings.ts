@@ -52,11 +52,7 @@ export interface QASettings { schedule: "auto" | "serial"; /** 同时跑的浏�
   chromePath?: string;
   /** DevEye Chrome 扩展的 dist 目录（engine = deveye 时需要） */
   deveyeExtension?: string;
-  /**
-   * 视觉评审：前端工作项页面验收通过后，把验收截图交给 agent 看成品（要用能读图片的底座，如 claude-code）。
-   * 需要修改就带着具体改法退回执行阶段，每张单最多退回 max 次；没有截图、智能体不存在时跳过。
-   */
-  visual?: { on: boolean; agent: string; max: number } }
+}
 export interface LinearConfig {
   connected: boolean;
   viewer?: string;
@@ -113,12 +109,41 @@ const defaults = (): GlobalSettings => ({
   budget: { daily: 50, perIssue: 10, perProject: {} },
   guard: { isolation: "worktree", network: "allowlist", protectedBranches: ["main", "release/*"], protectedPaths: [".github/**", "**/migrations/**", "infra/**", "**/auth/**", "**/payment/**"], maxDiff: 800, requireTests: true, access: "token", secrets: [] },
   notify: DEFAULT_NOTIFY,
-  qa: { schedule: "auto", maxParallel: 1, ciParallel: 4, browser: "pool", headless: true, engine: "builtin", visual: { on: true, agent: "ui-reviewer", max: 2 } },
+  qa: { schedule: "auto", maxParallel: 1, ciParallel: 4, browser: "pool", headless: true, engine: "builtin" },
   github: { connected: false, reviewLabel: "in-review" },
   linear: { connected: false },
 });
 
 export const DEFAULT_SKILLS: Omit<Skill, "createdBy" | "updatedAt">[] = [
+  { id: "single-session-delivery", name: "单会话交付流程", description: "单会话流程的工作项：一个智能体在一个会话里走完需求理解、计划、执行、测试、评审", instructions: `## 单会话交付流程
+这张单由你一个人在这一个会话里从头做到尾。五个步骤都要走，但都在你自己这里完成，不换人、不等人。
+
+### 1. 需求理解
+- 读需求和验收标准，看相关代码和项目知识，用自己的话确认要达到什么结果。
+- 有不确定或有疑问的地方：先自己查代码、查已有讨论，能定的直接定。
+- 定不了但不影响主体的：选最保守、改动最小、事后最容易调整的做法，把假设写下来。
+- 会明显影响做法的（两种理解会做出不同的东西）：调用 ask_lead 当场拿答复。
+- 把理解、假设和疑问用 comment_issue 留一条评论（标题写「需求理解」），然后继续，不要停下来等回复。
+
+### 2. 计划
+- 想清楚改哪些文件、分几步、每一步怎么确认做对了。
+- 改动超过三个文件或涉及接口、数据结构时，把计划写进同一条或下一条评论（几行即可）。小改动不用写。
+
+### 3. 执行
+- 按计划实现，需要的测试一起写。只做需求要求的改动，不顺手重构、不动无关文件。
+- 发现计划不对就改计划，不要硬做。
+
+### 4. 测试
+- 跑项目的测试和检查命令，全部通过。
+- 对照验收标准逐条验证，每条都要有证据（命令输出、接口返回、截图）。界面改动自己打开页面看一遍。
+- 本机确实验不了的标准（要真实数据、线上环境），写明原因和你做到了哪一步。
+
+### 5. 评审
+- 用 git diff 把全部改动从头看一遍，当成在评审别人的代码：
+  有没有与需求无关的改动、漏掉的边界和错误处理、调试残留、没覆盖到的关键路径。
+- 发现问题就回到第 3 步改掉，再测一遍。
+
+五步都确认后再汇报。汇报里逐条写明每条验收标准是怎么验证的，以及你做了哪些假设。` },
   { id: "requirement-analysis", name: "需求分析", description: "把模糊需求整理成可验收的规格时使用", instructions: `## 需求分析
 
 把一句模糊的要求变成可验收的规格。做的不是"复述需求"，而是消除歧义、锁定边界。

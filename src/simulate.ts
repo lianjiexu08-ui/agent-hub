@@ -45,7 +45,7 @@ export function simulatedLLM(opts: { delayMs?: [number, number]; reviewFailRate?
       if (tools.has("report_phase")) {
         const text = res ?? (typeof lastUser?.content === "string" ? lastUser.content : "");
         const m = /进入「(需求理解|计划|执行|评审)」|当前阶段是「(需求理解|计划|执行|评审)」|report_phase\(phase="(\w+)"\)|回到「执行」|重新理解需求/.exec(text);
-        if (/生命周期完成|直通模式，不走评审/.test(text)) say(`## 交付\n\n- 已按描述与验收标准完成「${/工作项 \S+：(.+)/.exec(firstUser(msgs))?.[1] ?? "本工作项"}」\n- 关键结论与验证方式见各阶段记录\n\n（演示模式：模型回复为脚本生成）`);
+        if (/生命周期完成|直通模式，不走评审|合并前 Hub 还会安排一次独立评审/.test(text)) say(`## 交付\n\n- 已按描述与验收标准完成「${/工作项 \S+：(.+)/.exec(firstUser(msgs))?.[1] ?? "本工作项"}」\n- 关键结论与验证方式见各阶段记录\n\n（演示模式：模型回复为脚本生成）`);
         else {
           const map: Record<string, string> = { 需求理解: "understand", 计划: "plan", 执行: "do", 评审: "review" };
           let phase = m?.[1] ? map[m[1]] : m?.[2] ? map[m[2]] : m?.[3] ?? (/回到「执行」/.test(text) ? "do" : "understand");

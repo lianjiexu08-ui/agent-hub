@@ -27,15 +27,15 @@ function setup(h: { phaseMin: number; idleMin: number }, issues: unknown[] = [])
 }
 
 test("超时但心跳正常：提醒一次，过半个时限再上报，不重启也不改派", async () => {
-  const { auto, acts } = setup({ phaseMin: 50, idleMin: 0 }); // do 阶段默认时限 45 分钟
+  const { auto, acts } = setup({ phaseMin: 95, idleMin: 0 }); // do 阶段默认时限 90 分钟（单会话：理解、计划、执行、自测都在这一段里）
   for (let n = 0; n < 5; n++) await auto.sentinel(); // 每分钟巡检一次
   assert.deepEqual(acts, ["nudge(alive)"], "紧接着的几次巡检不升级");
   const st = auto["state"].get("S2T-11")!;
-  st.lastAt = new Date(Date.now() - 30 * 60000).toISOString(); // 过了半个时限
+  st.lastAt = new Date(Date.now() - 50 * 60000).toISOString(); // 过了半个时限
   await auto.sentinel();
   await auto.sentinel();
   assert.deepEqual(acts, ["nudge(alive)", "escalate(alive)"], "上报后不再重复");
-  st.lastAt = new Date(Date.now() - 60 * 60000).toISOString();
+  st.lastAt = new Date(Date.now() - 100 * 60000).toISOString();
   await auto.sentinel();
   assert.ok(!acts.some((a) => a.startsWith("restart") || a.startsWith("reassign")));
 });

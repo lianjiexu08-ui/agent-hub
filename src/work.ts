@@ -1,12 +1,12 @@
 /**
  * 工作项服务：项目（工作空间）、工作项、评论、生命周期、项目负责人、安全护栏、预算、项目知识。
  *
- * 生命周期：需求理解 → 计划 → 执行 → 测试 → 评审。
- * - 智能体每完成一个阶段调用 report_phase；Hub 校验顺序并决定下一步
- * - 需求不够具体时，report_phase(understand) 会挂起，直到人确认需求
- * - 执行完成后，Hub 把验收交给测试队列，report_phase(do) 挂起到测试结果出来
- * - 测试不通过回到执行修复；评审不通过重新理解需求（新一轮）；最多 3 轮
- * 人只参与需求确认与最终验收，其余由 AI（含项目负责人）完成。
+ * 单会话流程（见 docs/single-session-design.md）：一张单由一个智能体在一个会话里做完。
+ * - 需求理解、计划、执行、测试、自查都在会话里完成（步骤写在技能 single-session-delivery 里），需要拍板时 ask_lead
+ * - 做完调用一次 report_phase(do)：Hub 提交代码并跑项目的验证命令（没配命令时用测试智能体验收），结果作为返回值
+ * - 检查不通过交回同一个会话修；连续 3 次不过开新一轮，最多 3 轮
+ * - 交付时合并前做一次独立评审，要求修改就交回去；涉及界面的单合并后再做页面验收
+ * 人只在红线（受保护路径、测试 / CI 没过）和最终验收时参与，其余由 AI（含项目负责人）完成。
  */
 import { z } from "zod";
 import type { Store } from "./db.ts";
@@ -19,7 +19,7 @@ import { classify, sameWait, type Facts, type Wait } from "./handoff.ts";
 import { parseRetro, retroPrompt, SKILL_MAX, type Retro, type ReworkEvent } from "./retro.ts";
 import type { HandoffRow } from "./db.ts";
 import type { Notifier } from "./notify.ts";
-import type { Settings } from "./settings.ts";
+import { DEFAULT_SKILLS, type Settings } from "./settings.ts";
 import { failureExcerpt, type CiStatus, type GitHub } from "./github.ts";
 import { pickState, statusForStateType, type Linear, type LinearState } from "./linear.ts";
 import type { Workspace } from "./workspace.ts";
@@ -67,15 +67,6 @@ export interface Issue {
   /** 项目负责人正在代为确认需求（此时还不需要人处理） */ leadDeciding?: boolean;
   /** 项目负责人已确定的部分需求，人回答剩余问题时合并进去 */ leadDraft?: string | null;
   blocked: string[] | null; reqConfirmed?: boolean; budgetHold?: boolean; lifecycleDone?: boolean;
-  /**
-   * 直通模式：改动很小的单只走「执行 → 合并前检查」，跳过需求理解、计划、评审和合并后的页面验收。
-   * undefined = 还没判定（负责人分诊时定）；判定错了会在执行中自动升级回完整流程（见 escalate）
-   */
-  express?: boolean;
-  /** 已经由负责人分诊过（不管结论是直通还是完整），不再重复花模型调用 */
-  triaged?: boolean;
-  /** 直通升级回完整流程的次数：升级过就不再判定为直通 */
-  escalated?: number;
   /** 同时进行中的工作项已达上限，在等名额 */
   waitingSlot?: boolean;
   /** 合并后的页面验收因「没验完」补验了几次（没发现缺陷时不退回开发） */
@@ -133,8 +124,6 @@ export interface Issue {
    * 不用重新读背景。主会话见 session
    */
   altSessions?: Record<string, { id: string; started: boolean; agent: string; cycle: number; usedAt: string }>;
-  /** 视觉评审要求修改、退回执行阶段的次数 */
-  visualFixes?: number;
   /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
   boost?: { at: string; reason: string; to: string } | null;
 }
@@ -142,7 +131,7 @@ export interface Issue {
 export const modelLabel = (t: { runtime?: string | null; model?: string | null }): string | null =>
   t.runtime == null ? null : t.model ? t.model : t.runtime === "builtin" ? "内置" : `${t.runtime} 默认`;
 export interface Comment { id: number; issueId: number; author: string; kind: "user" | "agent" | "lead" | "system"; body: string; runId: string | null; createdAt: string }
-export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean; /** 分诊：判定很小的改动走直通流程（执行 + 合并前检查，跳过需求理解、计划、评审、页面验收） */ express?: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; /** 等人超过多少分钟后交给负责人代为决定（受保护路径、测试 / CI 没过除外；需求问题 1 分钟就交）；0 = 只等人。缺省 30 */ humanWaitMin?: number; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
+export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; /** 等人超过多少分钟后交给负责人代为决定（受保护路径、测试 / CI 没过除外；需求问题 1 分钟就交）；0 = 只等人。缺省 30 */ humanWaitMin?: number; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
 export interface LinearBinding {
   teamId: string; teamKey: string; teamName: string;
   mode: "two_way" | "import" | "push" | "off";
@@ -265,7 +254,7 @@ export function deliveryOf(p: Pick<Project, "repo" | "delivery">): Delivery {
 export function baseOf(p: Pick<Project, "repo" | "delivery"> | undefined): string {
   return (p && deliveryOf(p).baseBranch) || p?.repo?.defaultBranch || "main";
 }
-const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lead", mode, duties: { flow: true, review: true, bugs: true, testing: true, express: true }, mergePolicy: "auto", dailyRuns: 20, runsToday: 0, activity: [] });
+const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lead", mode, duties: { flow: true, review: true, bugs: true, testing: true }, mergePolicy: "auto", dailyRuns: 20, runsToday: 0, activity: [] });
 
 export interface QAPort {
   enqueue(issue: ReturnType<Work["view"]>, trigger: string, opts?: { web?: boolean; others?: string[]; stage?: "check" }): string;
@@ -420,7 +409,7 @@ export class Work {
       pr: i.pr ? { number: i.pr.number, state: i.pr.state, guard: i.pr.guard ?? null, reviewed: !!i.pr.reviewed, local: !!i.pr.local, ciFailing: i.pr.ci?.state === "failing" || i.pr.checks === "failing" } : null,
       seniorSkipped: !!i.seniorSkipped, hasRepo: !!p?.repo && !this.simulate,
       lead: L?.agent ?? null, autoMerge: !!L && (L.mergePolicy === "auto" || !!i.mergeApproved || i.labels.includes("hotfix")), leadAccepts: this.leadAccepts(i), leadAccepted: !!i.leadAccepted,
-      needPageQa: !!L && L.acceptance === "lead" && i.status === "in_review" && i.pr?.local === "local" && i.pr.state === "merged" && !i.leadAccepted && !qa && this.lastPageQa(i) !== "passed",
+      needPageQa: !!L && L.acceptance === "lead" && i.status === "in_review" && i.pr?.local === "local" && i.pr.state === "merged" && !i.leadAccepted && !qa && !this.pageQaSkipped(i) && this.lastPageQa(i) !== "passed",
       sla: { understand: 15, plan: 15, do: 45, test: 30, review: 20, ...R?.phaseTimeout?.sla },
       humanWaitMin: L ? L.humanWaitMin ?? 30 : 0,
       preparing: this.preparing.has(i.id),
@@ -665,139 +654,9 @@ export class Work {
     }
   }
   /**
-   * 设计复核：同一条验收标准被测试用不同反例打回第 3 次，交给架构师（没有就交给负责人）裁定：
-   * - 改法：给出设计层面的改法，开发照着改；
-   * - 缩小标准：这条在现有设计下做不到 / 过宽，改写成能做到且有价值的标准（写回描述）；
-   * - 拆单：部分反例超出本单范围（历史数据、别的模块），拆成新单，本单标准改写为剩下的部分。
-   * 返回给开发的结论；拿不到结论返回 null（照常返工）
-   */
-  private async designReview(i: Issue, criterion: string, runId: string, times: number): Promise<{ pick: string; text: string } | null> {
-    const p = this.proj(i.projectId);
-    const who = this.store.getAgent("architect") ? "architect" : this.leadOf(i)?.agent;
-    if (!p || !who) return null;
-    const key = this.key(i);
-    this.addComment(i.id, "system", "system", `🏛 「${criterion}」已被测试打回 ${times} 次（每次反例不同），交给 ${who} 做设计复核`);
-    this.emit("issue");
-    const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
-    const input = [
-      `你是项目「${p.name}」的架构师。${key}「${i.title}」的验收标准「${criterion}」已经被测试用不同的反例打回 ${times} 次，开发每次只修了那一个复现。没有人会接手，由你裁定。`,
-      `需求与验收标准：\n${i.description.slice(0, 4000)}`,
-      `这几次打回的记录（最新在前）：\n${this.testFailures(i).reverse().map((x) => x.report).join("\n\n---\n\n").slice(0, 9000)}`,
-      dir ? `代码在 ${dir}（分支相对主干的改动：git -C ${dir} diff origin/${baseOf(p)}...HEAD --stat）。只读，不要修改、提交。` : "",
-      [
-        "三选一：",
-        "- 改法：这条能做到，问题在设计。写出它依赖的不变量、设计层面的改法（数据结构 / 聚合口径 / 在哪一层保证），以及应该补的覆盖测试。",
-        "- 缩小标准：这条在现有设计下做不到或要求过宽（例如缺价混在同一桶时两种聚合数学上对不上）。给出改写后、能做到且有价值的标准，并说明理由。",
-        "- 拆单：部分反例超出本单范围（升级前的历史数据、别的模块的问题）。给出本单保留的标准写法，以及拆出去的新单标题和说明。",
-        "输出格式（每项单独一行开头）：",
-        "新标准：<缩小标准 / 拆单时必填：替换原来那条的完整写法>",
-        "拆出：<拆单时必填：新单标题>",
-        "最后一行必须是「决定：改法」「决定：缩小标准」或「决定：拆单」。",
-      ].join("\n"),
-    ].filter(Boolean).join("\n\n");
-    const r = await this.op(i.id, "design-review", () => this.runtime.callAgent(who, input, { timeoutMs: 25 * 60_000, priority: 1 })
-      .catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
-    const text = (r.result ?? "").trim();
-    const lines = text.split("\n").filter((l) => l.trim());
-    const pick = /决定[:：]\s*(改法|缩小标准|拆单)/.exec(lines.at(-1) ?? "")?.[1];
-    if (!pick) { this.addComment(i.id, "system", "system", `🏛 设计复核没有给出结论（${(r as { error?: string }).error ?? "最后一行不是「决定：…」"}），照常返工`); return null; }
-    const body = lines.slice(0, -1).filter((l) => !/^(新标准|拆出)[:：]/.test(l.trim())).join("\n").slice(-5000);
-    const newCrit = /^新标准[:：]\s*(.+)$/m.exec(text)?.[1]?.trim();
-    const split = /^拆出[:：]\s*(.+)$/m.exec(text)?.[1]?.trim();
-    const cur = this.getIssue(i.id)!;
-    const notes: string[] = [];
-    if ((pick === "缩小标准" || pick === "拆单") && newCrit) {
-      // 描述里把原来那条换成新写法（只换验收标准里那一行）
-      const ls = cur.description.split("\n");
-      const k = ls.findIndex((l) => extractCriteria(l.trim()).length && l.includes(criterion.slice(0, Math.min(30, criterion.length))));
-      if (k >= 0) { ls[k] = ls[k].replace(/^(\s*(?:[-*+]|\d+[.)、])\s*(?:\[[ xX]\]\s*)?).*$/, `$1${newCrit}（${who} 设计复核改写，原：${criterion.slice(0, 80)}）`); cur.description = ls.join("\n"); notes.push(`验收标准已改写为：${newCrit}`); }
-      cur.criterionFails = { ...(cur.criterionFails ?? {}), [criterion]: 0 };
-    }
-    this.save(cur);
-    if (pick === "拆单" && split) {
-      try {
-        const v = await this.create({ projectId: cur.projectId, title: split, description: `从 ${key} 拆出（${who} 设计复核）：\n\n${body.slice(0, 3000)}`, assignee: cur.assignee, parent: String(cur.id), status: "todo", priority: cur.priority }, who);
-        notes.push(`拆出新单 ${v.key}「${split}」`);
-      } catch (e) { notes.push(`拆单失败：${(e as Error).message}`); }
-    }
-    this.addComment(i.id, who, "lead", `🏛 设计复核：${pick}${notes.length ? `\n\n${notes.map((n) => `- ${n}`).join("\n")}` : ""}\n\n${body}`);
-    return { pick, text: `${body}${notes.length ? `\n\n${notes.join("；")}` : ""}` };
-  }
-  /**
    * 智能体需要别人拍板时（谁来决定、能不能放行、数据从哪来…）：当场交给项目负责人答复，答复回到同一次运行。
    * 全流程无人：负责人必须给出可执行的决定；它自己也拿不准时选最保守、不阻塞的做法并写明假设。
    */
-  /**
-   * 直通判错了：转回完整流程，从「需求理解」重新开始。不算返工轮次——
-   * 问题出在当初的判定，不是开发做得不对，不该占掉它的三轮机会。
-   */
-  private escalate(i: Issue, why: string, runId: string | null = null): string {
-    i.express = false;
-    i.escalated = (i.escalated ?? 0) + 1;
-    // 还开着的阶段记录先收尾，否则会留下两条 active，单子会被当成「生命周期没走完」
-    for (const r of i.phases) if (r.result === "active") { r.result = "cancelled"; r.endedAt = now(); r.note = r.note || "转回完整流程"; }
-    this.enterPhase(i, "understand");
-    this.save(i);
-    this.addComment(i.id, "system", "system", `↑ 转回完整流程：${why}`, runId);
-    this.emit("issue");
-    return `这张单本来走直通模式（只做执行 + 合并前检查），现在转回完整流程：${why}。\n请从「需求理解」重新开始，按 需求理解 → 计划 → 执行 → 测试 → 评审 的顺序走，每个阶段调用 report_phase 汇报。工作目录里已有的改动都还在，不用推倒重来。`;
-  }
-  /**
-   * 负责人分诊：这张单是不是很小的改动。是就走直通（执行 + 合并前检查），跳过需求理解、计划、评审和页面验收。
-   * 每张单只判一次；负责人关闭、没开这项职责、Hotfix、升级过的都不判。判不出来按完整流程走。
-   */
-  /** 这张单要不要分诊（纯判断，不调模型）：不要时调用方完全不 await，时序和没有这个功能时一样 */
-  private needsTriage(i: Issue): boolean {
-    if (i.triaged || i.express !== undefined || i.labels.includes("hotfix") || (i.escalated ?? 0) > 0) return false;
-    // 只在第一次运行前判：已经走了一半的单不能中途改流程
-    if ((i.cycle ?? 0) > 0 || i.phases.length) return false;
-    const L = this.leadOf(i);
-    // duties.express 缺省为开：这个功能之前建的项目，存库里没有这个键，前端也是按「没写 = 开」显示的
-    return !!this.proj(i.projectId) && !!L && L.duties.express !== false && !!this.store.getAgent(L.agent);
-  }
-  private async triage(i: Issue): Promise<void> {
-    if (!this.needsTriage(i)) return;
-    const p = this.proj(i.projectId)!;
-    const L = this.leadOf(i)!;
-    // 只落分诊自己的字段：调用方（startRun）手里的 i 还有没保存的改动，整份存回去会把它们提前写进库
-    const mark = (patch: Partial<Issue>) => {
-      const cur = this.getIssue(i.id);
-      if (!cur) return;
-      Object.assign(cur, patch);
-      this.save(cur);
-      Object.assign(i, patch);
-    };
-    mark({ triaged: true });
-    const key = this.key(i);
-    const input = [
-      `你是项目「${p.name}」的负责人。${key}「${i.title}」马上要开始做，先判定它走哪条流程。`,
-      `## 需求\n${i.description.slice(0, 3000) || "（无描述）"}`,
-      [
-        "两条流程：",
-        "- 直通：开发直接改，改完跑一次合并前检查就交给人验收。没有需求理解、计划和评审。",
-        "- 完整：需求理解 → 计划 → 执行 → 测试 → 评审，五个阶段都走。",
-        "",
-        "判直通的标准（全部满足才算）：",
-        "1. 要改什么已经写得很清楚，不需要再问人，也不需要先调研；",
-        "2. 预计只动一两个文件、几十行以内，不涉及接口、数据结构、迁移、权限、支付这类改动；",
-        "3. 做错了后果很小、容易看出来（文案、样式、配置、日志、常量、补一条校验等）。",
-        "拿不准就判完整——完整流程只是慢一点，直通判错了要返工。",
-        "最后一行必须是「判定：直通」或「判定：完整」，前面用一句话说明理由。",
-      ].join("\n"),
-    ].join("\n\n");
-    const r = await this.op(i.id, "triage", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 5 * 60_000, priority: 1 })
-      .catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
-    const text = (r.result ?? "").trim();
-    const lines = text.split("\n").filter((l) => l.trim());
-    const said = /判定[:：]\s*(直通|完整)/.exec(lines.at(-1) ?? "")?.[1];
-    mark({ express: said === "直通" });
-    const why = (said ? lines.slice(0, -1) : lines).join(" ").trim().slice(0, 300);
-    if (said) {
-      this.addComment(i.id, L.agent, "lead", `🧭 分诊：走${said}流程。${why}`);
-      this.leadLog(p, `分诊 ${key}「${i.title}」：${said}流程`);
-    }
-    this.emit("issue");
-  }
   async askLead(i: Issue, question: string, asker: string, runId: string | null = null): Promise<string> {
     const p = this.proj(i.projectId);
     const L = this.leadOf(i);
@@ -808,11 +667,10 @@ export class Work {
     this.emit("issue");
     const recent = this.comments(i.id).filter((c) => c.kind !== "system").slice(-8).map((c) => `[${c.author}] ${c.body.slice(0, 800)}`).join("\n\n");
     const input = [
-      `你是项目「${p.name}」的负责人。${asker} 在做 ${key}「${i.title}」（当前阶段：${PHASE_LABEL[i.phase ?? ""] ?? "—"}）时需要你拍板：`,
+      `你是项目「${p.name}」的负责人。${asker} 在做 ${key}「${i.title}」时需要你拍板：`,
       question,
       `需求与验收标准：\n${i.description.slice(0, 3000)}`,
       `最近的记录：\n${recent}`,
-      i.express ? "这张单走的是直通模式：只有「执行」和一次合并前检查，没有需求理解、计划和评审。如果从这个问题看它其实不小（要改多个模块、要动接口或数据结构、需求本身还没定），把最后一行写成「决定：转完整流程」，Hub 会让它从需求理解重新开始。" : "",
       [
         "全流程没有人参与，你的答复就是最终决定，它会直接交回给开发接着做。要求：",
         "- 给出明确、可执行的决定，覆盖之前任何让它「等」的指示（例如「没有新样本不要送验」这类）。",
@@ -823,50 +681,10 @@ export class Work {
     const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 15 * 60_000, priority: 1 })
       .catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
     const answerRaw = (r.result ?? "").trim();
-    if (i.express && /决定[:：]\s*转完整流程/.test(answerRaw.split("\n").filter((l) => l.trim()).at(-1) ?? "")) {
-      const cur = this.getIssue(i.id);
-      if (cur) {
-        this.addComment(i.id, L.agent, "lead", `🧭 答复 ${asker}：\n\n${answerRaw.slice(0, 4000)}`, runId);
-        this.leadLog(p, `${key} 判定为不适合直通，转回完整流程`);
-        return this.escalate(cur, `负责人看过 ${asker} 的问题后判定它不是小改动`, runId);
-      }
-    }
     const answer = answerRaw || `负责人没能给出答复（${(r as { error?: string }).error ?? "空回复"}）：按最保守、不阻塞流程的做法自行决定，把假设写进 comment_issue，然后继续。`;
     this.addComment(i.id, L.agent, "lead", `🧭 答复 ${asker}：\n\n${answer.slice(0, 4000)}`, runId);
     this.leadLog(p, `答复 ${key} 的 ${asker}：${answer.replace(/\s+/g, " ").slice(0, 80)}`);
     return answer;
-  }
-  /**
-   * 规则改了之后，回头处理之前被「本机验不了」卡住的单：最近一次合并前检查只差本机验不了的标准
-   * （tester 跑过、至少一条通过、没发现缺陷），按现在的规则改判为通过，直接进入评审接着走，不再重跑验收。
-   * 返回处理了哪些单
-   */
-  async rejudgeUnverified(): Promise<string[]> {
-    const done: string[] = [];
-    for (const i of this.issues().filter((x) => (x.status === "todo" || x.status === "in_progress") && !this.activeRun(x.id) && !x.lifecycleDone)) {
-      const rec = i.phases.findLast((r) => r.phase === "test" && r.qaRun);
-      // 这次测试之后没有再交付过新代码、也没有再测过（可以跨轮：新一轮只走了需求理解 / 计划、执行一直没完成也算）
-      if (!rec) continue;
-      const after = i.phases.slice(i.phases.lastIndexOf(rec) + 1);
-      if (after.some((r) => (r.phase === "do" && r.result === "pass") || r.phase === "test" || r.phase === "review")) continue;
-      const note = this.qa?.rejudge?.(rec.qaRun!);
-      if (!note) continue;
-      const cur = this.getIssue(i.id)!;
-      const r2 = cur.phases.findLast((r) => r.phase === "test" && r.qaRun === rec.qaRun)!;
-      r2.result = "pass"; r2.endedAt ??= now(); r2.note = `${note}（按现在的规则重判）`;
-      // 测试之后因为「没验完」退回执行留下的记录作废
-      for (const r of cur.phases.filter((r) => r.phase === "do" && cur.phases.indexOf(r) > cur.phases.indexOf(r2) && r.result !== "pass")) { r.result = "cancelled"; r.endedAt ??= now(); }
-      cur.status = "in_progress";
-      cur.stuck = null; cur.waitingSlot = false; cur.resumeFrom = null; cur.testRetries = 0;
-      this.enterPhase(cur, "review");
-      if (cur.pr) cur.pr.checks = "passing";
-      this.save(cur);
-      this.addComment(cur.id, "system", "system", `✓ 按现在的规则重判 ${rec.qaRun}：${note}。本机验不了的标准不拦验收，直接进入「评审」`);
-      await this.startRun(this.getIssue(cur.id)!, "规则重判", { resume: true });
-      done.push(this.key(cur));
-    }
-    this.emit("issue");
-    return done;
   }
   /** 等你处理的工作项，等得最久的在前 */
   waiting() {
@@ -1864,7 +1682,11 @@ export class Work {
     return !!L && L.acceptance === "lead" && i.status === "in_review" && i.pr?.state === "merged" && !i.blocked && !i.leadAccepted
       && i.pr.checks !== "failing" && i.pr.ci?.state !== "failing"
       // 本地交付：合并后的页面验收通过了才算（没有 CI 可看，页面验收就是合并后的门禁）
-      && (!i.pr.local || this.lastPageQa(i) === "passed");
+      && (!i.pr.local || this.pageQaSkipped(i) || this.lastPageQa(i) === "passed");
+  }
+  /** 不涉及界面的单：没有合并后的页面验收（验证命令和独立评审已经把过关） */
+  private pageQaSkipped(i: Issue): boolean {
+    return i.assignee !== "frontend-dev" && pickDevRole(this.store, i) !== "frontend-dev";
   }
   /** 最近一次合并后页面验收的结果 */
   private lastPageQa(i: Issue): string | null {
@@ -1919,7 +1741,7 @@ export class Work {
         if (r.result !== "fail" || !r.endedAt || r.endedAt < since || (r.phase !== "test" && r.phase !== "review")) continue;
         if (r.note === "验收前的本地验证未通过") continue; // 由下面的留言计入，留言里有失败输出
         const tf = r.qaRun ? this.qa?.failureReport?.(r.qaRun) : "";
-        out.push({ key, kind: r.phase === "test" ? "测试未通过" : "评审未通过", agent: agentAt(r.endedAt), model: modelAt(r.endedAt), at: r.endedAt, reason: (tf || r.note).slice(0, 1500) });
+        out.push({ key, kind: r.phase === "test" ? "检查未通过" : "评审未通过", agent: agentAt(r.endedAt), model: modelAt(r.endedAt), at: r.endedAt, reason: (tf || r.note).slice(0, 1500) });
       }
       for (const c of this.comments(i.id)) {
         if (c.createdAt < since) continue;
@@ -2177,7 +1999,7 @@ export class Work {
     return this.view(this.getIssue(i.id)!);
   }
 
-  async update(ref: string | number, patch: { title?: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; dependsOn?: (string | number)[]; reason?: string; express?: boolean }, actor = ME) {
+  async update(ref: string | number, patch: { title?: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; dependsOn?: (string | number)[]; reason?: string }, actor = ME) {
     const i = this.find(ref);
     const before = { ...i };
     if (actor !== ME && patch.status === "canceled") this.checkAgentCancel(i, actor, patch.reason);
@@ -2190,7 +2012,6 @@ export class Work {
     if (patch.labels !== undefined) i.labels = patch.labels;
     if (patch.parent !== undefined) i.parentId = patch.parent ? this.find(patch.parent).id : null;
     // 手动切直通 / 完整：当作已分诊，负责人不再判；已经在做的单下一次运行才按新流程走
-    if (patch.express !== undefined && actor === ME) { i.express = patch.express; i.triaged = true; }
     const depsBefore = (before.dependsOn ?? []).join(",");
     if (patch.dependsOn !== undefined) i.dependsOn = this.resolveDeps(i, patch.dependsOn);
     const ch: string[] = [];
@@ -2198,7 +2019,6 @@ export class Work {
     if (i.status !== before.status) ch.push(`状态 ${STATUS_LABEL[before.status]} → ${STATUS_LABEL[i.status]}`);
     if (i.assignee !== before.assignee) ch.push(`负责人 ${before.assignee ?? "无"} → ${i.assignee ?? "无"}`);
     if (i.priority !== before.priority) ch.push(`优先级 ${PRIORITY_LABEL[before.priority]} → ${PRIORITY_LABEL[i.priority]}`);
-    if (!!i.express !== !!before.express) ch.push(i.express ? "流程 → 直通（只走执行 + 合并前检查）" : "流程 → 完整（需求理解 → 计划 → 执行 → 测试 → 评审）");
     if (i.status === "done" && before.status !== "done" && i.pr?.state === "open") await this.merge(i, actor).catch((e) => ch.push(`合并 PR 失败：${e.message}`));
     this.save(i);
     // 状态或优先级变了就同步到远端；没变时不发请求
@@ -2603,25 +2423,25 @@ export class Work {
       }
       return null;
     }
-    // 分诊要调模型（几十秒），放在所有提前返回之后：等依赖、等名额、预算熔断的单根本跑不起来，不值得花这一次。
-    // 判完必须重新读一份——这段时间里别的流程（交回开发、提测打回…）可能改了它，下面的 save 会把那些改动盖掉
-    if (!opts.resume && this.needsTriage(i)) {
-      await this.triage(i).catch(() => {});
-      i = this.getIssue(i.id) ?? i;
-    }
     i.budgetHold = false;
     i.stuck = null;
     // 上次因基础设施原因中断：从中断的阶段继续，不新开一轮（轮次只留给「评审不通过、重来」）
     let resume = !!opts.resume;
     if (!resume && i.resumeFrom && i.cycle > 0) {
-      this.enterPhase(i, i.resumeFrom);
+      this.enterPhase(i, resumePoint(i.resumeFrom));
       resume = true;
     }
     i.resumeFrom = null;
     if (!resume || !i.phase) {
       i.cycle = (i.cycle ?? 0) + 1;
       i.lifecycleDone = false;
-      this.enterPhase(i, i.express ? "do" : "understand");
+      this.enterPhase(i, "do");
+    }
+    // 旧流程留下的阶段（需求理解 / 计划 / 评审）：单会话流程里都在会话内完成，接着做就是「执行」
+    else if (i.phase && i.phase !== "do" && i.phase !== "test") {
+      const old = i.phases.findLast((r) => r.result === "active");
+      if (old) { old.result = "cancelled"; old.endedAt = now(); old.note = old.note || "改为单会话流程"; }
+      this.enterPhase(i, "do");
     }
     i.status = "in_progress";
     this.save(i);
@@ -2694,7 +2514,7 @@ export class Work {
       `${this.key(i)} 开始第 ${i.cycle} 轮。上一轮（第 ${prevCycle} 轮）没有通过${fail ? `，卡在「${PHASE_LABEL[fail.phase]}」：${fail.note}` : "。"}`,
       tf ? `\n上一轮最后一次验收的完整记录：\n${tf.report.slice(0, 6000)}` : "",
       notes.length ? `\n这期间的意见：\n${notes.map((c) => `[${c.author}] ${c.body.slice(0, 1500)}`).join("\n\n")}` : "",
-      "\n先用两三句话说明：上一轮错在哪、这一轮打算怎么改（不要重复上一轮已经证明不行的做法）。然后从「需求理解」开始重新走生命周期，每个阶段完成后照常调用 report_phase。工作目录里上一轮的改动都还在，按需要保留或修改。",
+      "\n先用两三句话说明：上一轮错在哪、这一轮打算怎么改（不要重复上一轮已经证明不行的做法）。然后按「单会话交付流程」重新走一遍，做完调用 report_phase(phase=\"do\")。工作目录里上一轮的改动都还在，按需要保留或修改。",
     ].filter(Boolean).join("\n");
   }
   private continueInput(i: Issue): string {
@@ -2704,8 +2524,8 @@ export class Work {
     ].join("\n");
     return [
       `（运行被中断了——网络异常或服务重启，不是你的问题。上面是你之前的完整过程，工作目录里的改动都还在。）`,
-      `请接着做 ${this.key(i)} 的「${PHASE_LABEL[i.phase ?? "understand"]}」阶段：先看一眼工作目录现状确认做到哪了，然后从中断的地方继续，不要重做已经完成的步骤。`,
-      "阶段完成后照常调用 report_phase 汇报。",
+      `请接着做 ${this.key(i)}：先看一眼工作目录现状确认做到哪了，然后从中断的地方继续，不要重做已经完成的步骤。`,
+      "全部做完后照常调用 report_phase(phase=\"do\") 汇报。",
       // 正在返工：把最近一次测试失败的完整记录再给一遍（之前可能只拿到了一句总结）
       ...(i.phase === "do" ? (() => { const f = this.testFailures(i).filter((x) => x.cycle === i.cycle).at(-1); return f ? ["", "这次返工要解决的测试失败（完整记录）：", f.report] : []; })() : []),
     ].join("\n");
@@ -2776,8 +2596,7 @@ export class Work {
   /** 测试 / 评审未通过、CI 修复、资深评审退回，合计返工了几次 */
   private reworks(i: Issue) {
     const tests = i.phases.filter((r) => r.result === "fail" && (r.phase === "test" || r.phase === "review")).length;
-    const visual = i.visualFixes ?? 0;
-    return { tests, ci: i.ciFixes ?? 0, senior: i.seniorReviews ?? 0, visual, total: tests + (i.ciFixes ?? 0) + (i.seniorReviews ?? 0) + visual };
+    return { tests, ci: i.ciFixes ?? 0, senior: i.seniorReviews ?? 0, total: tests + (i.ciFixes ?? 0) + (i.seniorReviews ?? 0) };
   }
   /** 还能不能升级（没升级过，且设置里有可用的升级模型） */
   canBoost(i: Issue) { return !i.boost && !!this.boostTarget(i.assignee); }
@@ -2795,7 +2614,7 @@ export class Work {
     if (!this.canBoost(i)) return;
     const r = this.reworks(i), need = Math.max(1, this.settings.get().escalation.reworks || 2);
     if (r.total >= need) {
-      const parts = [r.tests ? `测试 / 评审未通过 ${r.tests} 次` : "", r.ci ? `CI 修复 ${r.ci} 次` : "", r.senior ? `资深评审退回 ${r.senior} 次` : "", r.visual ? `视觉评审退回 ${r.visual} 次` : ""].filter(Boolean);
+      const parts = [r.tests ? `检查未通过 ${r.tests} 次` : "", r.ci ? `CI 修复 ${r.ci} 次` : "", r.senior ? `资深评审退回 ${r.senior} 次` : ""].filter(Boolean);
       this.boost(i, `已经返工 ${r.total} 次（${parts.join("、")}）`);
     } else if (this.failStreak(i) >= 2) this.boost(i, `连续 ${this.failStreak(i)} 次运行没有跑完`);
   }
@@ -2846,12 +2665,15 @@ export class Work {
     const owed = (i.followUps ?? []).filter((f) => !f.done);
     if (owed.length) parts.push(`## 别的工作项在等你的数据\n下面这些验收标准要用这张单取回的数据 / 环境才能验证。这张单拿到数据后，在执行阶段里顺带用它重跑这几条，把结论（通过 / 仍然出现，附证据）用 comment_issue 写到对应的工作项上：\n${owed.map((f) => { const s = this.getIssue(f.fromId); return `- ${s ? this.key(s) : "?"}「${f.title}」：${f.note.slice(0, 600)}`; }).join("\n")}`);
     const fails = this.testFailures(i);
-    if (fails.length) parts.push(`## 之前测试未通过的记录（返工时务必逐条对照，不要重复之前的改法）\n${fails.map((x) => `第 ${x.cycle} 轮：\n${x.report}`).join("\n\n").slice(0, 12000)}`);
+    if (fails.length) parts.push(`## 之前检查未通过的记录（返工时务必逐条对照，不要重复之前的改法）\n${fails.map((x) => `第 ${x.cycle} 轮：\n${x.report}`).join("\n\n").slice(0, 12000)}`);
     // 受保护路径的改动要人放行：让智能体知道边界，别把格式化、顺手重构带进这些文件，整张单因此卡在人这里
     const G = this.settings.guard();
     if (G.protectedPaths.length) parts.push(`## 受保护路径
 ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认后才能合并。只有需求确实需要时才改这些文件；不要对它们跑格式化、调整缩进或换行、做与需求无关的整理。确实需要改时，在汇报里说明改了什么、为什么。`);
-    parts.push(i.express ? EXPRESS_GUIDE : LIFECYCLE_GUIDE);
+    // 五个步骤写在技能里（界面上可以改）；被删了就用内置的那份
+    const flow = this.settings.skill(FLOW_SKILL) ?? DEFAULT_SKILLS.find((x) => x.id === FLOW_SKILL);
+    if (flow) parts.push(flow.instructions);
+    parts.push(SINGLE_GUIDE);
     return parts.join("\n\n");
   }
 
@@ -2928,25 +2750,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         if (res.deferredTo?.length) this.linkFollowUps(cur.id, t.qaRun!, res.deferredTo);
         // 本地交付合并前只做代码层验收（没有截图），合并后还有页面验收：到那时一起回填一条，不发两次
         if (deliveryOf(this.proj(cur.projectId)!).mode !== "local") void this.postTestReport(issueId, [{ id: t.qaRun!, label: "测试验收" }]);
-        // 前端工作项：功能验收过了，再让视觉评审看一眼成品（截图）；要改就带着具体改法回到执行阶段
-        const fix = await this.runtime.waiting(task.id, () => this.visualReview(cur.id, t.qaRun!, task.id).catch(() => null));
-        const c2 = this.getIssue(issueId)!;
-        if (fix) {
-          this.enterPhase(c2, "do");
-          this.save(c2);
-          this.emit("phase", { key, result: "fail", phase: "test" });
-          return `功能验收通过（${res.note}），但视觉评审要求修改（第 ${c2.visualFixes} 次）。下面是评审意见，逐条改掉；截图是本地文件，可以直接打开看。只改意见里提到的界面问题，不要动功能逻辑。\n\n${fix}\n\n改完自己截图对照确认，再调用 report_phase(phase="do")，Hub 会重新验收。`;
-        }
-        // 直通：合并前检查过了就算走完，不再走评审
-        if (c2.express) {
-          c2.phase = null;
-          c2.lifecycleDone = true;
-          this.save(c2);
-          this.emit("issue");
-          return `${prMsg}合并前检查通过：${res.note}。\n这张单走的是直通模式，不走评审。请输出最终交付内容（说明改了什么、怎么验证的），它会作为评论写回工作项，然后结束。`;
-        }
-        this.enterPhase(c2, "review"); this.save(c2); this.emit("issue");
-        return `${prMsg}测试通过：${res.note}。\n已进入「评审」阶段。${PHASE_HINT.review}`;
+        return this.finishChecks(this.getIssue(issueId)!, `${prMsg}检查通过：${res.note}。`);
       }
       // 没发现缺陷、只是有几条没验完：补验一次（最多两次），不算返工——没东西可改，重跑一轮开发是白花钱
       if (res.onlyUnverified && (cur.testRetries ?? 0) < 2) {
@@ -2968,30 +2772,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       for (const ti of failedTitles) cur.criterionFails[ti] = (cur.criterionFails[ti] ?? 0) + 1;
       const worst = failedTitles.map((ti) => [ti, cur.criterionFails![ti]] as const).sort((a, b) => b[1] - a[1])[0];
       this.save(cur);
-      // 同一条第 3 次打回：开发在逐个补洞、或者这条在现有设计下做不到——交给架构师复核（不算一次返工、不开新一轮）
-      let design: { pick: string; text: string } | null = null;
-      if (worst && worst[1] >= 3) design = await this.runtime.waiting(task.id, () => this.designReview(this.getIssue(issueId)!, worst[0], t.qaRun!, worst[1]).catch(() => null));
-      if (design) {
-        const c3 = this.getIssue(issueId)!;
-        const tr = c3.phases.findLast((r) => r.phase === "test" && r.qaRun === t.qaRun);
-        if (tr) tr.note = `${tr.note}；同一条第 ${worst![1]} 次打回，架构师复核：${design.pick}`;
-        this.enterPhase(c3, "do");
-        this.save(c3);
-        this.emit("phase", { key, result: "fail", phase: "test" });
-        return [
-          `「${worst![0]}」已经被测试用不同的反例打回 ${worst![1]} 次。架构师做了设计复核，结论是「${design.pick}」：`,
-          design.text,
-          design.pick === "改法" ? "按架构师给的改法从设计上改，不要再只修这一次的复现。写一个覆盖这一类输入的测试（参数化 / 性质测试：枚举各种组合，断言不变量始终成立），在本地跑过再汇报。"
-            : "验收标准已按复核结论更新（见工作项描述），按新的标准完成并在本地确认后再汇报。",
-          `本次验收记录：\n${(this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note).slice(0, 5000)}`,
-          `做完后调用 report_phase(phase="do")。`,
-        ].join("\n\n");
-      }
       const fixes = cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "test" && r.result === "fail").length;
-      // 直通的单连着两次检查没过：当初判定它简单多半是判错了，转回完整流程重新理解需求
-      if (cur.express && fixes >= 2) {
-        return `${this.escalate(cur, `合并前检查连续 ${fixes} 次没通过`, task.id)}\n\n最近一次的失败记录：\n${(this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note).slice(0, 5000)}`;
-      }
       if (fixes < MAX_FIXES) {
         const report = this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note;
         const earlier = this.testFailures(cur).filter((x) => x.run !== t.qaRun);
@@ -3004,7 +2785,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
           "4. 如果你判断这条在现有设计下做不到（比如缺价混在同一个桶里时两种聚合在数学上就对不上），用 comment_issue 写明理由和建议的标准写法，再照常汇报——下次再被打回会交给架构师裁定。",
         ].join("\n") : "";
         // 活动里只留结论（完整报告、复现步骤和截图在「验收」板块的这次验收里，不往这边抄一遍）
-        this.addComment(cur.id, "system", "system", `✕ 测试未通过，回到「执行」修复（本轮第 ${fixes} 次返工）：${res.note}\n完整记录与截图见「验收」板块的 ${t.qaRun}`, task.id);
+        this.addComment(cur.id, "system", "system", `✕ 检查未通过，交回执行修复（本轮第 ${fixes} 次返工）：${res.note}\n完整记录与截图见「验收」板块的 ${t.qaRun}`, task.id);
         this.enterPhase(cur, "do");
         this.save(cur);
         this.emit("phase", { key, result: "fail", phase: "test" });
@@ -3023,20 +2804,16 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   private async reportPhase(task: Task, input: { phase: Phase; result: "pass" | "fail"; note: string }, signal: AbortSignal): Promise<string> {
     const i = this.getIssue(task.issueId!);
     if (!i) throw new WorkError("工作项不存在");
+    // 单会话流程：需求理解、计划、评审都在会话里自己完成，Hub 只接「执行完成」这一次汇报
+    if (input.phase !== "do" && input.phase !== "test") return `这个流程里「${PHASE_LABEL[input.phase] ?? input.phase}」在你自己的会话里完成，不用向 Hub 汇报。按「单会话交付流程」把五个步骤都做完，最后调用一次 report_phase(phase="do")。`;
     let rec = i.phases.findLast((r) => r.result === "active");
-    // 阶段记录丢了（运行在两个阶段的交界处被打断：测试已过、评审还没建起来）：智能体汇报的正好是
-    // 本轮上一个已完成阶段的下一步，就补上这条记录再登记。拒绝的话结论丢失、单子会被当成没走完、平白多开一轮。
-    // 测试阶段由 Hub 跑，不能这样补
-    if (!rec && i.status === "in_progress" && input.phase !== "test") {
-      const last = i.phases.findLast((r) => r.cycle === i.cycle && r.result === "pass");
-      const next = last ? PHASES[PHASES.indexOf(last.phase) + 1] : "understand";
-      if (next === input.phase || i.resumeFrom === input.phase) {
-        this.enterPhase(i, input.phase);
-        i.resumeFrom = null;
-        this.save(i);
-        this.addComment(i.id, "system", "system", `⟳ 「${PHASE_LABEL[input.phase]}」阶段的记录在运行被打断时丢了，按这次汇报补上`, task.id);
-        rec = i.phases.at(-1)!;
-      }
+    // 执行记录丢了（运行在交界处被打断）：补上再登记，拒绝的话结论丢失、单子会被当成没走完
+    if (!rec && i.status === "in_progress" && input.phase === "do") {
+      this.enterPhase(i, "do");
+      i.resumeFrom = null;
+      this.save(i);
+      this.addComment(i.id, "system", "system", "⟳ 「执行」的记录在运行被打断时丢了，按这次汇报补上", task.id);
+      rec = i.phases.at(-1)!;
     }
     if (!rec || !i.phase) throw new WorkError("当前没有进行中的阶段");
     // 上次运行在等验收时结束、验收还在跑或刚跑完：这次汇报执行完成，接上那次验收的结果，不重新排队
@@ -3066,37 +2843,9 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     }
     if (input.phase !== rec.phase && rec.phase === "test") throw new WorkError(`测试由 Hub 执行，你不需要也不能汇报它。验收结果会作为你上一次 report_phase(phase="do") 的返回值给你；如果那次调用已经超时或被取消，再调用一次 report_phase(phase="do")（单独调用、超时设 1 小时），Hub 会接上正在进行的验收。不要自己测，也不要汇报评审`);
     if (input.phase !== rec.phase) throw new WorkError(`当前阶段是「${PHASE_LABEL[rec.phase]}」，请先完成它再汇报（phase="${rec.phase}"）`);
-    if (input.result === "fail" && rec.phase !== "review") throw new WorkError("只有评审阶段可以报告不通过；其他阶段请完成后再汇报");
+    if (input.result === "fail") throw new WorkError("做完再汇报：result 填 pass。自查发现问题就先改掉、重新验证，再汇报");
     const key = this.key(i);
 
-    // 需求门禁
-    if (rec.phase === "understand" && i.cycle === 1 && !i.reqConfirmed && !i.labels.includes("hotfix")) {
-      const q = assessRequirement(i);
-      if (q.score < 60) {
-        rec.result = "blocked";
-        rec.note = `需求评分 ${q.score}，缺少：${q.dims.filter((d) => !d.ok).map((d) => d.name).join("、")}`;
-        i.blocked = q.questions;
-        this.save(i);
-        this.addComment(i.id, task.agent, "agent", `⏸ 需求还不够具体（${q.score} 分），先确认几个问题：\n${q.questions.map((x, n) => `${n + 1}. ${x}`).join("\n")}`, task.id);
-        this.emit("issue");
-        // 先交给项目负责人：它能定的直接定，拿不准的才问人
-        void this.leadConfirm(i.id, q.questions, task.agent);
-        const answer = await this.runtime.waiting(task.id, () => new Promise<string>((resolve, reject) => {
-          this.confirmWaiters.set(i.id, resolve);
-          signal.addEventListener("abort", () => { this.confirmWaiters.delete(i.id); reject(new Error("已取消")); }, { once: true });
-        }));
-        return `需求已由人确认，补充信息：\n${answer}\n\n已进入「计划」阶段。${PHASE_HINT.plan}`;
-      }
-    }
-    // 需求里没写验收标准：把智能体在需求理解阶段列出的标准写回描述，后面的测试 / 页面验收按它逐条验，
-    // 不然 tester 只能拿三条通用标准去验，等于没对着需求验
-    if (rec.phase === "understand" && assessRequirement(i).aiCriteria) {
-      const picked = pickCriteria(input.note);
-      if (picked.length >= 2) {
-        i.description = `${i.description.trim()}\n\n## 验收标准\n（需求里没有写明，由 ${task.agent} 在需求理解阶段整理，可直接修改）\n${picked.map((c) => `- ${c}`).join("\n")}`.trim();
-        this.addComment(i.id, "system", "system", `需求里没有验收标准，已把 ${task.agent} 整理的 ${picked.length} 条写入描述，测试与验收按这些逐条进行（可在描述里修改）`);
-      }
-    }
     rec.result = input.result;
     rec.endedAt = now();
     rec.note = input.note.slice(0, 500);
@@ -3143,7 +2892,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       i.retest = false;
       this.save(i);
       this.emit("issue");
-      if (!this.qa) { const t = i.phases.at(-1)!; t.result = "pass"; t.endedAt = now(); t.note = "未配置测试队列，跳过"; this.enterPhase(i, "review"); this.save(i); return `${prMsg ?? ""}测试队列未启用，直接进入「评审」。${PHASE_HINT.review}`; }
+      if (!this.qa && !deliveryOf(this.proj(i.projectId)!).testCmd?.trim()) { const t = i.phases.at(-1)!; t.result = "pass"; t.endedAt = now(); t.note = "没有验证命令也没有测试队列，跳过检查"; return this.finishChecks(i, `${prMsg ?? ""}项目没有验证命令，跳过检查。`); }
       const t = i.phases.at(-1)!;
       // 先跑不花钱的本地验证：过不了就不必让 tester 用模型从头验一遍，直接带着输出退回执行
       const pre = await this.runtime.waiting(task.id, () => this.precheck(i));
@@ -3163,6 +2912,15 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
           `先在工作目录里自己跑一遍这条命令，确认全部通过后再调用 report_phase(phase="do")。`,
         ].join("\n\n");
       }
+      // 单会话流程：验证命令过了就算检查通过，不再起一个模型从头验一遍（没配验证命令的项目仍走模型验收）
+      if (pre?.ok || !this.qa) {
+        const cur = this.getIssue(i.id)!;
+        const trec = cur.phases.findLast((r) => r.phase === "test" && r.result === "active")!;
+        trec.result = "pass"; trec.endedAt = now(); trec.note = pre ? `验证命令 \`${pre.cmd}\` 通过` : "测试队列未启用，跳过检查";
+        if (cur.pr) cur.pr.checks = "passing";
+        this.emit("phase", { key, result: "pass", phase: "test" });
+        return this.finishChecks(cur, `${prMsg ?? ""}${pre ? `验证命令 \`${pre.cmd}\` 通过。` : ""}`);
+      }
       // 本地交付：测试环境就是本机开发服务，合并前它跑的还是旧代码，所以合并前只做代码层验收，页面验收放到合并之后
       const localDelivery = deliveryOf(this.proj(i.projectId)!).mode === "local";
       t.qaRun = this.qa.enqueue(this.view(i), i.labels.includes("hotfix") ? "hotfix" : "lifecycle", { ...(localDelivery ? { web: false, stage: "check" as const } : {}), others: this.openSiblings(i) });
@@ -3170,22 +2928,15 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       this.emit("issue");
       return this.awaitTest(task, i.id, t.qaRun!, prMsg ?? "", key, signal);
     }
-    if (rec.phase === "review") {
-      if (input.result === "fail") {
-        this.learn(i, "评审未通过", input.note);
-        return this.newRound(i, task, `评审未通过：${input.note}`);
-      }
-      i.phase = null;
-      i.lifecycleDone = true;
-      this.save(i);
-      this.emit("issue");
-      return "生命周期完成。请输出最终交付内容（结论先行，说明做了什么、如何验证），它会作为评论写回工作项。然后结束。";
-    }
-    const next = PHASES[PHASES.indexOf(rec.phase) + 1];
-    this.enterPhase(i, next);
+    return `已记录「${PHASE_LABEL[rec.phase]}」。`;
+  }
+  /** 检查都过了：这张单在 Hub 这边的开发就结束了，接下来是交付（独立评审、合并） */
+  private finishChecks(i: Issue, head: string): string {
+    i.phase = null;
+    i.lifecycleDone = true;
     this.save(i);
     this.emit("issue");
-    return `已记录「${PHASE_LABEL[rec.phase]}」。进入「${PHASE_LABEL[next]}」阶段。${PHASE_HINT[next]}`;
+    return `${head}\n合并前 Hub 还会安排一次独立评审，有必须修改的问题会再交回给你。请输出最终交付内容（改了什么、每条验收标准怎么验证的、做了哪些假设），它会作为评论写回工作项，然后结束。`;
   }
   private newRound(i: Issue, task: Task, why: string): string {
     if (i.cycle >= MAX_CYCLES + (i.extraCycles ?? 0)) {
@@ -3194,12 +2945,12 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       this.runtime.fail(task.id, `已进行 ${MAX_CYCLES} 轮仍未通过（${why}）`);
       return "已达到最大轮次，本次运行结束。";
     }
-    this.addComment(i.id, "system", "system", `✕ ${why}。重新理解需求，开始第 ${i.cycle + 1} 轮`, task.id);
+    this.addComment(i.id, "system", "system", `✕ ${why}。开始第 ${i.cycle + 1} 轮`, task.id);
     i.cycle += 1;
-    this.enterPhase(i, "understand");
+    this.enterPhase(i, "do");
     this.save(i);
-    this.emit("phase", { key: this.key(i), result: "fail", phase: "review" });
-    return `${why}\n开始第 ${i.cycle} 轮：请重新理解需求（结合上面的原因），然后依次推进，先调用 report_phase(phase="understand")。`;
+    this.emit("phase", { key: this.key(i), result: "fail", phase: "test" });
+    return `${why}\n开始第 ${i.cycle} 轮：先用两三句话说明之前的做法错在哪、这一轮打算怎么改，然后按「单会话交付流程」重新走一遍（重新理解需求 → 计划 → 执行 → 测试 → 自查），做完调用 report_phase(phase="do")。`;
   }
 
   /** 执行阶段结束：CLI 底座在工作目录里有改动时提交并创建 PR；演示模式下模拟 PR */
@@ -3385,6 +3136,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     }
     // 资深评审代替人：只因改动大 / 涉及允许的受保护路径被拦时，交给资深评审看整个 PR
     const R = this.settings.guard().reviewer;
+    let seniorDone = false;
     if (gv && R?.agent && i.pr && !/测试未通过|CI /.test(gv)) {
       const waive = { size: R.size, paths: R.paths };
       const rest = await this.guardCheck(i, waive);
@@ -3392,9 +3144,17 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       if (rest && rest !== gv) gv = `${rest}（另：${gv}）`;
       if (!rest) {
         const verdict = await this.seniorReview(i, gv);
+        seniorDone = true;
         if (verdict === "pass") { lines.push(`🔍 ${gv}：已由 ${R.agent} 对整个 PR 做资深评审，结论通过，代替人工放行。`); gv = null; }
         else if (verdict === "returned") { this.save(i); this.emit("lead"); return; }
       }
+    }
+    // 没有评审阶段：合并前由另一个智能体对整个 PR 做一次独立评审（护栏那边刚评审过就不重复）
+    if (!gv && !seniorDone && !hot && !approved && R?.agent && i.pr?.state === "open" && i.pr.ci?.state !== "failing" && this.store.getAgent(R.agent) && R.agent !== i.assignee) {
+      const verdict = await this.seniorReview(i, "单会话流程，合并前做一次独立评审");
+      if (verdict === "pass") lines.push(`🔍 已由 ${R.agent} 对整个 PR 做独立评审，结论通过。`);
+      else if (verdict === "returned") { this.save(i); this.emit("lead"); return; }
+      else if (i.seniorSkipped) gv = "独立评审没有放行";
     }
     // CI 没过多半是代码问题：交回开发智能体看日志修复（最多 2 次），而不是停在人这里
     if (i.pr?.ci?.state === "failing" && await this.fixCiFailure(i, L.agent)) {
@@ -3695,7 +3455,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     this.addComment(i.id, "system", "system", `🔍 ${why}。按设置交给 ${R.agent} 对整个 PR 做资深评审（第 ${(i.seniorReviews ?? 0) + 1} 次），通过后自动合并`);
     this.emit("issue");
     const input = [
-      `请对 ${key}「${i.title}」的 PR #${i.pr.number}（分支 ${i.pr.branch} → ${baseOf(p)}）做一次全面的资深评审。它被安全护栏拦下：${why}。你的结论将代替人工决定是否合并。`,
+      `请对 ${key}「${i.title}」的 PR #${i.pr.number}（分支 ${i.pr.branch} → ${baseOf(p)}）做一次全面的资深评审。${why.startsWith("单会话") ? `这张单走${why}：开发智能体一个会话做完，Hub 的验证命令已通过，你是合并前唯一的独立检查` : `它被安全护栏拦下：${why}`}。你的结论将代替人工决定是否合并。`,
       dir ? `代码在本机目录 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD\` 查看全部改动。` : `用 \`gh pr diff ${i.pr.number} -R ${p.repo?.fullName}\` 查看全部改动。`,
       `需求与验收标准：\n${i.description.slice(0, 4000)}`,
       "重点：是否满足需求、正确性与边界、数据库迁移是否可升级 / 回滚且与主干上已有迁移不冲突、鉴权与数据安全、并发与幂等、是否有与需求无关的改动、测试是否覆盖关键路径。只读代码，不要修改、提交或推送。",
@@ -3729,56 +3489,6 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     i.seniorSkipped = true;
     this.save(i);
     return "skip";
-  }
-
-  /**
-   * 视觉评审：前端工作项的页面验收通过后，把验收截图交给能看图的智能体看成品。
-   * 返回评审意见（需要修改）或 null（通过 / 不适用 / 没给出结论——都不拦）。
-   */
-  private visualReview(issueId: number, qaRun: string, runId: string) { return this.op(issueId, "visual-review", () => this.visualReviewInner(issueId, qaRun, runId)); }
-  private async visualReviewInner(issueId: number, qaRun: string, runId: string): Promise<string | null> {
-    const V = this.settings.get().qa.visual;
-    const i = this.getIssue(issueId);
-    if (!V?.on || !V.agent || !i || !this.store.getAgent(V.agent) || V.agent === i.assignee) return null;
-    if (i.assignee !== "frontend-dev" && pickDevRole(this.store, i) !== "frontend-dev") return null;
-    const shots = (this.qa?.shots?.(qaRun) ?? []).slice(0, 12);
-    if (!shots.length) return null;
-    const max = Math.max(1, V.max || 2);
-    if ((i.visualFixes ?? 0) >= max) {
-      this.addComment(i.id, "system", "system", `🎨 视觉评审已经 ${i.visualFixes} 次要求修改，这次不再拦，继续评审`, runId);
-      return null;
-    }
-    const p = this.proj(i.projectId);
-    const dir = p && this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
-    this.addComment(i.id, "system", "system", `🎨 页面验收通过，交给 ${V.agent} 看成品（${shots.length} 张截图，第 ${(i.visualFixes ?? 0) + 1} 次视觉评审）`, runId);
-    this.emit("issue");
-    const input = [
-      `请对 ${this.key(i)}「${i.title}」做视觉评审：功能验收已经通过，现在只看成品好不好看、像不像一个完成的产品。`,
-      `截图（视口 1440×900，逐张打开看）：\n${shots.map((f) => `- ${this.shotDir ? `${this.shotDir}/${f}` : f}`).join("\n")}`,
-      `这个工作项要做的事：\n${i.description.slice(0, 2500)}`,
-      dir ? `代码在 ${dir}，需要时可以看现有的样式变量和其他页面的写法来判断是否一致。只读，不要修改、提交或推送。` : "",
-      (i.visualFixes ?? 0) > 0 ? "这是修改后的复查：重点看上次提的问题改了没有；已经改好的不要再换个说法提一遍。" : "",
-      "只对截图里看得见的明确问题提要求：层次不清、间距 / 对齐混乱、和现有页面风格不一致、溢出 / 截断 / 重叠、留白失衡、对比度不够、空状态或占位像半成品、文案不通。主观偏好和需求范围之外的重新设计不要提。",
-      "最后一行必须是「结论：通过」或「结论：需要修改」。需要修改时在前面逐条列出：哪张图、哪个位置、问题是什么、改成什么样（尽量给到具体的间距、字号、颜色变量或组件）。最多 8 条，按影响大小排序。",
-    ].filter(Boolean).join("\n\n");
-    const call = (q: string) => this.runtime.callAgent(V.agent, q, { timeoutMs: 20 * 60_000, priority: 1 }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message as string | undefined }));
-    const r = await this.seniorCall(call, input);
-    const text = (r.result ?? "").trim();
-    const last = text.split("\n").filter((l) => l.trim()).at(-1) ?? "";
-    const cur = this.getIssue(issueId)!;
-    if (r.status === "completed" && /结论[:：]\s*通过/.test(last)) {
-      this.addComment(cur.id, V.agent, "lead", `🎨 视觉评审通过\n\n${text.slice(-2000)}`, runId);
-      return null;
-    }
-    if (r.status === "completed" && /结论[:：]\s*需要修改/.test(last)) {
-      cur.visualFixes = (cur.visualFixes ?? 0) + 1;
-      this.save(cur);
-      this.addComment(cur.id, V.agent, "lead", `🎨 视觉评审：需要修改，回到「执行」（第 ${cur.visualFixes} 次）\n\n${text.slice(-6000)}`, runId);
-      this.learn(cur, "视觉评审要求修改", text.slice(-4000));
-      return text.slice(-6000);
-    }
-    this.addComment(cur.id, "system", "system", `🎨 视觉评审没有给出明确结论（${(r as { error?: string }).error ?? "最后一行不是「结论：…」"}），不拦，继续评审`, runId);
-    return null;
   }
 
   /** 调用资深评审；最后一行漏了结论（或中途失败）时带着原文再问一次，只要结论 */
@@ -3938,7 +3648,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
    */
   resumePostMergeQa(): number {
     let n = 0;
-    for (const i of this.issues().filter((x) => x.status === "in_review" && !x.express && x.pr?.local === "local" && x.pr.state === "merged" && !this.leadAccepts(x))) {
+    for (const i of this.issues().filter((x) => x.status === "in_review" && !this.pageQaSkipped(x) && x.pr?.local === "local" && x.pr.state === "merged" && !this.leadAccepts(x))) {
       const last = this.qa?.runsFor(this.hubKey(i)).find((r) => r.trigger === "post-merge");
       if (last?.status !== "cancelled") continue;
       this.addComment(i.id, "system", "system", "服务重启打断了合并后的页面验收，重新排队");
@@ -3957,10 +3667,11 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   postMergeQa(id: number) {
     const i = this.getIssue(id);
     if (!i || !this.qa) return;
-    // 直通：合并前已经做过代码层检查，不再做合并后的页面验收，直接交给人验收
-    if (i.express) {
-      this.addComment(i.id, "system", "system", "直通模式：已合并，跳过合并后的页面验收，等你验收");
+    // 不涉及界面的单：验证命令和独立评审已经把过关，不做页面验收
+    if (this.pageQaSkipped(i)) {
+      this.addComment(i.id, "system", "system", "不涉及界面，跳过合并后的页面验收");
       this.emit("issue");
+      if (this.leadAccepts(i)) setImmediate(() => void this.leadAccept(i, "合并后自动验收").catch(() => {}));
       return;
     }
     const runId = this.qa.enqueue(this.view(i), "post-merge", { web: true, others: this.openSiblings(i) });
@@ -4407,36 +4118,19 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   }
 }
 
-const PHASE_HINT: Record<string, string> = {
-  understand: "复述目标，列出验收标准和不确定的点。",
-  plan: "拆成步骤，标注依赖与检查点。",
-  do: "按计划完成工作；需要改代码时在当前工作目录中修改并保证能运行。",
-  test: "由 Hub 安排测试，不需要你汇报。",
-  review: "对照验收标准逐条自查，全部满足报告 pass，否则报告 fail 并写明原因。",
-};
-/** 直通模式：负责人判定为很小的改动，只走「执行 → 合并前检查」 */
-const EXPRESS_GUIDE = `## 工作方式（直通模式）
-这张单被判定为很小的改动，不走完整生命周期：没有需求理解、计划和评审，你直接改。
-1. 先花一两分钟看清楚要改哪里，然后动手。改完自己在本地确认一遍。
-2. 完成后调用 report_phase(phase="do")，Hub 会跑一次合并前检查，结果作为这次调用的返回告诉你。**这次调用会一直等到检查结束**：单独调用它，不要和别的工具放在一起，超时设 1 小时（如 // @options: {"timeout_ms":3600000}）。
-3. 检查通过就结束，输出最终交付内容；没通过就按返回的失败记录改，改完再调用一次。
-不要调用 report_phase 汇报 understand、plan、review——直通模式下没有这几个阶段。
-动手后发现它其实不小（要改多个模块、要动接口或数据结构、要先确认需求），不要硬做：调用 ask_lead 说明原因，Hub 会把它转回完整流程，从需求理解重新开始。
-全流程没有人参与：需要别人拍板时调用 ask_lead 当场拿答复，不要停下来等人。`;
-
-const LIFECYCLE_GUIDE = `## 工作方式（生命周期）
-按顺序推进：需求理解 → 计划 → 执行 → 测试 → 评审。每个阶段完成后调用 report_phase 汇报结论：
-1. understand：${PHASE_HINT.understand}
-2. plan：${PHASE_HINT.plan}
-3. do：${PHASE_HINT.do} 完成后 Hub 会自动安排测试，并把结果作为 report_phase 的返回告诉你。**这次调用会一直等到验收结束（常常要十几到几十分钟）**：单独调用它，不要和别的工具放在一起；在 codemode / 脚本里调用时把超时设到 1 小时（如 \`// @options: {"timeout_ms":3600000}\`）。中途被超时打断就再调用一次 report_phase(phase="do")，Hub 会接上同一次验收。测试由 Hub 执行，不要自己汇报测试阶段。
-4. review：${PHASE_HINT.review}
-评审通过后，输出最终交付内容作为回复。
-全流程没有人参与：需要别人拍板（能不能放行、选哪种做法、数据从哪来）时调用 ask_lead，项目负责人当场答复；不要结束运行去等人的回复或批准——没有人会回复，运行会被判为没走完。`;
+/** 单会话流程里 Hub 这边固定的约定（步骤本身写在技能 single-session-delivery 里，可以在界面上改） */
+const FLOW_SKILL = "single-session-delivery";
+const SINGLE_GUIDE = `## 和 Hub 的约定（单会话流程）
+- 五个步骤都在这一个会话里由你完成。不要调用 report_phase 汇报 understand、plan、review——Hub 只在你全部做完时接手。
+- 全部确认后调用 report_phase(phase="do")，note 里逐条写明每条验收标准是怎么验证的。Hub 会提交代码并跑项目的验证命令，结果作为这次调用的返回告诉你。**这次调用会一直等到检查结束**：单独调用它，不要和别的工具放在一起，超时设 1 小时（如 // @options: {"timeout_ms":3600000}）。
+- 检查通过就结束，输出最终交付内容（改了什么、怎么验证的、做了哪些假设）；没通过就按返回的失败输出改，改完再调用一次。
+- 不要把实现、测试或评审委托给别的智能体（code-reviewer、security-auditor、tester 等）：合并前 Hub 会安排一次独立评审，重复评审只是多花钱。
+- 没有人看着这次运行：需要别人拍板时调用 ask_lead 当场拿答复，不要停下来等人。`;
 
 /** 智能体最后一句话是在等别人（决定 / 批准 / 确认 / 提供数据 / 回复）：这种停下来不是没干完，是在等人 */
 const WAITING_FOR_SOMEONE = /(请|需要|等待?|待)[^。\n]{0,24}(负责人|人|你|需求方|管理员|授权|谁)?[^。\n]{0,12}(决定|拍板|批准|确认|回复|答复|回填|提供|指定|授权)|谁能提供|收到[^。\n]{0,20}(批准|决定|证据|数据|答复)前|(仍|尚|还)(无|没有)[^。\n]{0,8}(答复|回复|决定|批准)|决策请求/;
 /** 中断后从哪个阶段继续：测试阶段由「执行」完成时的汇报触发，所以回到执行（代码已在，确认后重新汇报即可） */
-const resumePoint = (p: Phase): Phase => (p === "test" ? "do" : p);
+const resumePoint = (_p: Phase): Phase => "do";
 /** 读 CI 失败的原因，给人看的说法 */
 function ciReadError(e: unknown): string {
   const m = (e as Error)?.message ?? String(e);

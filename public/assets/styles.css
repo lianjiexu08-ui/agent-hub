@@ -470,7 +470,7 @@ button.hotfix:hover { background: color-mix(in srgb, var(--failed) 8%, var(--pan
 .phase-dots { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
 .feed-row button { padding: 2px 10px; font-size: 12px; }
 /* 运行中心队列 */
-.qboard { display: grid; grid-template-columns: repeat(5, minmax(200px, 1fr)); gap: 12px; overflow-x: auto; padding-bottom: 4px; }
+.qboard { display: grid; grid-template-columns: repeat(3, minmax(220px, 1fr)); gap: 12px; overflow-x: auto; padding-bottom: 4px; }
 .qcol { min-height: 320px; }
 .slot-chip { display: inline-flex; gap: 4px; align-items: baseline; font-size: 12px; font-weight: 400; padding: 1px 8px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); cursor: pointer; white-space: nowrap; }
 .bcol-head > span { white-space: nowrap; }

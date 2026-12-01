@@ -90,7 +90,7 @@ test("验收前在同一提交上通过：合并门禁沿用结果，不再跑�
   assert.match(log(s, v.key), /验收前已在提交 .{7} 上通过，沿用结果/);
 });
 
-test("生命周期里：本地验证不通过就退回执行、不启动验收；修好后照常验收", async () => {
+test("生命周期里：本地验证不通过就退回执行、不启动验收；修好后验证命令通过即算检查通过", async () => {
   const s = setup({ simulate: true });
   const qa = new QA(s.store, s.runtime, s.settings, (id) => s.work.proj(id), true, { stepMs: 2 });
   qa.forceFail = false;
@@ -110,7 +110,7 @@ test("生命周期里：本地验证不通过就退回执行、不启动验收�
   assert.equal(tests[0].note, "验收前的本地验证未通过");
   assert.equal(tests[0].qaRun, undefined, "第一次没有启动验收");
   assert.equal(tests.at(-1)!.result, "pass");
-  assert.equal(queued, 1, "只启动了一次验收");
+  assert.equal(queued, 0, "验证命令把关，不启动模型验收");
   assert.equal(i.cycle, 1, "没有开新一轮");
   for (const t of s.store.listTasks({})) s.runtime.cancel(t.id);
 });

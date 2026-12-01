@@ -99,38 +99,6 @@ test("测试阶段还没排上验收就被重启打断：重发的 report_phase(
   store.docPut("issues", cur.id, cur);
 });
 
-test("测试已过、评审阶段记录还没建起来就被打断：智能体汇报评审结论时补上记录照常登记，不报「没有进行中的阶段」", async () => {
-  const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
-  const settings = new Settings(store);
-  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
-  const p = work.saveProject({ name: "演示", key: "RV" });
-  const v = await work.create({ projectId: p.id, title: "对账窄表", status: "backlog" });
-  const i = work.find(v.key);
-  const t0 = new Date().toISOString();
-  Object.assign(i, { status: "in_progress", assignee: "developer", cycle: 3, phase: null, reqConfirmed: true, phases: [
-    { phase: "understand", cycle: 3, result: "pass", startedAt: t0, endedAt: t0, note: "" },
-    { phase: "plan", cycle: 3, result: "pass", startedAt: t0, endedAt: t0, note: "" },
-    { phase: "do", cycle: 3, result: "pass", startedAt: t0, endedAt: t0, note: "" },
-    { phase: "test", cycle: 3, result: "pass", startedAt: t0, endedAt: t0, note: "合并前检查 4/4 通过" },
-  ] });
-  store.docPut("issues", i.id, i);
-  const task = { id: "t-rv", agent: "developer", issueId: i.id, parentId: null, rootId: "t-rv", source: "issue" } as never;
-  const report = (x: unknown) => (work as unknown as { reportPhase: (t: unknown, x: unknown, s: AbortSignal) => Promise<string> }).reportPhase(task, x, new AbortController().signal);
-  const out = await report({ phase: "review", result: "fail", note: "c1 会丢账" });
-  assert.doesNotMatch(out, /没有进行中的阶段/);
-  const cur = work.find(v.key);
-  const rv = cur.phases.find((r) => r.cycle === 3 && r.phase === "review");
-  assert.equal(rv?.result, "fail", "评审结论登记上了");
-  assert.match(rv!.note, /c1 会丢账/);
-  // 测试阶段由 Hub 跑：不能这样补
-  Object.assign(cur, { phase: null, phases: cur.phases.filter((r) => r.phase !== "review" && r.phase !== "understand" || r.cycle !== 3 || r.phase === "understand").slice(0, 3) });
-  store.docPut("issues", cur.id, cur);
-  await assert.rejects(report({ phase: "test", result: "pass", note: "x" }), /没有进行中的阶段/);
-  const end = work.find(v.key); end.status = "done"; store.docPut("issues", end.id, end);
-});
-
 test("哨兵：智能体在等 Hub 做事（视觉评审、交付收尾）时算作等待，不当成无响应", async () => {
   const store = new Store(":memory:");
   store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
@@ -237,12 +205,12 @@ async function unverifiedRun(answer: string | null) {
   return { ...s, out, cur, done, key: v.key };
 }
 
-test("补验用完仍没验完：交给项目负责人，放行就进评审（不退回开发、不交给人）", async () => {
+test("补验用完仍没验完：交给项目负责人，放行就算检查通过（不退回开发、不交给人）", async () => {
   const r = await unverifiedRun("这条要 run 58 的真实探针，本机拿不到；同型回归 2/2 已覆盖修复逻辑，上线后由定时准入检测复核。\n决定：放行");
   assert.equal(r.asked.length, 1);
   assert.match(r.asked[0], /没有人会接手/);
-  assert.match(r.out, /已进入「评审」阶段/);
-  assert.equal(r.cur.phase, "review");
+  assert.match(r.out, /检查通过/);
+  assert.equal(r.cur.lifecycleDone, true);
   assert.equal(r.cur.phases.find((x) => x.qaRun === "qr_3")!.result, "pass");
   assert.match(r.work.detail(r.key).activity.map((a: { body: string }) => a.body).join("\n"), /没验完的用例：放行/);
   assert.deepEqual(r.enqueued, [], "不再补验");
@@ -259,7 +227,7 @@ test("负责人退回：带着它的要求回到执行", async () => {
 
 test("负责人没给出结论：按没发现缺陷放行，不交给人", async () => {
   const r = await unverifiedRun(null);
-  assert.equal(r.cur.phase, "review");
+  assert.equal(r.cur.lifecycleDone, true);
   assert.match(r.work.detail(r.key).activity.map((a: { body: string }) => a.body).join("\n"), /按没发现缺陷放行/);
   r.done();
 });
@@ -282,7 +250,7 @@ test("验收里依赖别的工作项的标准：挂到那张单上、出现在�
   s.store.docPut("issues", i.id, i);
   const task = { id: "t-fu", agent: "developer", issueId: i.id, parentId: null, rootId: "t-fu", source: "issue" } as never;
   const out = await (s.work as unknown as { awaitTest: (t: unknown, id: number, q: string, m: string, k: string, sig: AbortSignal) => Promise<string> }).awaitTest(task, i.id, "qr_x", "", src.key, new AbortController().signal);
-  assert.match(out, /已进入「评审」阶段/);
+  assert.match(out, /检查通过/);
   const d = s.work.find(dep.key);
   assert.equal(d.followUps?.length, 1);
   assert.match(s.work.detail(dep.key).activity.map((a: { body: string }) => a.body).join("\n"), new RegExp(`${src.key} 有 1 条验收标准要用这张单取回的数据`));
@@ -301,13 +269,13 @@ test("验收里依赖别的工作项的标准：挂到那张单上、出现在�
   for (const k of [src.key, dep.key]) { const x = s.work.find(k); x.status = "done"; s.store.docPut("issues", x.id, x); }
 });
 
-test("负责人最终验收（本地交付）：页面验收通过即验收，Hub 里结束、不等人；Linear 留在 In Review", async () => {
+test("负责人最终验收（本地交付、涉及界面）：页面验收通过即验收，Hub 里结束、不等人；Linear 留在 In Review", async () => {
   const s = leadSetup("决定：放行");
   const p = s.work.saveProject({ name: "演示", key: "LA" });
   s.work.setLead(p.id, { mode: "on_demand", acceptance: "lead" });
   const v = await s.work.create({ projectId: p.id, title: "对账页", status: "backlog" });
   const i = s.work.find(v.key);
-  Object.assign(i, { status: "in_review", lifecycleDone: true, assignee: "developer", linear: { id: "lin-9", identifier: "ENG-9", url: "x", state: "open", syncedAt: new Date().toISOString() },
+  Object.assign(i, { status: "in_review", lifecycleDone: true, assignee: "frontend-dev", linear: { id: "lin-9", identifier: "ENG-9", url: "x", state: "open", syncedAt: new Date().toISOString() },
     pr: { number: 0, branch: "agent/la-1", state: "merged", checks: "passing", tests: null, local: "local" } });
   s.store.docPut("issues", i.id, i);
   let page = "failed";
@@ -363,25 +331,6 @@ test("同一条标准第 2 次被打回：返工提示要求写不变量、从�
   r.done();
 });
 
-test("同一条标准第 3 次被打回：交给架构师复核；缩小标准时改写描述里那一条", async () => {
-  const r = await defectRun(2, "缺价混在同一桶时两种聚合数学上对不上。\n新标准：有价部分两表合计相等；缺价请求单列计数，不计入合计\n决定：缩小标准");
-  assert.equal(r.asked.length, 1);
-  assert.match(r.asked[0], /已经被测试用不同的反例打回 3 次/);
-  assert.match(r.out, /架构师做了设计复核，结论是「缩小标准」/);
-  assert.match(r.cur.description, /有价部分两表合计相等；缺价请求单列计数，不计入合计（architect 设计复核改写/);
-  assert.match(r.cur.description, /权限：无 billing:read 返回 403/, "其他标准不动");
-  assert.equal(r.cur.criterionFails![r.crit], 0, "改写后重新计数");
-  assert.equal(r.cur.phase, "do");
-  r.done();
-});
-
-test("架构师没给出结论：照常返工", async () => {
-  const r = await defectRun(2, null);
-  assert.match(r.out, /测试未通过/);
-  assert.match(r.work.detail(r.key).activity.map((a: { body: string }) => a.body).join("\n"), /设计复核没有给出结论/);
-  r.done();
-});
-
 test("智能体停下来等人拍板：Hub 替它问负责人，答复交回同一个会话接着做；ask_lead 工具当场答复", async () => {
   const s = leadSetup("c6 已转到 OPS-427 单独验收，本机验不了的不拦验收。直接汇报执行完成。");
   const p = s.work.saveProject({ name: "演示", key: "AL" });
@@ -411,35 +360,21 @@ test("智能体停下来等人拍板：Hub 替它问负责人，答复交回同�
   const cur = s.work.find(v.key); cur.status = "done"; s.store.docPut("issues", cur.id, cur);
 });
 
-test("规则重判：最近一次测试只差本机验不了的标准 → 改判通过、直接进评审；之后又交付过新代码的不动", async () => {
-  const s = leadSetup(null);
-  const p = s.work.saveProject({ name: "演示", key: "RJ" });
-  const mk = async (title: string, extra: Record<string, unknown>) => {
-    const v = await s.work.create({ projectId: p.id, title, status: "backlog" });
-    const i = s.work.find(v.key); Object.assign(i, { status: "todo", assignee: "developer", reqConfirmed: true, ...extra }); s.store.docPut("issues", i.id, i); return v.key;
-  };
-  const t0 = new Date().toISOString();
-  const a = await mk("只差本机验不了", { cycle: 4, phases: [
-    { phase: "do", cycle: 4, result: "pass", startedAt: t0, endedAt: t0, note: "" },
-    { phase: "test", cycle: 4, result: "fail", startedAt: t0, endedAt: t0, note: "6/7", qaRun: "qr_a" },
-    { phase: "do", cycle: 4, result: "fail", startedAt: t0, endedAt: t0, note: "" },
-  ] });
-  const b = await mk("之后又交付过", { cycle: 2, phases: [
-    { phase: "test", cycle: 2, result: "fail", startedAt: t0, endedAt: t0, note: "", qaRun: "qr_b" },
-    { phase: "do", cycle: 2, result: "pass", startedAt: t0, endedAt: t0, note: "" },
-  ] });
-  s.work.qa = { rejudge: (id: string) => (id === "qr_a" || id === "qr_b" ? "合并前检查 6/6 通过，1 条本机验不了" : null), runsFor: () => [], run: () => null, enqueue: () => "x", wait: () => new Promise(() => {}) } as never;
-  const starts: string[] = [];
-  const real = s.work.startRun.bind(s.work);
-  s.work.startRun = (async (i: { id: number }, by: string, o: { resume?: boolean }) => { starts.push(`${s.work.list().find((x) => x.id === i.id)!.key}:${o?.resume}`); return null; }) as never;
-  const done = await s.work.rejudgeUnverified();
-  assert.deepEqual(done, [a]);
-  const ca = s.work.find(a);
-  assert.equal(ca.phase, "review");
-  assert.equal(ca.phases.find((r) => r.qaRun === "qr_a")!.result, "pass");
-  assert.equal(ca.phases[2].result, "cancelled", "没验完退回执行的记录作废");
-  assert.deepEqual(starts, [`${a}:true`]);
-  assert.equal(s.work.find(b).phase ?? null, null, "之后又交付过新代码：不动");
-  s.work.startRun = real;
-  for (const k of [a, b]) { const x = s.work.find(k); x.status = "done"; s.store.docPut("issues", x.id, x); }
+
+test("负责人最终验收（本地交付、不涉及界面）：合并后不做页面验收，直接验收", async () => {
+  const s = leadSetup("决定：放行");
+  const p = s.work.saveProject({ name: "演示", key: "LB" });
+  s.work.setLead(p.id, { mode: "on_demand", acceptance: "lead" });
+  const v = await s.work.create({ projectId: p.id, title: "对账接口", status: "backlog" });
+  const i = s.work.find(v.key);
+  Object.assign(i, { status: "in_review", lifecycleDone: true, assignee: "developer", pr: { number: 0, branch: "agent/lb-1", state: "merged", checks: "passing", tests: null, local: "local" } });
+  s.store.docPut("issues", i.id, i);
+  let queued = 0;
+  s.work.qa = { runsFor: () => [], run: () => null, enqueue: () => { queued++; return "qr"; }, wait: () => new Promise(() => {}) } as never;
+  const la = s.work as unknown as { leadAccepts: (i: unknown) => boolean };
+  assert.equal(la.leadAccepts(s.work.find(v.key)), true, "没有页面验收也能验收");
+  s.work.postMergeQa(i.id);
+  assert.equal(queued, 0, "不排页面验收");
+  assert.match(s.work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n"), /不涉及界面，跳过合并后的页面验收/);
+  const cur = s.work.find(v.key); cur.status = "done"; s.store.docPut("issues", cur.id, cur);
 });
