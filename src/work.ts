@@ -67,6 +67,15 @@ export interface Issue {
   /** 项目负责人正在代为确认需求（此时还不需要人处理） */ leadDeciding?: boolean;
   /** 项目负责人已确定的部分需求，人回答剩余问题时合并进去 */ leadDraft?: string | null;
   blocked: string[] | null; reqConfirmed?: boolean; budgetHold?: boolean; lifecycleDone?: boolean;
+  /**
+   * 直通模式：改动很小的单只走「执行 → 合并前检查」，跳过需求理解、计划、评审和合并后的页面验收。
+   * undefined = 还没判定（负责人分诊时定）；判定错了会在执行中自动升级回完整流程（见 escalate）
+   */
+  express?: boolean;
+  /** 已经由负责人分诊过（不管结论是直通还是完整），不再重复花模型调用 */
+  triaged?: boolean;
+  /** 直通升级回完整流程的次数：升级过就不再判定为直通 */
+  escalated?: number;
   /** 同时进行中的工作项已达上限，在等名额 */
   waitingSlot?: boolean;
   /** 合并后的页面验收因「没验完」补验了几次（没发现缺陷时不退回开发） */
@@ -133,7 +142,7 @@ export interface Issue {
 export const modelLabel = (t: { runtime?: string | null; model?: string | null }): string | null =>
   t.runtime == null ? null : t.model ? t.model : t.runtime === "builtin" ? "内置" : `${t.runtime} 默认`;
 export interface Comment { id: number; issueId: number; author: string; kind: "user" | "agent" | "lead" | "system"; body: string; runId: string | null; createdAt: string }
-export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; /** 等人超过多少分钟后交给负责人代为决定（受保护路径、测试 / CI 没过、需求问题除外）；0 = 只等人。缺省 30 */ humanWaitMin?: number; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
+export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean; /** 分诊：判定很小的改动走直通流程（执行 + 合并前检查，跳过需求理解、计划、评审、页面验收） */ express?: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; /** 等人超过多少分钟后交给负责人代为决定（受保护路径、测试 / CI 没过、需求问题除外）；0 = 只等人。缺省 30 */ humanWaitMin?: number; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
 export interface LinearBinding {
   teamId: string; teamKey: string; teamName: string;
   mode: "two_way" | "import" | "push" | "off";
@@ -256,7 +265,7 @@ export function deliveryOf(p: Pick<Project, "repo" | "delivery">): Delivery {
 export function baseOf(p: Pick<Project, "repo" | "delivery"> | undefined): string {
   return (p && deliveryOf(p).baseBranch) || p?.repo?.defaultBranch || "main";
 }
-const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lead", mode, duties: { flow: true, review: true, bugs: true, testing: true }, mergePolicy: "auto", dailyRuns: 20, runsToday: 0, activity: [] });
+const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lead", mode, duties: { flow: true, review: true, bugs: true, testing: true, express: true }, mergePolicy: "auto", dailyRuns: 20, runsToday: 0, activity: [] });
 
 export interface QAPort {
   enqueue(issue: ReturnType<Work["view"]>, trigger: string, opts?: { web?: boolean; others?: string[]; stage?: "check" }): string;
@@ -718,6 +727,77 @@ export class Work {
    * 智能体需要别人拍板时（谁来决定、能不能放行、数据从哪来…）：当场交给项目负责人答复，答复回到同一次运行。
    * 全流程无人：负责人必须给出可执行的决定；它自己也拿不准时选最保守、不阻塞的做法并写明假设。
    */
+  /**
+   * 直通判错了：转回完整流程，从「需求理解」重新开始。不算返工轮次——
+   * 问题出在当初的判定，不是开发做得不对，不该占掉它的三轮机会。
+   */
+  private escalate(i: Issue, why: string, runId: string | null = null): string {
+    i.express = false;
+    i.escalated = (i.escalated ?? 0) + 1;
+    // 还开着的阶段记录先收尾，否则会留下两条 active，单子会被当成「生命周期没走完」
+    for (const r of i.phases) if (r.result === "active") { r.result = "cancelled"; r.endedAt = now(); r.note = r.note || "转回完整流程"; }
+    this.enterPhase(i, "understand");
+    this.save(i);
+    this.addComment(i.id, "system", "system", `↑ 转回完整流程：${why}`, runId);
+    this.emit("issue");
+    return `这张单本来走直通模式（只做执行 + 合并前检查），现在转回完整流程：${why}。\n请从「需求理解」重新开始，按 需求理解 → 计划 → 执行 → 测试 → 评审 的顺序走，每个阶段调用 report_phase 汇报。工作目录里已有的改动都还在，不用推倒重来。`;
+  }
+  /**
+   * 负责人分诊：这张单是不是很小的改动。是就走直通（执行 + 合并前检查），跳过需求理解、计划、评审和页面验收。
+   * 每张单只判一次；负责人关闭、没开这项职责、Hotfix、升级过的都不判。判不出来按完整流程走。
+   */
+  /** 这张单要不要分诊（纯判断，不调模型）：不要时调用方完全不 await，时序和没有这个功能时一样 */
+  private needsTriage(i: Issue): boolean {
+    if (i.triaged || i.express !== undefined || i.labels.includes("hotfix") || (i.escalated ?? 0) > 0) return false;
+    // 只在第一次运行前判：已经走了一半的单不能中途改流程
+    if ((i.cycle ?? 0) > 0 || i.phases.length) return false;
+    const L = this.leadOf(i);
+    // duties.express 缺省为开：这个功能之前建的项目，存库里没有这个键，前端也是按「没写 = 开」显示的
+    return !!this.proj(i.projectId) && !!L && L.duties.express !== false && !!this.store.getAgent(L.agent);
+  }
+  private async triage(i: Issue): Promise<void> {
+    if (!this.needsTriage(i)) return;
+    const p = this.proj(i.projectId)!;
+    const L = this.leadOf(i)!;
+    // 只落分诊自己的字段：调用方（startRun）手里的 i 还有没保存的改动，整份存回去会把它们提前写进库
+    const mark = (patch: Partial<Issue>) => {
+      const cur = this.getIssue(i.id);
+      if (!cur) return;
+      Object.assign(cur, patch);
+      this.save(cur);
+      Object.assign(i, patch);
+    };
+    mark({ triaged: true });
+    const key = this.key(i);
+    const input = [
+      `你是项目「${p.name}」的负责人。${key}「${i.title}」马上要开始做，先判定它走哪条流程。`,
+      `## 需求\n${i.description.slice(0, 3000) || "（无描述）"}`,
+      [
+        "两条流程：",
+        "- 直通：开发直接改，改完跑一次合并前检查就交给人验收。没有需求理解、计划和评审。",
+        "- 完整：需求理解 → 计划 → 执行 → 测试 → 评审，五个阶段都走。",
+        "",
+        "判直通的标准（全部满足才算）：",
+        "1. 要改什么已经写得很清楚，不需要再问人，也不需要先调研；",
+        "2. 预计只动一两个文件、几十行以内，不涉及接口、数据结构、迁移、权限、支付这类改动；",
+        "3. 做错了后果很小、容易看出来（文案、样式、配置、日志、常量、补一条校验等）。",
+        "拿不准就判完整——完整流程只是慢一点，直通判错了要返工。",
+        "最后一行必须是「判定：直通」或「判定：完整」，前面用一句话说明理由。",
+      ].join("\n"),
+    ].join("\n\n");
+    const r = await this.op(i.id, "triage", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 5 * 60_000, priority: 1 })
+      .catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
+    const text = (r.result ?? "").trim();
+    const lines = text.split("\n").filter((l) => l.trim());
+    const said = /判定[:：]\s*(直通|完整)/.exec(lines.at(-1) ?? "")?.[1];
+    mark({ express: said === "直通" });
+    const why = (said ? lines.slice(0, -1) : lines).join(" ").trim().slice(0, 300);
+    if (said) {
+      this.addComment(i.id, L.agent, "lead", `🧭 分诊：走${said}流程。${why}`);
+      this.leadLog(p, `分诊 ${key}「${i.title}」：${said}流程`);
+    }
+    this.emit("issue");
+  }
   async askLead(i: Issue, question: string, asker: string, runId: string | null = null): Promise<string> {
     const p = this.proj(i.projectId);
     const L = this.leadOf(i);
@@ -732,6 +812,7 @@ export class Work {
       question,
       `需求与验收标准：\n${i.description.slice(0, 3000)}`,
       `最近的记录：\n${recent}`,
+      i.express ? "这张单走的是直通模式：只有「执行」和一次合并前检查，没有需求理解、计划和评审。如果从这个问题看它其实不小（要改多个模块、要动接口或数据结构、需求本身还没定），把最后一行写成「决定：转完整流程」，Hub 会让它从需求理解重新开始。" : "",
       [
         "全流程没有人参与，你的答复就是最终决定，它会直接交回给开发接着做。要求：",
         "- 给出明确、可执行的决定，覆盖之前任何让它「等」的指示（例如「没有新样本不要送验」这类）。",
@@ -741,7 +822,16 @@ export class Work {
     ].join("\n\n");
     const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 15 * 60_000, priority: 1 })
       .catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
-    const answer = (r.result ?? "").trim() || `负责人没能给出答复（${(r as { error?: string }).error ?? "空回复"}）：按最保守、不阻塞流程的做法自行决定，把假设写进 comment_issue，然后继续。`;
+    const answerRaw = (r.result ?? "").trim();
+    if (i.express && /决定[:：]\s*转完整流程/.test(answerRaw.split("\n").filter((l) => l.trim()).at(-1) ?? "")) {
+      const cur = this.getIssue(i.id);
+      if (cur) {
+        this.addComment(i.id, L.agent, "lead", `🧭 答复 ${asker}：\n\n${answerRaw.slice(0, 4000)}`, runId);
+        this.leadLog(p, `${key} 判定为不适合直通，转回完整流程`);
+        return this.escalate(cur, `负责人看过 ${asker} 的问题后判定它不是小改动`, runId);
+      }
+    }
+    const answer = answerRaw || `负责人没能给出答复（${(r as { error?: string }).error ?? "空回复"}）：按最保守、不阻塞流程的做法自行决定，把假设写进 comment_issue，然后继续。`;
     this.addComment(i.id, L.agent, "lead", `🧭 答复 ${asker}：\n\n${answer.slice(0, 4000)}`, runId);
     this.leadLog(p, `答复 ${key} 的 ${asker}：${answer.replace(/\s+/g, " ").slice(0, 80)}`);
     return answer;
@@ -1745,7 +1835,7 @@ export class Work {
   }
 
   // ======================= 项目负责人 =======================
-  setLead(id: string, patch: Partial<Lead>) {
+  setLead(id: string, patch: Partial<Omit<Lead, "duties">> & { duties?: Partial<Lead["duties"]> }) {
     const p = this.proj(id)!;
     const before = p.lead.mode;
     const beforeMerge = p.lead.mergePolicy;
@@ -2087,7 +2177,7 @@ export class Work {
     return this.view(this.getIssue(i.id)!);
   }
 
-  async update(ref: string | number, patch: { title?: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; dependsOn?: (string | number)[]; reason?: string }, actor = ME) {
+  async update(ref: string | number, patch: { title?: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; dependsOn?: (string | number)[]; reason?: string; express?: boolean }, actor = ME) {
     const i = this.find(ref);
     const before = { ...i };
     if (actor !== ME && patch.status === "canceled") this.checkAgentCancel(i, actor, patch.reason);
@@ -2099,6 +2189,8 @@ export class Work {
     if (patch.assignee !== undefined) i.assignee = this.checkAssignee(patch.assignee);
     if (patch.labels !== undefined) i.labels = patch.labels;
     if (patch.parent !== undefined) i.parentId = patch.parent ? this.find(patch.parent).id : null;
+    // 手动切直通 / 完整：当作已分诊，负责人不再判；已经在做的单下一次运行才按新流程走
+    if (patch.express !== undefined && actor === ME) { i.express = patch.express; i.triaged = true; }
     const depsBefore = (before.dependsOn ?? []).join(",");
     if (patch.dependsOn !== undefined) i.dependsOn = this.resolveDeps(i, patch.dependsOn);
     const ch: string[] = [];
@@ -2106,6 +2198,7 @@ export class Work {
     if (i.status !== before.status) ch.push(`状态 ${STATUS_LABEL[before.status]} → ${STATUS_LABEL[i.status]}`);
     if (i.assignee !== before.assignee) ch.push(`负责人 ${before.assignee ?? "无"} → ${i.assignee ?? "无"}`);
     if (i.priority !== before.priority) ch.push(`优先级 ${PRIORITY_LABEL[before.priority]} → ${PRIORITY_LABEL[i.priority]}`);
+    if (!!i.express !== !!before.express) ch.push(i.express ? "流程 → 直通（只走执行 + 合并前检查）" : "流程 → 完整（需求理解 → 计划 → 执行 → 测试 → 评审）");
     if (i.status === "done" && before.status !== "done" && i.pr?.state === "open") await this.merge(i, actor).catch((e) => ch.push(`合并 PR 失败：${e.message}`));
     this.save(i);
     // 状态或优先级变了就同步到远端；没变时不发请求
@@ -2159,6 +2252,9 @@ export class Work {
       const leadOff = this.proj(i.projectId)?.lead.mode === "off";
       if (i.blocked && i.leadDeciding) continue; // 项目负责人正在代为确认
       if (i.blocked) out.push({ kind: "confirm", issue: v, text: `需求待确认：${i.blocked.length} 个问题` });
+      // 自动恢复两次仍然卡住、已交给人的：不管状态如何都要人看（负责人正在代为决定时除外）。
+      // 放在「等提测」判断之前——已合并到本地的单卡住了，不能当成在等测试同学
+      else if (i.stuck && v.wait?.code === "stuck" && v.wait.to === "human") out.push({ kind: "stuck", issue: v, text: `卡住了：${i.stuck.reason}` });
       else if (this.waitingCi.has(i.id)) continue; // Hub 在等 CI，结果出来后自动审核、合并或拦下，不需要人操作
       else if (i.status === "in_review" && this.waitsForTesting(i)) continue;
       else if (i.status === "in_review" && this.seniorRunning.has(i.id)) continue;
@@ -2507,6 +2603,12 @@ export class Work {
       }
       return null;
     }
+    // 分诊要调模型（几十秒），放在所有提前返回之后：等依赖、等名额、预算熔断的单根本跑不起来，不值得花这一次。
+    // 判完必须重新读一份——这段时间里别的流程（交回开发、提测打回…）可能改了它，下面的 save 会把那些改动盖掉
+    if (!opts.resume && this.needsTriage(i)) {
+      await this.triage(i).catch(() => {});
+      i = this.getIssue(i.id) ?? i;
+    }
     i.budgetHold = false;
     i.stuck = null;
     // 上次因基础设施原因中断：从中断的阶段继续，不新开一轮（轮次只留给「评审不通过、重来」）
@@ -2519,7 +2621,7 @@ export class Work {
     if (!resume || !i.phase) {
       i.cycle = (i.cycle ?? 0) + 1;
       i.lifecycleDone = false;
-      this.enterPhase(i, "understand");
+      this.enterPhase(i, i.express ? "do" : "understand");
     }
     i.status = "in_progress";
     this.save(i);
@@ -2749,7 +2851,7 @@ export class Work {
     const G = this.settings.guard();
     if (G.protectedPaths.length) parts.push(`## 受保护路径
 ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认后才能合并。只有需求确实需要时才改这些文件；不要对它们跑格式化、调整缩进或换行、做与需求无关的整理。确实需要改时，在汇报里说明改了什么、为什么。`);
-    parts.push(LIFECYCLE_GUIDE);
+    parts.push(i.express ? EXPRESS_GUIDE : LIFECYCLE_GUIDE);
     return parts.join("\n\n");
   }
 
@@ -2835,6 +2937,14 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
           this.emit("phase", { key, result: "fail", phase: "test" });
           return `功能验收通过（${res.note}），但视觉评审要求修改（第 ${c2.visualFixes} 次）。下面是评审意见，逐条改掉；截图是本地文件，可以直接打开看。只改意见里提到的界面问题，不要动功能逻辑。\n\n${fix}\n\n改完自己截图对照确认，再调用 report_phase(phase="do")，Hub 会重新验收。`;
         }
+        // 直通：合并前检查过了就算走完，不再走评审
+        if (c2.express) {
+          c2.phase = null;
+          c2.lifecycleDone = true;
+          this.save(c2);
+          this.emit("issue");
+          return `${prMsg}合并前检查通过：${res.note}。\n这张单走的是直通模式，不走评审。请输出最终交付内容（说明改了什么、怎么验证的），它会作为评论写回工作项，然后结束。`;
+        }
         this.enterPhase(c2, "review"); this.save(c2); this.emit("issue");
         return `${prMsg}测试通过：${res.note}。\n已进入「评审」阶段。${PHASE_HINT.review}`;
       }
@@ -2878,6 +2988,10 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         ].join("\n\n");
       }
       const fixes = cur.phases.filter((r) => r.cycle === cur.cycle && r.phase === "test" && r.result === "fail").length;
+      // 直通的单连着两次检查没过：当初判定它简单多半是判错了，转回完整流程重新理解需求
+      if (cur.express && fixes >= 2) {
+        return `${this.escalate(cur, `合并前检查连续 ${fixes} 次没通过`, task.id)}\n\n最近一次的失败记录：\n${(this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note).slice(0, 5000)}`;
+      }
       if (fixes < MAX_FIXES) {
         const report = this.qa!.failureReport?.(t.qaRun!, this.shotDir) ?? res.note;
         const earlier = this.testFailures(cur).filter((x) => x.run !== t.qaRun);
@@ -3824,7 +3938,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
    */
   resumePostMergeQa(): number {
     let n = 0;
-    for (const i of this.issues().filter((x) => x.status === "in_review" && x.pr?.local === "local" && x.pr.state === "merged" && !this.leadAccepts(x))) {
+    for (const i of this.issues().filter((x) => x.status === "in_review" && !x.express && x.pr?.local === "local" && x.pr.state === "merged" && !this.leadAccepts(x))) {
       const last = this.qa?.runsFor(this.hubKey(i)).find((r) => r.trigger === "post-merge");
       if (last?.status !== "cancelled") continue;
       this.addComment(i.id, "system", "system", "服务重启打断了合并后的页面验收，重新排队");
@@ -3843,6 +3957,12 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   postMergeQa(id: number) {
     const i = this.getIssue(id);
     if (!i || !this.qa) return;
+    // 直通：合并前已经做过代码层检查，不再做合并后的页面验收，直接交给人验收
+    if (i.express) {
+      this.addComment(i.id, "system", "system", "直通模式：已合并，跳过合并后的页面验收，等你验收");
+      this.emit("issue");
+      return;
+    }
     const runId = this.qa.enqueue(this.view(i), "post-merge", { web: true, others: this.openSiblings(i) });
     this.addComment(i.id, "system", "system", "🧪 已排队页面验收：在本机开发服务上逐条操作并截图（多张单时一个一个来）");
     this.emit("issue");
@@ -4294,6 +4414,16 @@ const PHASE_HINT: Record<string, string> = {
   test: "由 Hub 安排测试，不需要你汇报。",
   review: "对照验收标准逐条自查，全部满足报告 pass，否则报告 fail 并写明原因。",
 };
+/** 直通模式：负责人判定为很小的改动，只走「执行 → 合并前检查」 */
+const EXPRESS_GUIDE = `## 工作方式（直通模式）
+这张单被判定为很小的改动，不走完整生命周期：没有需求理解、计划和评审，你直接改。
+1. 先花一两分钟看清楚要改哪里，然后动手。改完自己在本地确认一遍。
+2. 完成后调用 report_phase(phase="do")，Hub 会跑一次合并前检查，结果作为这次调用的返回告诉你。**这次调用会一直等到检查结束**：单独调用它，不要和别的工具放在一起，超时设 1 小时（如 // @options: {"timeout_ms":3600000}）。
+3. 检查通过就结束，输出最终交付内容；没通过就按返回的失败记录改，改完再调用一次。
+不要调用 report_phase 汇报 understand、plan、review——直通模式下没有这几个阶段。
+动手后发现它其实不小（要改多个模块、要动接口或数据结构、要先确认需求），不要硬做：调用 ask_lead 说明原因，Hub 会把它转回完整流程，从需求理解重新开始。
+全流程没有人参与：需要别人拍板时调用 ask_lead 当场拿答复，不要停下来等人。`;
+
 const LIFECYCLE_GUIDE = `## 工作方式（生命周期）
 按顺序推进：需求理解 → 计划 → 执行 → 测试 → 评审。每个阶段完成后调用 report_phase 汇报结论：
 1. understand：${PHASE_HINT.understand}

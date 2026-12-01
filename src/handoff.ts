@@ -151,6 +151,7 @@ export function classify(f: Facts): Wait {
 }
 
 const HUB_OP: Record<string, string> = {
+  triage: "负责人在判定走直通还是完整流程",
   deliver: "交付收尾：审核、护栏检查、合并",
   ci: "等 CI / 本地验证的结果",
   "senior-review": "资深评审正在看整个 PR",

@@ -105,11 +105,13 @@ export class Assistant {
   /** 不依赖模型的进展汇总（晨报、演示模式都用它） */
   summary(): string {
     const all = this.work.list();
+    const att = this.work.attention();
     const lines = this.work.projects().map((p) => {
       const run = all.filter((i) => i.projectId === p.id && i.status === "in_progress");
-      return `【${p.name}】进行中 ${run.length}${run.length ? `（${run.map((i) => `${i.key} ${PHASE_LABEL[i.phase ?? ""] ?? ""}`).join("、")}）` : ""}，待验收 ${p.counts.review}，负责人：${{ off: "关闭", on_demand: "按需", autopilot: "持续迭代" }[p.lead.mode]}`;
+      // 待审核拆开说：等你在 Hub 里验收的，和等测试同学提测的
+      const mine = att.filter((a) => a.issue.projectId === p.id && a.kind === "review").length;
+      return `【${p.name}】进行中 ${run.length}${run.length ? `（${run.map((i) => `${i.key} ${PHASE_LABEL[i.phase ?? ""] ?? ""}`).join("、")}）` : ""}，等你验收 ${mine}${p.counts.review > mine ? `、等提测 ${p.counts.review - mine}` : ""}，负责人：${{ off: "关闭", on_demand: "按需", autopilot: "持续迭代" }[p.lead.mode]}`;
     });
-    const att = this.work.attention();
     return `${lines.join("\n")}\n\n${att.length ? `需要你处理 ${att.length} 件：\n${att.slice(0, 6).map((a) => `· ${a.issue.key} ${a.issue.title}：${a.text}`).join("\n")}` : "目前没有需要你处理的事项。"}`;
   }
   postReport() { this.post(`☀️ 晨报\n${this.summary()}`); }

@@ -219,3 +219,91 @@ test("需求门禁：负责人替需求方全部定下来；拿不准的按保�
   assert.match(d, /按保守做法处理[\s\S]*常见问题要几条/);
 });
 
+test("需要你处理：卡住交给人的单进收件箱，即使已合并到本地、看起来在等提测", async () => {
+  const { work, store } = setup();
+  const p = work.saveProject({ name: "卡住", key: "STK" });
+  const v = await work.create({ projectId: p.id, title: "工作项支持批量导入 CSV", description: GOOD });
+  const id = work.list().find((i) => i.key === v.key)!.id;
+  const doc = store.docGet<any>("issues", id);
+  // 已合并到本地开发分支：等测试同学提测，Hub 不催
+  Object.assign(doc, { status: "in_review", assignee: "developer", pr: { number: 0, local: "local", state: "merged", branch: "agent/stk-1" } });
+  store.docPut("issues", id, doc);
+  (work as any).track(id);
+  assert.ok(!work.attention().some((a) => a.issue.key === v.key), "等提测的不进收件箱");
+  // 巡检自动恢复两次仍然卡住、交给人
+  store.docPut("issues", id, { ...store.docGet<any>("issues", id), stuck: { at: new Date().toISOString(), reason: "显示待审核，但生命周期没有走完" } });
+  (work as any).invalidate?.();
+  (work as any).track(id);
+  const a = work.attention().find((x) => x.issue.key === v.key);
+  assert.equal(a?.kind, "stuck");
+  assert.match(a!.text, /生命周期没有走完/);
+});
+
+test("直通模式：负责人判定简单改动只走执行 + 合并前检查，跳过需求理解、计划、评审", async () => {
+  const { work } = setup();
+  const p = work.saveProject({ name: "直通", key: "EXP" });
+  work.setLead(p.id, { mode: "on_demand", duties: { express: true } });
+  const v = await work.create({ projectId: p.id, title: "把登录页的按钮文案改成「立即登录」", description: "现在写的是「登录」，改成「立即登录」。", assignee: "developer" });
+  await until(() => work.list().find((i) => i.key === v.key)!.status === "in_review");
+  const i = work.list().find((x) => x.key === v.key)!;
+  assert.equal(i.express, true, "被判定为直通");
+  assert.deepEqual(i.phases.map((r) => `${r.phase}:${r.result}`), ["do:pass", "test:pass"], "只走执行和合并前检查");
+  assert.ok(work.detail(v.key).activity.some((c) => /分诊：走直通流程/.test(c.body)));
+});
+
+test("直通模式：描述复杂的单判定为完整流程，五个阶段照走", async () => {
+  const { work } = setup();
+  const p = work.saveProject({ name: "直通2", key: "EXQ" });
+  work.setLead(p.id, { mode: "on_demand", duties: { express: true } });
+  const v = await work.create({ projectId: p.id, title: "工作项支持批量导入 CSV", description: GOOD, assignee: "developer" });
+  await until(() => work.list().find((i) => i.key === v.key)!.status === "in_review");
+  const i = work.list().find((x) => x.key === v.key)!;
+  assert.equal(i.express, false);
+  assert.deepEqual(i.phases.map((r) => r.phase), ["understand", "plan", "do", "test", "review"]);
+});
+
+test("直通模式：合并前检查连着没过就转回完整流程，不占返工轮次", async () => {
+  const { work } = setup({ qaFail: true });
+  const p = work.saveProject({ name: "直通3", key: "EXR" });
+  work.setLead(p.id, { mode: "on_demand", duties: { express: true } });
+  const v = await work.create({ projectId: p.id, title: "改个常量", description: "超时从 30 秒改成 60 秒。", assignee: "developer" });
+  await until(() => {
+    const i = work.list().find((x) => x.key === v.key);
+    return !!i && i.express === false;
+  });
+  const i = work.list().find((x) => x.key === v.key)!;
+  assert.equal(i.cycle, 1, "转回完整流程不算新一轮");
+  assert.equal(i.phases.at(-1)!.phase, "understand", "从需求理解重新开始");
+  assert.ok(work.detail(v.key).activity.some((c) => /转回完整流程/.test(c.body)));
+});
+
+test("直通模式：老项目的负责人职责里没有 express 这个键时，按开启算（不用迁移数据）", async () => {
+  const { work, store } = setup();
+  const p = work.saveProject({ name: "老项目", key: "OLD" });
+  work.setLead(p.id, { mode: "on_demand" });
+  // 模拟这个功能之前存下的项目：duties 里没有 express
+  const doc = store.docGet<any>("projects", p.id);
+  doc.lead.duties = { flow: true, review: true, bugs: true, testing: true };
+  store.docPut("projects", p.id, doc);
+  const v = await work.create({ projectId: p.id, title: "改个常量", description: "超时从 30 秒改成 60 秒。", assignee: "developer" });
+  await until(() => work.list().find((i) => i.key === v.key)!.status === "in_review");
+  assert.equal(work.list().find((i) => i.key === v.key)!.express, true);
+});
+
+test("直通模式：已经开跑的单不再分诊，不会中途改流程", async () => {
+  const { work, store } = setup();
+  const p = work.saveProject({ name: "中途", key: "MID" });
+  work.setLead(p.id, { mode: "on_demand", duties: { express: true } });
+  const v = await work.create({ projectId: p.id, title: "改个常量", description: "超时从 30 秒改成 60 秒。" });
+  const id = work.find(v.key).id;
+  // 走到一半（第 2 轮执行阶段）才被重新拉起：不该再判直通
+  const i = store.docGet<any>("issues", id);
+  Object.assign(i, { status: "todo", assignee: "developer", cycle: 2, resumeFrom: "do", phases: [{ cycle: 1, phase: "do", result: "pass", note: "", startedAt: new Date().toISOString(), endedAt: new Date().toISOString() }] });
+  store.docPut("issues", id, i);
+  await work.startRun(store.docGet<any>("issues", id), "测试");
+  const after = work.list().find((x) => x.key === v.key)!;
+  assert.ok(!after.express, "view 里没有直通标记");
+  assert.equal(store.docGet<any>("issues", id).express, undefined, "没有被判定过");
+  assert.equal(store.docGet<any>("issues", id).triaged, undefined);
+  work.pauseStarts = true;
+});

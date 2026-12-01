@@ -45,7 +45,7 @@ export function simulatedLLM(opts: { delayMs?: [number, number]; reviewFailRate?
       if (tools.has("report_phase")) {
         const text = res ?? (typeof lastUser?.content === "string" ? lastUser.content : "");
         const m = /进入「(需求理解|计划|执行|评审)」|当前阶段是「(需求理解|计划|执行|评审)」|report_phase\(phase="(\w+)"\)|回到「执行」|重新理解需求/.exec(text);
-        if (/生命周期完成/.test(text)) say(`## 交付\n\n- 已按描述与验收标准完成「${/工作项 \S+：(.+)/.exec(firstUser(msgs))?.[1] ?? "本工作项"}」\n- 关键结论与验证方式见各阶段记录\n\n（演示模式：模型回复为脚本生成）`);
+        if (/生命周期完成|直通模式，不走评审/.test(text)) say(`## 交付\n\n- 已按描述与验收标准完成「${/工作项 \S+：(.+)/.exec(firstUser(msgs))?.[1] ?? "本工作项"}」\n- 关键结论与验证方式见各阶段记录\n\n（演示模式：模型回复为脚本生成）`);
         else {
           const map: Record<string, string> = { 需求理解: "understand", 计划: "plan", 执行: "do", 评审: "review" };
           let phase = m?.[1] ? map[m[1]] : m?.[2] ? map[m[2]] : m?.[3] ?? (/回到「执行」/.test(text) ? "do" : "understand");
@@ -60,6 +60,11 @@ export function simulatedLLM(opts: { delayMs?: [number, number]; reviewFailRate?
         const done = msgs.filter((x) => x.role === "assistant").length;
         if (done < ids.length) call("report_case", { case_id: ids[done], status: "passed", note: "按用例执行，结果符合预期" });
         else say("全部用例已执行完毕。");
+      } else if (/最后一行必须是「判定[:：]直通」或「判定[:：]完整」/.test(firstUser(msgs))) {
+        // 负责人分诊：按需求描述的长短粗略判（演示模式没有真模型，规则要可预期）
+        const body = /## 需求\n([\s\S]*?)\n\n两条流程/.exec(firstUser(msgs))?.[1] ?? "";
+        const small = body.length < 80 && !/验收标准|接口|数据库|迁移|权限|支付|重构/.test(body);
+        say(`${small ? "改动很小，描述也写清楚了。" : "涉及的面比较大，需要先理解需求。"}\n判定：${small ? "直通" : "完整"}`);
       } else say(`（演示模式）已完成：${firstUser(msgs).split("\n")[0].slice(0, 60)}`);
 
       return { id: `msg_sim_${seq}`, type: "message", role: "assistant", model: params.model, content, stop_reason: content.some((b) => (b as { type: string }).type === "tool_use") ? "tool_use" : "end_turn", stop_details: null, usage: { input_tokens: 1800 + Math.floor(Math.random() * 1500), output_tokens: 200 + Math.floor(Math.random() * 400) } } as unknown as BetaMessage;
