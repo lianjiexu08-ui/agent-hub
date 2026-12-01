@@ -69,6 +69,9 @@ export interface Facts {
   preparing: boolean;
   /** 所属目标暂停了：不开始新单 */
   goalPaused?: boolean;
+  /** 开工前发现要改的文件正被别的单改着，在排队；filesBlockedBy 是现在还挡着的单 */
+  waitingFiles?: boolean;
+  filesBlockedBy?: string[];
 }
 
 const PHASE: Record<string, string> = { understand: "需求理解", plan: "计划", do: "执行", test: "检查", review: "评审" };
@@ -114,6 +117,9 @@ export function classify(f: Facts): Wait {
     if (f.goalPaused) return none("goal-paused", "所属目标已暂停，继续后自动开始");
     if (f.budgetHold) return { to: "timer", owner: "预算", code: "budget", reason: "预算熔断，等额度重置或调高预算", dueMin: null };
     if (f.waitingRestart) return { to: "timer", owner: "重启", code: "restart", reason: "服务即将重启，重启后自动开始", dueMin: 30, rescue: "start" };
+    if (f.waitingFiles) return f.filesBlockedBy?.length
+      ? { to: "deps", owner: f.filesBlockedBy.join("、"), code: "files", reason: `要改的文件正被 ${f.filesBlockedBy.join("、")} 改着，等它合并`, dueMin: null }
+      : orphan("start", "挡着它的单已经合并，但还没有开始");
     if (f.depsPending.length) return { to: "deps", owner: f.depsPending.join("、"), code: "deps", reason: `等依赖 ${f.depsPending.join("、")} 完成`, dueMin: null };
     if (f.waitingDeps) return orphan("start", "依赖都已满足，但没有开始");
     if (f.quotaUntil) return { to: "timer", owner: "模型额度", code: "quota", reason: "模型额度用完，等恢复后自动继续", dueMin: Math.max(1, Math.ceil((Date.parse(f.quotaUntil) - Date.now()) / 60000) + 3), rescue: "retry" };

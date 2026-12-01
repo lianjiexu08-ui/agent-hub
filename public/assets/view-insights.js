@@ -60,6 +60,7 @@ async function renderInsights() {
 
   const disk = ins.tab === "disk" ? await rpc("work.diskUsage") : null;
   const retros = ins.tab === "retro" ? await rpc("work.retros", curProject()?.id ?? "") : null;
+  const goalStats = ins.tab === "metrics" ? await rpc("work.goals", "", { all: true }).catch(() => []) : null;
   let body;
   if (ins.tab === "metrics") {
     const fin = all.filter((i) => i.phases.length && ["in_review", "done"].includes(i.status));
@@ -79,6 +80,16 @@ async function renderInsights() {
       h("div", { class: "center-block" }, h("div", { class: "bh" }, "单会话 vs 旧流程", h("span", { class: "muted" }, "同一批项目里两种流程交付的单；总耗时从开始执行算到合并（没合并的算到检查通过）。一次通过 = 一轮完成、检查和评审都没打回")),
         table(["流程", "交付", "每张单成本", "平均总耗时", "一次通过率"], flows.map((f) => row([h("b", {}, f.label), f.n, f.n ? usd(f.cost) : "—", f.n ? hm(f.mins) : "—",
           f.n ? h("span", { class: "row", style: "gap:8px" }, bar(f.first / f.n, "var(--completed)"), pct(f.first, f.n)) : "—"])))),
+      // 按目标：一次拆分计划从开始到全部合并花了多少、用了多久、撞车几次（docs/goal-breakdown-design.md 第 2 节的衡量）
+      goalStats?.length ? h("div", { class: "center-block" }, h("div", { class: "bh" }, "按目标", h("span", { class: "muted" }, "总时长从第一张单开始执行算到最后一张合并（没做完的算到现在）；冲突是和主干冲突、要返工合并的次数")),
+        table(["目标", "状态", "张数", "总花费", "总时长", "一次通过率", "冲突"], goalStats.filter((g) => g.status !== "canceled").map((g) => h("tr", { onclick: () => openGoal(g.id) },
+          h("td", {}, h("span", { class: "ikey" }, issuesApi.project(g.projectId)?.key ?? ""), " ", g.title),
+          h("td", {}, (GOAL_STATUS[g.status] ?? [g.status])[0]),
+          h("td", {}, `${g.done}/${g.total}`),
+          h("td", {}, usd(g.cost)),
+          h("td", {}, g.minutes ? fmtMins(g.minutes) : "—"),
+          h("td", {}, g.firstPass == null ? "—" : `${Math.round(g.firstPass * 100)}%`),
+          h("td", { class: g.conflicts ? "err-text" : "" }, g.conflicts))))) : null,
       h("div", { class: "tiles" },
         tile("", "一次通过率", pct(fin.filter(clean).length, fin.length), `${fin.length} 个已交付的工作项中，${fin.filter(clean).length} 个没有任何返工`),
         tile("", "平均返工轮数", avg(fin, (i) => i.cycle).toFixed(1), "1.0 表示全部一轮完成"),

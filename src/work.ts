@@ -134,6 +134,10 @@ export interface Issue {
   goalId?: string;
   /** 实际改动的文件（每次提交后按与基线的差异记录） */
   changedFiles?: string[];
+  /** 已经提醒过的范围外文件（每个文件只提醒一次） */
+  outsideNoted?: string[];
+  /** 开工前发现要改的文件正被别的单改着：排队等它们合并（见 docs/goal-breakdown-design.md 第 7 节） */
+  waitingFiles?: { on: string[]; files: string[] } | null;
   /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
   boost?: { at: string; reason: string; to: string } | null;
 }
@@ -405,7 +409,7 @@ export class Work {
     const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "queued" || r.status === "running");
     const quota = !run && last?.status === "failed" && i.status === "todo" ? this.quotaOf(last) : null;
     return {
-      status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, goalPaused: this.goalPaused(i),
+      status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, goalPaused: this.goalPaused(i), waitingFiles: !!i.waitingFiles, filesBlockedBy: i.waitingFiles ? this.fileBlockers(i).map((b) => b.key) : [],
       budgetHold: !!i.budgetHold, waitingDeps: !!i.waitingDeps, waitingRestart: !!i.waitingRestart, waitingSlot: !!i.waitingSlot && (i.status === "todo" || i.status === "in_review"),
       quotaUntil: quota && quota.getTime() > Date.now() ? quota.toISOString() : null,
       depsPending: i.status === "todo" || i.status === "backlog" ? this.depsPending(i).map((d) => this.key(d)) : [],
@@ -2397,6 +2401,24 @@ export class Work {
     if (loop != null) throw new WorkError(`循环依赖：${this.key(this.getIssue(loop)!)} 已经（间接）依赖 ${this.key(i)}`);
     return ids;
   }
+  /** 一张单占着的文件：拆单时定的范围，加上实际已经改了的 */
+  private fileClaims(x: Issue): string[] {
+    return [...new Set([...(x.scope?.modify ?? []), ...(x.scope?.add ?? []), ...(x.changedFiles ?? [])])];
+  }
+  /**
+   * 开工前的文件检查：这张单拆单时定的范围，和同项目里正在改的单（进行中，或已交付但还没合并）占着的文件有没有重叠。
+   * 没有范围的单（不是拆单建的）不检查；它依赖的单由依赖关系管，不算在这里
+   */
+  private fileBlockers(i: Issue): { key: string; files: string[] }[] {
+    const mine = [...(i.scope?.modify ?? []), ...(i.scope?.add ?? [])];
+    if (!mine.length) return [];
+    const hit = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+    return this.issues()
+      .filter((x) => x.id !== i.id && x.projectId === i.projectId && !(i.dependsOn ?? []).includes(x.id)
+        && (x.status === "in_progress" || (x.status === "in_review" && x.pr?.state === "open")))
+      .map((x) => ({ key: this.key(x), files: mine.filter((f) => this.fileClaims(x).some((c) => hit(f, c))) }))
+      .filter((b) => b.files.length);
+  }
   /** 某个工作项完成 / 合并后，唤醒依赖它、且依赖已全部满足的待办工作项 */
   private releaseDependents(depId: number) {
     // 这张单负责的数据 / 环境有了：通知在等它的工作项（验收时挂过来的待办）
@@ -2411,6 +2433,13 @@ export class Work {
       }
     }
     setImmediate(() => {
+      // 在等它把文件空出来的单：没有别的单挡着了就开始
+      const depKey = d ? this.key(d) : "";
+      for (const x of this.issues().filter((x) => x.waitingFiles?.on.includes(depKey))) {
+        if (x.status !== "todo" || !x.assignee || this.activeRun(x.id) || this.depsPending(x).length || this.fileBlockers(x).length) continue;
+        this.addComment(x.id, "system", "system", `▶ ${depKey} 已合并，要改的文件空出来了，自动开始执行`);
+        void this.startRun(x, "文件空出");
+      }
       for (const x of this.issues().filter((x) => x.dependsOn?.includes(depId))) {
         if (x.status !== "todo" || !x.assignee || this.activeRun(x.id) || this.depsPending(x).length) continue;
         this.addComment(x.id, "system", "system", `▶ 依赖已全部完成（最后一个：${this.key(this.getIssue(depId)!)}），自动开始执行`);
@@ -2448,6 +2477,21 @@ export class Work {
       return null;
     }
     if (i.waitingDeps) { i.waitingDeps = false; this.save(i); }
+    // 要改的文件正被别的单改着：排队，等那张单合并后再开始，免得两边同时改、合并时撞车
+    const blockers = opts.resume ? [] : this.fileBlockers(i);
+    if (blockers.length) {
+      const files = [...new Set(blockers.flatMap((b) => b.files))];
+      const on = blockers.map((b) => b.key);
+      const changed = JSON.stringify(i.waitingFiles?.on ?? []) !== JSON.stringify(on);
+      i.waitingFiles = { on, files };
+      this.save(i);
+      if (changed) {
+        this.addComment(i.id, "system", "system", `⏸ 要改的 ${files.slice(0, 4).map((f) => `\`${f}\``).join("、")}${files.length > 4 ? ` 等 ${files.length} 个文件` : ""} 正被 ${on.join("、")} 改着，等它合并后自动开始`);
+        this.emit("issue");
+      }
+      return null;
+    }
+    if (i.waitingFiles) { i.waitingFiles = null; this.save(i); }
     // 同时进行中的工作项上限：每张单都要起开发服务、跑测试，开太多会把机器拖到换页、全都变慢。
     // 续跑（重启恢复、网络重试、哨兵）不占新名额，否则做到一半的单会被卡在外面
     const limit = this.settings.get().concurrency.issues;
@@ -3096,7 +3140,20 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       if ("conflict" in res && res.conflict) return { conflict: res.conflict };
       // 实际改了哪些文件（相对基线）：目标页对照计划范围、找出撞车
       const diff = await this.workspace.runIn(this.workspace.dir(p, this.hubKey(i)), `git diff --name-only origin/${baseOf(p)}...HEAD`, 30_000).catch(() => null);
-      if (diff?.ok) i.changedFiles = diff.output.split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 500);
+      if (diff?.ok) {
+        i.changedFiles = diff.output.split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 500);
+        // 改了拆单范围外的文件：留个提醒；其中有正被别的单改着的，合并时可能冲突，点名
+        const planned = [...(i.scope?.modify ?? []), ...(i.scope?.add ?? [])];
+        const outside = planned.length ? i.changedFiles.filter((f) => !planned.some((pf) => f === pf || f.startsWith(`${pf}/`))) : [];
+        const seen = new Set(i.outsideNoted ?? []);
+        const fresh = outside.filter((f) => !seen.has(f));
+        if (fresh.length) {
+          i.outsideNoted = [...seen, ...fresh];
+          const others = this.issues().filter((x) => x.id !== i.id && x.projectId === i.projectId && (x.status === "in_progress" || (x.status === "in_review" && x.pr?.state === "open")));
+          const clash = fresh.map((f) => ({ f, by: others.filter((x) => this.fileClaims(x).includes(f)).map((x) => this.key(x)) })).filter((x) => x.by.length);
+          this.addComment(i.id, "system", "system", `⚠ 改了拆单范围外的文件：${fresh.slice(0, 6).map((f) => `\`${f}\``).join("、")}${fresh.length > 6 ? ` 等 ${fresh.length} 个` : ""}${clash.length ? `。其中 ${clash.map((c) => `\`${c.f}\` 正被 ${c.by.join("、")} 改着`).join("；")}，合并时可能冲突` : ""}`);
+        }
+      }
       const dv = deliveryOf(p);
       const gen = res.generated.lines ? `（其中 ${res.generated.files} 个锁文件 / 生成文件共 ${res.generated.lines} 行，不计入改动行数）` : "";
       if (dv.mode !== "pr") {
