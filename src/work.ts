@@ -14,7 +14,7 @@ import type { Runtime } from "./runtime.ts";
 import type { Agent, HubEvent, Task } from "./types.ts";
 import { assessRequirement, extractCriteria } from "./quality.ts";
 import { byPriority, priorityRank } from "./priority.ts";
-import { pickDevRole } from "./roles.ts";
+import { AREA_SKILLS, devArea, pickDevRole } from "./roles.ts";
 import { classify, sameWait, type Facts, type Wait } from "./handoff.ts";
 import { parseRetro, retroPrompt, SKILL_MAX, type Retro, type ReworkEvent } from "./retro.ts";
 import type { HandoffRow } from "./db.ts";
@@ -64,9 +64,7 @@ export interface Issue {
    * 而不是把这个阶段从头再做一遍。started = 会话里已经有内容；prevTask = 被中断的那次运行（内置底座从它恢复对话）
    */
   session?: { id: string; agent: string; cycle: number; started: boolean; prevTask?: string | null; /** 会话所在的底座与模型：智能体换了底座 / 模型后旧会话接不上，要开新会话 */ rt?: string; /** 这次运行的输入是「接着做」的续跑提示（而不是完整的任务背景） */ continuing?: boolean } | null;
-  /** 项目负责人正在代为确认需求（此时还不需要人处理） */ leadDeciding?: boolean;
-  /** 项目负责人已确定的部分需求，人回答剩余问题时合并进去 */ leadDraft?: string | null;
-  blocked: string[] | null; reqConfirmed?: boolean; budgetHold?: boolean; lifecycleDone?: boolean;
+  budgetHold?: boolean; lifecycleDone?: boolean;
   /** 同时进行中的工作项已达上限，在等名额 */
   waitingSlot?: boolean;
   /** 合并后的页面验收因「没验完」补验了几次（没发现缺陷时不退回开发） */
@@ -282,7 +280,6 @@ export class Work {
   qa: QAPort | null = null;
   readonly simulate: boolean;
   /** 等待人确认需求的挂起调用 */
-  private confirmWaiters = new Map<number, (answer: string) => void>();
   /** 正在准备 worktree 的工作项，防止重复启动 */
   private preparing = new Set<number>();
   /** 续跑提醒次数（按任务） */
@@ -396,7 +393,7 @@ export class Work {
     const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "queued" || r.status === "running");
     const quota = !run && last?.status === "failed" && i.status === "todo" ? this.quotaOf(last) : null;
     return {
-      status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, blocked: !!i.blocked?.length, leadDeciding: !!i.leadDeciding,
+      status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone,
       budgetHold: !!i.budgetHold, waitingDeps: !!i.waitingDeps, waitingRestart: !!i.waitingRestart, waitingSlot: !!i.waitingSlot && (i.status === "todo" || i.status === "in_review"),
       quotaUntil: quota && quota.getTime() > Date.now() ? quota.toISOString() : null,
       depsPending: i.status === "todo" || i.status === "backlog" ? this.depsPending(i).map((d) => this.key(d)) : [],
@@ -472,22 +469,14 @@ export class Work {
     this.waitCache = null;
     if (h.rescue === "retry") return this.retryFailed(key);
     if (h.rescue === "lead-accept") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，补做一次`); await this.leadAccept(i, "巡检补做"); return true; }
-    if (h.rescue === "confirm") {
-      // 需求问题停在等人（之前负责人拿不准转给了人）：重新交给负责人，这次它必须全部定下来
-      if (!i.blocked?.length || i.leadDeciding) return false;
-      const asker = this.runsOf(i.id).at(-1)?.agent ?? i.assignee ?? "";
-      void this.leadConfirm(i.id, i.blocked, asker);
-      return true;
-    }
     if (h.rescue === "page-qa") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，补做页面验收`); this.postMergeQa(i.id); return true; }
     if (h.rescue === "deliver") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，重新进行`); await this.afterDeliver(i); return true; }
     if (h.rescue === "start") {
       if (!i.assignee || this.activeRun(i.id)) return false;
       this.addComment(i.id, "system", "system", `🧭 ${h.reason}，接着推进`);
       if (i.lifecycleDone && i.status !== "todo") { i.status = "in_review"; i.phase = null; this.save(i); await this.afterDeliver(i); return true; }
-      const act = i.phases.findLast((r) => r.result === "active" || r.result === "blocked");
+      const act = i.phases.findLast((r) => r.result === "active");
       if (act?.phase === "test") { act.result = "cancelled"; act.endedAt = now(); act.note = "验收中断，重新提交后重跑"; this.enterPhase(i, "do"); i.retest = true; }
-      i.blocked = null;
       i.waitingRestart = false;
       // 显示待审核但生命周期没走完：回到待办接着做（名额满时排队，startQueued 只放行待办）
       if (i.status === "in_review" && !i.lifecycleDone) { i.status = "todo"; i.resumeFrom ??= act?.phase ?? "do"; }
@@ -1273,7 +1262,7 @@ export class Work {
     i.status = to;
     // 离开待审核（提测打回、关单）：负责人那次验收作废
     if (to !== "in_review") i.leadAccepted = null;
-    if (["done", "canceled", "backlog"].includes(to)) { i.phase = null; i.blocked = null; }
+    if (["done", "canceled", "backlog"].includes(to)) i.phase = null;
     this.save(i);
     this.addComment(i.id, "system", "system", `↙ ${why}：状态 ${STATUS_LABEL[before]} → ${STATUS_LABEL[to]}`);
     const ar = this.activeRun(i.id);
@@ -1679,14 +1668,14 @@ export class Work {
   /** 负责人可以代人做最终验收：设置开启、PR 已由 AI 合并（不是人手工合并的分支 / 本地交付）、测试与 CI 没有失败、不在阻塞中 */
   private leadAccepts(i: Issue): boolean {
     const L = this.leadOf(i);
-    return !!L && L.acceptance === "lead" && i.status === "in_review" && i.pr?.state === "merged" && !i.blocked && !i.leadAccepted
+    return !!L && L.acceptance === "lead" && i.status === "in_review" && i.pr?.state === "merged" && !i.leadAccepted
       && i.pr.checks !== "failing" && i.pr.ci?.state !== "failing"
       // 本地交付：合并后的页面验收通过了才算（没有 CI 可看，页面验收就是合并后的门禁）
       && (!i.pr.local || this.pageQaSkipped(i) || this.lastPageQa(i) === "passed");
   }
   /** 不涉及界面的单：没有合并后的页面验收（验证命令和独立评审已经把过关） */
   private pageQaSkipped(i: Issue): boolean {
-    return i.assignee !== "frontend-dev" && pickDevRole(this.store, i) !== "frontend-dev";
+    return i.assignee !== "frontend-dev" && devArea(i) !== "frontend-dev";
   }
   /** 最近一次合并后页面验收的结果 */
   private lastPageQa(i: Issue): string | null {
@@ -1933,7 +1922,7 @@ export class Work {
     const i: Issue = {
       id: this.store.nextSeq("issue"), projectId: p.id, number: fresh.nextNumber++, title: o.title, description: o.description ?? "",
       status: o.status ?? (o.assignee ? "todo" : "backlog"), priority: o.priority ?? 0, assignee: o.assignee ?? null, labels: o.labels ?? [],
-      parentId: o.parentId ?? null, createdBy: o.createdBy ?? ME, createdAt: now(), updatedAt: now(), github: null, linear: null, pr: null, phases: [], cycle: 0, phase: null, blocked: null,
+      parentId: o.parentId ?? null, createdBy: o.createdBy ?? ME, createdAt: now(), updatedAt: now(), github: null, linear: null, pr: null, phases: [], cycle: 0, phase: null,
     };
     this.saveProj(fresh);
     Object.assign(p, fresh);
@@ -2064,17 +2053,15 @@ export class Work {
     this.emit("issue");
   }
 
-  /** 需要人处理的事项：只有需求待确认与最终验收（负责人关闭时，失败也需要人处理） */
+  /** 需要人处理的事项：卡住交给人的与最终验收（负责人关闭时，失败也需要人处理） */
   attention(projectId?: string) {
     const out: { kind: string; issue: ReturnType<Work["view"]>; text: string }[] = [];
     for (const i of this.issues().filter((x) => !projectId || x.projectId === projectId)) {
       const v = this.view(i);
       const leadOff = this.proj(i.projectId)?.lead.mode === "off";
-      if (i.blocked && i.leadDeciding) continue; // 项目负责人正在代为确认
-      if (i.blocked) out.push({ kind: "confirm", issue: v, text: `需求待确认：${i.blocked.length} 个问题` });
       // 自动恢复两次仍然卡住、已交给人的：不管状态如何都要人看（负责人正在代为决定时除外）。
       // 放在「等提测」判断之前——已合并到本地的单卡住了，不能当成在等测试同学
-      else if (i.stuck && v.wait?.code === "stuck" && v.wait.to === "human") out.push({ kind: "stuck", issue: v, text: `卡住了：${i.stuck.reason}` });
+      if (i.stuck && v.wait?.code === "stuck" && v.wait.to === "human") out.push({ kind: "stuck", issue: v, text: `卡住了：${i.stuck.reason}` });
       else if (this.waitingCi.has(i.id)) continue; // Hub 在等 CI，结果出来后自动审核、合并或拦下，不需要人操作
       else if (i.status === "in_review" && this.waitsForTesting(i)) continue;
       else if (i.status === "in_review" && this.seniorRunning.has(i.id)) continue;
@@ -2084,86 +2071,6 @@ export class Work {
     return out.sort((a, b) => priorityRank(a.issue.priority) - priorityRank(b.issue.priority));
   }
 
-  /**
-   * 需求待确认时先问项目负责人：给它需求描述、项目知识、已有讨论，让它逐条回答。
-   * 有把握的直接代为确认、开发继续；拿不准的整理成更具体的问题再交给人。负责人关闭或调用失败时直接交给人。
-   */
-  private async leadConfirm(id: number, questions: string[], asker: string) {
-    const i = this.getIssue(id);
-    if (!i) return;
-    const p = this.proj(i.projectId)!;
-    const L = p.lead;
-    const key = this.key(i);
-    const toHuman = (qs: string[], why?: string) => {
-      const cur = this.getIssue(id);
-      if (!cur?.blocked) return;
-      cur.blocked = qs;
-      cur.leadDeciding = false;
-      this.save(cur);
-      if (why) this.addComment(cur.id, L.agent, "lead", why);
-      this.notify.push("confirm", `${key} 需求待确认`, `${cur.title}：${qs.length} 个问题需要你回答，回答后才会继续。`, key);
-      this.emit("issue");
-    };
-    if (L.mode === "off" || !this.store.getAgent(L.agent)) return toHuman(questions);
-    i.leadDeciding = true;
-    this.save(i);
-    this.addComment(i.id, L.agent, "lead", "项目负责人正在根据需求描述和项目知识回答这些问题，替需求方定下来。");
-    this.emit("issue");
-    const knowledge = this.settings.knowledge(p.id).filter((k) => k.on).map((k) => `- [${k.kind}] ${k.text}`).join("\n");
-    const talk = this.comments(i.id).filter((c) => c.kind === "user" || c.kind === "lead").slice(-10).map((c) => `[${c.author}] ${c.body.slice(0, 1500)}`).join("\n\n");
-    const prompt = [
-      `你是项目「${p.name}」的负责人。开发智能体 ${asker} 在开始做 ${key} 之前，认为需求不够具体，提了几个问题。`,
-      "请你代替需求方回答，每个问题都要给出明确的决定：没有人会再来回答，全流程由 AI 推进。能根据需求描述、项目知识、已有讨论和项目常识定的，直接定；涉及业务取舍、产品口径拿不准的，选最保守、改动最小、事后最容易调整的做法，并把这个假设写清楚（写成「假设：…，如需调整另开单」）；需要外部系统账号或真实数据才能做的部分，写明先用什么替代（夹具 / 模拟数据 / 只做到哪一步），剩下的拆成依赖项写在补充需求里。",
-      "不要编造需求方没表达过的业务规则：拿不准的不是去猜，而是选保守做法并写明假设，让人事后能一眼看出、要改另开单。",
-      `## 工作项\n${key}：${i.title}\n\n${i.description.slice(0, 6000)}`,
-      knowledge ? `## 项目知识（必须遵守）\n${knowledge}` : "",
-      talk ? `## 已有讨论\n${talk}` : "",
-      `## 开发提的问题\n${questions.map((x, n) => `${n + 1}. ${x}`).join("\n")}`,
-      '最后只输出一个 JSON（不要别的文字）：{"answer":"写成补充需求：每个问题的决定、做的假设、可验证的验收标准"}。',
-    ].filter(Boolean).join("\n\n");
-    let out: { answer?: string; ask?: string[] } | null = null;
-    try {
-      const r = await this.runtime.callAgent(L.agent, prompt, { timeoutMs: 6 * 60_000, priority: 1 });
-      const m = (r.result ?? "").match(/\{[\s\S]*\}/);
-      out = m ? JSON.parse(m[0]) : null;
-    } catch { out = null; }
-    const cur = this.getIssue(id);
-    if (cur && !cur.blocked) { cur.leadDeciding = false; this.save(cur); }
-    if (!cur?.blocked) return; // 期间人已经回答了
-    // 全流程无人：负责人没给出结论，或者还留了问题，也不转给人——按需求描述 + 保守假设继续，问题记在补充需求里
-    const answer0 = String(out?.answer ?? "").trim();
-    const ask = (Array.isArray(out?.ask) ? out!.ask : []).map((x) => String(x).trim()).filter(Boolean);
-    const answer = [answer0 || "负责人没能给出结论：按现有需求描述实现，下面的问题按最保守、改动最小的做法处理。",
-      ...(ask.length || !answer0 ? [`\n未定的问题（按保守做法处理，写明假设；需要调整的另开单）：\n${(ask.length ? ask : questions).map((x) => `- ${x}`).join("\n")}`] : [])].join("\n");
-    if (cur) {
-      this.leadLog(p, `代为确认 ${key} 的需求，开发继续${ask.length || !answer0 ? "（有问题按保守假设处理）" : ""}`);
-      this.confirmRequirement(cur.id, answer, L.agent);
-      return;
-    }
-  }
-
-  confirmRequirement(ref: string | number, answer: string, by: string = ME) {
-    const i = this.find(ref);
-    if (!i.blocked) return;
-    this.addComment(i.id, by, by === ME ? "user" : "lead", by === ME ? answer : `项目负责人代为确认需求：\n${answer}`);
-    if (by === ME && i.leadDraft) answer = `${i.leadDraft}\n\n${answer}`;
-    i.leadDraft = null;
-    i.leadDeciding = false;
-    i.description = `${i.description}\n\n## 需求确认（补充）\n${answer}`.trim();
-    i.blocked = null;
-    i.reqConfirmed = true;
-    const rec = i.phases.findLast((p) => p.result === "blocked");
-    if (rec) { rec.result = "pass"; rec.endedAt = now(); rec.note = `需求已确认：${answer.slice(0, 40)}`; }
-    this.enterPhase(i, "plan");
-    this.save(i);
-    const w = this.confirmWaiters.get(i.id);
-    this.confirmWaiters.delete(i.id);
-    if (w) w(answer);
-    else if (i.assignee && !this.activeRun(i.id)) void this.startRun(i, by, { resume: true });
-    this.emit("issue");
-  }
-
-  // ======================= 执行与生命周期 =======================
   private async maybeAutoRun(i: Issue, by: string) {
     if (i.assignee && i.status === "todo" && !this.activeRun(i.id)) await this.startRun(i, by);
   }
@@ -2256,8 +2163,6 @@ export class Work {
     }
     if (qa) return qa.status === "running" ? { text: "验收中", tone: "run" } : { text: "验收排队", tone: "wait", title: "共用测试环境，一次只跑一个" };
     if (i.budgetHold && i.status === "todo") return { text: "预算熔断", tone: "need", title: "预算已用完，暂不执行；在「设置 → 预算与安全」调整后自动继续" };
-    if (i.blocked && i.leadDeciding) return { text: "负责人确认需求", tone: "run" };
-    if (i.blocked) return { text: "等你确认需求", tone: "need" };
     if ((i.netRetries ?? 0) > 0 && i.status === "in_progress") return { text: "网络重试中", tone: "wait", title: "网络异常，稍后从中断的阶段继续" };
     const waiting = deps.filter((d) => !d.met);
     if (waiting.length && ["todo", "backlog"].includes(i.status)) return { text: "等依赖", tone: "wait", title: `等 ${waiting.map((d) => d.key).join("、")} 完成` };
@@ -2415,7 +2320,7 @@ export class Work {
       if (!i.budgetHold) {
         i.budgetHold = true;
         // 停在哪就等在哪：记下当前阶段，预算恢复后从这里接着做，不从「需求理解」重来
-        i.resumeFrom ??= (opts.resume ? i.phase : null) ?? i.phases.findLast((r) => r.result === "active" || r.result === "blocked")?.phase ?? i.phase ?? null;
+        i.resumeFrom ??= (opts.resume ? i.phase : null) ?? i.phases.findLast((r) => r.result === "active")?.phase ?? i.phase ?? null;
         this.save(i);
         this.addComment(i.id, "system", "system", `⛔ 预算熔断：${why}，暂不执行`);
         this.notify.push("budget", `${this.key(i)} 因预算熔断暂停`, `${i.title}：${why}。调整预算后可继续。`, this.key(i));
@@ -2681,7 +2586,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (task.issueId == null || task.parentId !== null) return null;
     const i = this.getIssue(task.issueId);
     // 正在等人回答（需求确认等）时不催
-    if (!i || i.lifecycleDone || !i.phase || i.blocked?.length) return null;
+    if (!i || i.lifecycleDone || !i.phase) return null;
     const n = (this.nudges.get(task.id) ?? 0) + 1;
     this.nudges.set(task.id, n);
     if (n > 3) return null;
@@ -2697,7 +2602,12 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     return `你还在「${PHASE_LABEL[i.phase]}」阶段，生命周期没有走完，这次运行不能就此结束。需要别人拍板就调用 ask_lead 当场拿答复，不要停下来等人（没有人会回复）。不要只描述打算怎么做：直接动手完成当前阶段剩下的工作，然后调用 report_phase(phase="${i.phase}") 汇报结论。确实需要人来决定时，用 comment_issue 写清楚问题再结束。`;
   }
   private systemExtra(task: Task, agent: { skills?: string[] }): string {
-    const all = (agent.skills ?? []).map((id) => this.settings.skill(id)).filter(Boolean) as { id: string; name: string; description: string; instructions: string; always?: boolean }[];
+    // 工作项的主运行：按这张单属于哪一块（前端 / 后端 / 运维）加挂对应技能，正文常驻
+    const i = task.issueId != null && task.parentId === null ? this.getIssue(task.issueId) : null;
+    const area = i ? devArea(i) : null;
+    const extra = (area ? AREA_SKILLS[area] ?? [] : []).filter((id) => !(agent.skills ?? []).includes(id));
+    const all = [...(agent.skills ?? []), ...extra].map((id) => this.settings.skill(id)).filter(Boolean)
+      .map((sk) => (extra.includes(sk!.id) ? { ...sk!, always: true } : sk)) as { id: string; name: string; description: string; instructions: string; always?: boolean }[];
     // 常驻技能直接给正文：实测只挂目录时，智能体三次里有两次不会去加载
     const pinned = all.filter((s) => s.always);
     const rest = all.filter((s) => !s.always);
@@ -2995,7 +2905,6 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const i = this.getIssue(task.issueId!);
     if (!i) return;
     this.nudges.delete(task.id);
-    this.confirmWaiters.delete(i.id);
     const key = this.key(i);
     if (task.status !== "failed") i.netRetries = 0;
     if (task.status === "completed" && i.lifecycleDone) {
@@ -3028,7 +2937,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       // 网络抖动（连不上模型服务、5xx、限流）：不算失败，工作目录与阶段进度都保留，退避后从中断的阶段接着跑。
       // 不改状态、不同步到 Linear / GitHub、不写「运行失败」，避免一次抖动把整张单打回待办。
       const n = i.netRetries ?? 0;
-      const act = i.phases.findLast((r) => r.result === "active" || r.result === "blocked");
+      const act = i.phases.findLast((r) => r.result === "active");
       // 阶段保持「进行中」：中断不是这个阶段的结论；phase 也不清空，续跑时接着同一个阶段、同一轮
       if (act) act.note = `网络异常，自动续跑中（第 ${n + 1} 次）`;
       i.netRetries = n + 1;
@@ -3046,7 +2955,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       // 这时手里的 i 是开始收尾前读到的旧快照，再写回去会把新运行刚设好的状态与阶段抹掉，
       // 工作项就会一边跑着一边显示「待办」，而且没有进行中的阶段，智能体汇报时会被拒。
       const newer = this.activeRun(i.id);
-      const act = i.phases.findLast((r) => r.result === "active" || r.result === "blocked");
+      const act = i.phases.findLast((r) => r.result === "active");
       // 测试阶段由 Hub 跑：运行在等结果时结束（智能体的工具调用超时、提前收工），测试本身没有结论，
       // 不能记成「测试失败」（12-01 OPS-379 就这样显示了一个没有原因的不通过）。记为中断；
       // 验收还在跑的，保留 qaRun，续跑时智能体重新汇报执行完成，直接接上这次验收的结果
@@ -3060,7 +2969,6 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       if (task.status !== "cancelled" && act) i.resumeFrom = resumePoint(act.phase);
       if (task.status !== "cancelled" && act?.phase === "test") i.retest = true;
       i.phase = null;
-      i.blocked = null;
       const quota = task.status === "failed" ? quotaReset(task.error) : null;
       const at = quota ? quota.toLocaleString("zh-CN", { hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
       const msg = task.status === "cancelled" ? "■ 运行已停止。可修改后重新运行。" : task.status === "completed" ? "✕ 智能体没有走完生命周期就结束了。可重新运行。"
@@ -3866,7 +3774,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       const mins = (iso: string) => (Date.now() - new Date(iso).getTime()) / 60000;
       const lastChild = this.store.listTasks({ rootId: t.id, limit: 1 })[0];
       const beat = [t.updatedAt, lastChild?.updatedAt].filter(Boolean).sort().at(-1)!;
-      return { key: this.key(i), title: i.title, projectId: i.projectId, agent: t.agent, phase: rec?.phase ?? null, phaseMin: rec ? mins(rec.startedAt) : 0, idleMin: mins(beat), blocked: !!i.blocked, blockedMin: i.blocked ? mins(i.phases.findLast((p) => p.result === "blocked")?.startedAt ?? t.createdAt) : 0, testing: rec?.phase === "test" || this.hubOps.has(i.id), canBoost: this.canBoost(i) };
+      return { key: this.key(i), title: i.title, projectId: i.projectId, agent: t.agent, phase: rec?.phase ?? null, phaseMin: rec ? mins(rec.startedAt) : 0, idleMin: mins(beat), testing: rec?.phase === "test" || this.hubOps.has(i.id), canBoost: this.canBoost(i) };
     }).filter(Boolean);
   }
   async sentinelAct(ref: string, action: string, extra: { minutes?: number; to?: string; alive?: boolean } = {}) {
@@ -4006,15 +3914,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
         setImmediate(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}));
         continue;
       }
-      const act = i.phases.findLast((r) => r.result === "active" || r.result === "blocked");
-      // 等人确认需求时被重启：问题还在，只是等待的运行没了，重新进入等待即可
-      if (act?.result === "blocked") {
-        act.result = "cancelled"; act.endedAt = now(); act.note = "服务重启，运行中断"; i.resumeFrom = resumePoint(act.phase);
-        i.phase = null; i.blocked = null; i.status = "todo";
-        this.save(i);
-        this.addComment(i.id, "system", "system", "服务重启，进行中的运行已中断。可重新运行（哨兵会自动重试）。");
-        continue;
-      }
+      const act = i.phases.findLast((r) => r.result === "active");
       // 测试阶段是 Hub 在 report_phase(do) 里跑验收队列，智能体没法汇报「测试」：退回执行阶段末尾，让它重新 report_phase(do) 触发验收
       if (act?.phase === "test") {
         act.result = "cancelled"; act.endedAt = now(); act.note = "服务重启，验收中断，重新提交后重跑";
@@ -4023,7 +3923,6 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       }
       // 其余：保持进行中、阶段不变，启动完成后带着原来的对话接着跑（错开几秒，避免同时拉起一堆进程）
       else if (act) act.note = "服务重启，自动接着跑";
-      i.blocked = null;
       this.save(i);
       this.addComment(i.id, "system", "system", `Hub 重启，「${act ? PHASE_LABEL[act.phase] : "当前阶段"}」会在启动后接着跑（保留之前的对话，不重做）`);
       const delay = 3000 + resumed++ * 4000;

@@ -561,7 +561,6 @@ const issuesApi = {
   run: (ref) => act("work.run", ref),
   stop: (ref) => act("work.stop", ref),
   remove: (ref) => act("work.remove", ref),
-  confirmRequirement: (ref, answer) => act("work.confirmRequirement", ref, answer),
   /** 合并 PR：CI 未通过时服务端会拒绝并说明，人确认是 CI 自身的问题后可以「仍然合并」 */
   mergePR: async (ref) => {
     try { return await act("work.mergePR", ref); }
@@ -921,7 +920,7 @@ async function renderDrawer(force = false) {
   if (d.key !== ui.openKey) return; // 请求返回前已经切到别的单
   // 指纹只取「会改变界面结构」的字段：相对时间每秒都在变，不能拿来判断
   const sig = JSON.stringify([
-    d.id, d.status, d.phase, d.cycle, d.assignee, d.priority, d.labels, d.blocked, d.activeRuns,
+    d.id, d.status, d.phase, d.cycle, d.assignee, d.priority, d.labels, d.activeRuns,
     d.lastRun?.status, d.lastRun?.id, d.pr?.state, d.pr?.checks, d.comments, d.now?.who, d.now?.action, d.now?.step, d.live?.text,
     (d.activity ?? []).length, (d.deps ?? []).map((x) => x.met), d.github?.state, d.linear?.syncedAt,
   ]);
@@ -937,18 +936,7 @@ async function renderDrawer(force = false) {
 
   // 情境操作条：根据状态给出下一步最可能的动作
   let bar;
-  if (d.blocked && d.leadDeciding) {
-    bar = h("div", { class: "actionbar live-bar" }, h("span", { class: "live" }, "确认中"),
-      h("span", { class: "hint" }, `${d.assignee} 提了 ${d.blocked.length} 个需求问题，项目负责人正在回答；拿不准的会转给你`));
-  } else if (d.blocked) {
-    const ans = h("textarea", { class: "feedback", "data-focus-id": "reqans", placeholder: "逐条回答上面的问题，会补充进需求描述…（⌘↵ 提交）", oninput: (e) => (ui.reqDraft = e.target.value) }, ui.reqDraft ?? "");
-    const go = async () => { const a = ans.value.trim(); if (!a) return ans.focus(); ui.reqDraft = ""; ans.blur(); await issuesApi.confirmRequirement(d.key, a); toast(`${d.key} 需求已确认，继续执行`, "ok"); };
-    ans.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) go(); });
-    bar = h("div", { class: "actionbar review", style: "border-color:color-mix(in srgb,var(--cancelled) 45%,var(--border));background:color-mix(in srgb,var(--cancelled) 6%,var(--panel))" },
-      h("span", { class: "hint", style: "flex-basis:100%" }, h("b", { style: "color:var(--text)" }, `⏸ ${d.assignee} 在等你确认需求`), "（需求越具体，交付和测试越准确）"),
-      h("ol", { style: "margin:0;padding-left:20px;font-size:13px;flex-basis:100%" }, d.blocked.map((q) => h("li", {}, q))),
-      ans, h("div", { class: "row", style: "width:100%;justify-content:flex-end" }, h("button", { class: "primary", onclick: go }, "确认需求并继续")));
-  } else if (d.activeRuns) {
+  if (d.activeRuns) {
     bar = h("div", { class: "actionbar live-bar" }, h("span", { class: "live" }, d.live?.text ?? "执行中"),
       d.now ? h("span", { class: "hint now-line" }, h("span", { class: "spin" }), h("b", {}, d.now.who), d.now.step ? h("span", { class: "muted" }, ` · ${d.now.step}`) : null,
           h("span", {}, ` · ${d.now.action}`), h("span", { class: "muted", "data-since": d.now.since }, ` · ${elapsed(d.now.since)}`))
@@ -3500,7 +3488,7 @@ async function renderHome() {
       return h("div", { class: "center-block" }, h("div", { class: "bh" }, "需要你处理", h("span", { class: "muted" }, att.length ? counts.map(([l, n]) => `${l} ${n}`).join(" · ") : "只有需求确认和最终验收需要你")),
         h("div", { class: "panel-box" }, list.length ? [shown.map((a) => h("div", { class: "feed-row" + (a.kind === "failed" || a.kind === "stuck" ? " fail" : ""), onclick: () => { location.hash = "#issue=" + a.issue.key; } },
           h("span", { class: "ikey" }, a.issue.key), h("span", { class: "b", title: a.text }, `${a.issue.title} · ${a.text}`),
-          h("button", { onclick: (e) => { e.stopPropagation(); location.hash = "#issue=" + a.issue.key; } }, a.kind === "confirm" ? "去确认" : a.kind === "review" ? "去验收" : "查看"))),
+          h("button", { onclick: (e) => { e.stopPropagation(); location.hash = "#issue=" + a.issue.key; } }, a.kind === "review" ? "去验收" : "查看"))),
           list.length > 8 ? h("div", { class: "feed-row", style: "cursor:pointer", onclick: () => { homeInboxAll = !homeInboxAll; renderHome(); } }, h("a", { class: "link" }, homeInboxAll ? "收起" : `还有 ${list.length - 8} 件，全部展开`)) : null]
           : h("div", { class: "empty", style: "padding:20px" }, "没有待处理的事项")));
     })(),
@@ -3802,7 +3790,7 @@ function qualityView(qs) {
       h("td", {}, h("div", { class: "lc-title" }, h("span", { class: "ikey" }, i.key), i.title)),
       h("td", {}, h("span", { class: "score " + (q.score >= 80 ? "hi" : q.score >= 60 ? "mid" : "lo") }, q.score)),
       q.dims.map((d) => h("td", {}, d.ok ? h("span", { class: "ok-text" }, "✓") : h("span", { class: "err-text", title: d.tip }, "✕"))),
-      h("td", { style: "font-size:12.5px" }, i.blocked ? h("span", { class: "warn" }, "等待你确认") : i.reqConfirmed ? h("span", { class: "ok-text" }, "已确认") : q.score >= 60 ? h("span", { class: "muted" }, "可执行") : h("span", { class: "muted" }, "执行时会提问"))))
+      h("td", { style: "font-size:12.5px" }, q.score >= 60 ? h("span", { class: "muted" }, "可执行") : h("span", { class: "muted" }, "会按保守理解执行"))))
       : h("tr", {}, h("td", { colspan: 8, class: "muted" }, "没有进行中或待办的工作项")))));
 }
 
@@ -4311,17 +4299,16 @@ function sentinelView(A, health) {
         rule("heartbeat", "无心跳", "运行期间长时间没有任何输出或工具调用，视为卡住，直接重启当前阶段", h("label", {}, num(R.heartbeat.minutes, (v) => auto.setRule("heartbeat", { minutes: v })), " 分钟无心跳")),
         rule("queueWait", "测试排队过久", "验收在测试队列等待太久，自动提升优先级", h("label", {}, "排队超过 ", num(R.queueWait.minutes, (v) => auto.setRule("queueWait", { minutes: v })), " 分钟")),
         rule("retryFailed", "失败自动重试", "运行失败且不是需求问题（如模型过载、网络错误），自动重试", h("label", {}, "最多重试 ", num(R.retryFailed.times, (v) => auto.setRule("retryFailed", { times: v })), " 次")),
-        rule("watch", "交接检查", "每张未结束的工作项都要说得清在等谁：没人负责（孤儿）的按所在阶段接着推，到期没结果的按记录处理，一小时内最多自动恢复两次；等人超过项目设置的时间交给负责人代为决定（受保护路径、测试 / CI 没过、需求问题除外）。关掉后只记录、不处理"),
-        rule("confirmReminder", "等你确认过久", "需求待确认太久，通过管家在首页提醒你（这是唯一会找你的规则）", h("label", {}, "超过 ", num(R.confirmReminder.hours, (v) => auto.setRule("confirmReminder", { hours: v })), " 小时")))),
+        rule("watch", "交接检查", "每张未结束的工作项都要说得清在等谁：没人负责（孤儿）的按所在阶段接着推，到期没结果的按记录处理，一小时内最多自动恢复两次；等人超过项目设置的时间交给负责人代为决定（受保护路径、测试 / CI 没过除外）。关掉后只记录、不处理"))),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "执行中的工作项", h("span", { class: "muted" }, "心跳与阶段耗时")),
       h("div", { class: "panel-box" }, health.length ? health.map((x) => {
         const st = auto.stuck(x.key);
         const sla = R.phaseTimeout.sla[x.phase] ?? 30;
-        const bad = !x.blocked && !x.testing && (x.phaseMin >= sla || x.idleMin >= R.heartbeat.minutes);
+        const bad = !x.testing && (x.phaseMin >= sla || x.idleMin >= R.heartbeat.minutes);
         return h("div", { class: "feed-row" + (bad ? " fail" : ""), onclick: () => { location.hash = "#issue=" + x.key; } },
           h("span", { class: "busy-dot" + (x.idleMin < R.heartbeat.minutes ? " on" : "") }),
-          h("span", { class: "ikey" }, x.key), h("span", { class: "b" }, `${x.title} · ${x.blocked ? "等待需求确认" : phaseLabel(x.phase)}`),
-          h("span", { class: "muted", style: "font-size:12px;white-space:nowrap" }, x.blocked ? `${Math.round(x.blockedMin)} 分钟` : `阶段 ${Math.round(x.phaseMin)}/${sla} 分 · 心跳 ${Math.round(x.idleMin)} 分前`),
+          h("span", { class: "ikey" }, x.key), h("span", { class: "b" }, `${x.title} · ${phaseLabel(x.phase)}`),
+          h("span", { class: "muted", style: "font-size:12px;white-space:nowrap" }, `阶段 ${Math.round(x.phaseMin)}/${sla} 分 · 心跳 ${Math.round(x.idleMin)} 分前`),
           st ? h("span", { class: "tag", style: "color:var(--cancelled)" }, `已处理 ${st.level} 次`) : null);
       }) : h("div", { class: "empty" }, "没有执行中的工作项"))));
 }
@@ -4625,18 +4612,26 @@ async function renderInsights() {
   let body;
   if (ins.tab === "metrics") {
     const fin = all.filter((i) => i.phases.length && ["in_review", "done"].includes(i.status));
-    const clean = (i) => i.cycle === 1 && !i.phases.some((p) => p.result === "fail");
+    const clean = (i) => i.cycle === 1 && !i.phases.some((p) => p.result === "fail") && !i.seniorReviews && !i.ciFixes;
     const mins = (i) => { const a = i.phases[0]?.startedAt, b = i.phases.at(-1)?.endedAt; return a && b ? (new Date(b) - new Date(a)) / 60000 : 0; };
     const avg = (arr, f) => (arr.length ? arr.reduce((s, x) => s + f(x), 0) / arr.length : 0);
     const fails = all.flatMap((i) => i.phases.filter((p) => p.result === "fail").map((p) => ({ i, p })));
     const agents = [...new Set(fin.map((i) => i.assignee).filter(Boolean))].map((a) => { const its = fin.filter((i) => i.assignee === a); return { a, n: its.length, first: its.filter(clean).length, cyc: avg(its, (i) => i.cycle), cost: avg(its, (i) => i.cost) }; }).sort((x, y) => y.n - x.n);
     const models = [...new Set(fin.flatMap((i) => i.models ?? []))].map((m) => { const its = fin.filter((i) => (i.models ?? []).includes(m)); return { m, n: its.length, first: its.filter(clean).length, cyc: avg(its, (i) => i.cycle), cost: avg(its, (i) => i.cost), boosted: its.filter((i) => i.boost).length }; }).sort((x, y) => y.n - x.n);
+    // 单会话流程与旧的多阶段流程对比：每张单成本、总耗时（开始执行到合并，没合并的算到检查通过）、一次通过率
+    const isSingle = (i) => !i.phases.some((p) => p.phase === "understand" || p.phase === "plan" || p.phase === "review");
+    const total = (i) => { const a = i.phases[0]?.startedAt, b = i.pr?.mergedAt ?? i.phases.at(-1)?.endedAt; return a && b ? (new Date(b) - new Date(a)) / 60000 : 0; };
+    const flows = [["单会话", fin.filter(isSingle)], ["旧流程（多阶段）", fin.filter((i) => !isSingle(i))]].map(([label, its]) => ({ label, n: its.length, cost: avg(its, (i) => i.cost), mins: avg(its, total), first: its.filter(clean).length }));
+    const hm = (m) => (m >= 90 ? `${(m / 60).toFixed(1)} 小时` : `${Math.round(m)} 分钟`);
     const buckets = [["低于 60", (s) => s < 60], ["60 – 79", (s) => s >= 60 && s < 80], ["80 以上", (s) => s >= 80]].map(([label, f]) => { const its = fin.filter((i) => f(assessRequirement(i).score)); return { label, n: its.length, first: its.filter(clean).length, cyc: avg(its, (i) => i.cycle) }; });
     body = [
+      h("div", { class: "center-block" }, h("div", { class: "bh" }, "单会话 vs 旧流程", h("span", { class: "muted" }, "同一批项目里两种流程交付的单；总耗时从开始执行算到合并（没合并的算到检查通过）。一次通过 = 一轮完成、检查和评审都没打回")),
+        table(["流程", "交付", "每张单成本", "平均总耗时", "一次通过率"], flows.map((f) => row([h("b", {}, f.label), f.n, f.n ? usd(f.cost) : "—", f.n ? hm(f.mins) : "—",
+          f.n ? h("span", { class: "row", style: "gap:8px" }, bar(f.first / f.n, "var(--completed)"), pct(f.first, f.n)) : "—"])))),
       h("div", { class: "tiles" },
         tile("", "一次通过率", pct(fin.filter(clean).length, fin.length), `${fin.length} 个已交付的工作项中，${fin.filter(clean).length} 个没有任何返工`),
         tile("", "平均返工轮数", avg(fin, (i) => i.cycle).toFixed(1), "1.0 表示全部一轮完成"),
-        tile("", "平均交付时长", `${Math.round(avg(fin, mins))} 分钟`, "从开始执行到检查通过"),
+        tile("", "平均交付时长", `${Math.round(avg(fin, mins))} 分钟`, "从开始执行到检查通过（不含合并和等待）"),
         tile(fails.length ? "bad" : "", "未通过次数", fails.length, `检查 ${fails.filter((f) => f.p.phase === "test").length}${fails.some((f) => f.p.phase === "review") ? ` · 评审（旧流程） ${fails.filter((f) => f.p.phase === "review").length}` : ""}`)),
       h("div", { class: "center-grid" },
         h("div", { class: "center-block" }, h("div", { class: "bh" }, "需求质量与返工", h("span", { class: "muted" }, "需求越具体，返工越少")),

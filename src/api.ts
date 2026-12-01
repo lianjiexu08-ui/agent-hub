@@ -89,7 +89,6 @@ export function buildApi(s: Services) {
     "work.run": (ref) => work.run(ref),
     "work.stop": (ref) => work.stop(ref),
     "work.remove": (ref) => work.remove(ref),
-    "work.confirmRequirement": (ref, answer) => work.confirmRequirement(ref, answer),
     "work.mergePR": (ref, force) => work.mergePR(ref, !!force),
     "work.reReview": (ref) => work.reReview(ref), "work.rerunCi": (ref) => work.rerunCi(ref),
     "work.redeliver": (ref) => work.redeliver(ref),

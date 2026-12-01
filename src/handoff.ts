@@ -19,7 +19,7 @@ export interface Wait {
   /** 没有负责者：持续一段时间还在这个状态，就按 rescue 接着推 */
   orphan?: boolean;
   /** 期限到了（或确认是孤儿）之后做什么：start 接着运行 · retry 重试失败的运行 · deliver 重做交付收尾 · lead-accept 负责人验收 · lead 交给负责人决定 */
-  rescue?: "start" | "retry" | "deliver" | "lead-accept" | "page-qa" | "lead" | "confirm" | null;
+  rescue?: "start" | "retry" | "deliver" | "lead-accept" | "page-qa" | "lead" | null;
 }
 
 export interface Facts {
@@ -27,8 +27,6 @@ export interface Facts {
   assignee: string | null;
   phase: string | null;
   lifecycleDone: boolean;
-  blocked: boolean;
-  leadDeciding: boolean;
   budgetHold: boolean;
   waitingDeps: boolean;
   waitingRestart: boolean;
@@ -98,10 +96,6 @@ export function classify(f: Facts): Wait {
 
   // —— 有运行在跑：球在智能体、验收、或等人回答问题 ——
   if (f.run) {
-    if (f.blocked) return f.leadDeciding && f.lead
-      ? { to: "agent", owner: f.lead, code: "need-requirement", reason: "需求不够明确，负责人正在代为确认", dueMin: 15 }
-      : f.lead ? { to: "agent", owner: f.lead, code: "need-requirement", reason: "需求不够明确，交给负责人代为确认", dueMin: 1, rescue: "confirm" }
-      : human("need-requirement", "需求不够明确，等你回答问题", false);
     if (f.qa) return { to: "qa", owner: f.qa.id, code: "qa", reason: f.qa.status === "queued" ? "执行完成，验收排队中" : "执行完成，正在验收", dueMin: 45 };
     if (f.hubOp) return { to: "hub", owner: f.hubOp, code: `hub-${f.hubOp}`, reason: HUB_OP[f.hubOp] ?? f.hubOp, dueMin: 30 };
     const ph = f.phase ?? "do";

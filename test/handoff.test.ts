@@ -17,7 +17,7 @@ import { AgentSchema } from "../src/types.ts";
 import { classify, guardCode, type Facts } from "../src/handoff.ts";
 
 const base: Facts = {
-  status: "todo", assignee: "developer", phase: null, lifecycleDone: false, blocked: false, leadDeciding: false, budgetHold: false, waitingDeps: false, waitingRestart: false,
+  status: "todo", assignee: "developer", phase: null, lifecycleDone: false, budgetHold: false, waitingDeps: false, waitingRestart: false,
   quotaUntil: null, depsPending: [], run: null, qa: null, hubOp: null, lastRun: null, failStreak: 0, retryLimit: 1, canBoost: false, stuck: null, pr: null,
   seniorSkipped: false, hasRepo: true, lead: "project-lead", autoMerge: true, leadAccepts: false, leadAccepted: false, needPageQa: false, sla: { do: 45 }, humanWaitMin: 30, preparing: false,
 };
@@ -53,10 +53,6 @@ test("等人：30 分钟后交给负责人；红线（受保护路径、测试 /
     const w = classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: g }) }));
     assert.equal(w.to, "human"); assert.equal(w.rescue, null, g); assert.equal(w.dueMin, null, g);
   }
-  const req = classify(f({ status: "in_progress", blocked: true, run: { agent: "developer", pending: false } }));
-  assert.equal(req.code, "need-requirement"); assert.equal(req.rescue, "confirm", "需求问题也交给负责人定");
-  assert.equal(req.to, "agent");
-  assert.equal(classify(f({ status: "in_progress", blocked: true, lead: null, run: { agent: "developer", pending: false } })).to, "human", "没有负责人才等人");
   assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }), humanWaitMin: 0 })).rescue, null, "项目设为一直等人");
   assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }), lead: null })).rescue, null, "没有负责人");
   assert.equal(guardCode("CI 没能启动（GitHub：spending limit）"), "guard-ci");
@@ -97,7 +93,7 @@ test("孤儿：巡检先记下，期限到了接着推；一小时内恢复两�
   const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });
   const i = s.work.find(v.key);
   // 显示进行中，但没有任何运行：被重启打断、恢复又失败了的样子
-  i.status = "in_progress"; i.assignee = "developer"; i.reqConfirmed = true; i.cycle = 1; i.phases = [{ cycle: 1, phase: "do", result: "active", note: "", startedAt: new Date().toISOString(), endedAt: null }] as never; i.phase = "do";
+  i.status = "in_progress"; i.assignee = "developer"; i.cycle = 1; i.phases = [{ cycle: 1, phase: "do", result: "active", note: "", startedAt: new Date().toISOString(), endedAt: null }] as never; i.phase = "do";
   s.store.docPut("issues", i.id, i);
   const started: string[] = [];
   s.work.startRun = (async (x: { id: number }) => { started.push(String(x.id)); const c = s.work.find(v.key); c.status = "in_progress"; s.store.docPut("issues", c.id, c); return null; }) as never;

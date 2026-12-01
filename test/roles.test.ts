@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { Store } from "../src/db.ts";
 import { Settings, DEFAULT_SKILLS } from "../src/settings.ts";
 import { importSeed } from "../src/seed.ts";
-import { pickDevRole, pickReassignTarget } from "../src/roles.ts";
+import { devArea, pickDevRole, pickReassignTarget } from "../src/roles.ts";
 import { AgentSchema } from "../src/types.ts";
 
 const seed = JSON.parse(readFileSync(new URL("../agents.seed.json", import.meta.url), "utf8"));
@@ -42,16 +42,18 @@ test("技能：老实例补上新增的内置技能，删掉的不会回来", ()
   assert.equal(store.docGet("skills", "code-review"), undefined);
 });
 
-test("角色路由：按标签和内容选择开发角色，缺失时回退", () => {
+test("角色路由：一张单交给 developer 做完，按内容判断属于哪一块；developer 不在时退回分角色", () => {
   const store = new Store(":memory:");
   importSeed(store, { agents: seed });
-  assert.equal(pickDevRole(store, { title: "移动端导航错位", labels: ["bug"] }), "frontend-dev");
-  assert.equal(pickDevRole(store, { title: "调度失败时的重试策略", description: "模型返回 529 时指数退避" }), "backend-dev");
-  assert.equal(pickDevRole(store, { title: "CI 偶发超时" }), "devops");
-  assert.equal(pickDevRole(store, { title: "随便改改", labels: ["backend"] }), "backend-dev");
-  assert.equal(pickDevRole(store, { title: "README 补充快速开始" }), "developer");
-  store.deleteAgent("frontend-dev");
-  assert.equal(pickDevRole(store, { title: "首页样式调整" }), "developer");
-  assert.equal(pickReassignTarget(store, "backend-dev", { title: "接口超时" }), "developer");
-  assert.equal(pickReassignTarget(store, "developer", { title: "接口超时" }), "backend-dev");
+  assert.equal(pickDevRole(store, { title: "移动端导航错位", labels: ["bug"] }), "developer");
+  assert.equal(pickDevRole(store, { title: "CI 偶发超时" }), "developer");
+  assert.equal(devArea({ title: "移动端导航错位", labels: ["bug"] }), "frontend-dev");
+  assert.equal(devArea({ title: "调度失败时的重试策略", description: "模型返回 529 时指数退避" }), "backend-dev");
+  assert.equal(devArea({ title: "CI 偶发超时" }), "devops");
+  assert.equal(devArea({ title: "随便改改", labels: ["backend"] }), "backend-dev");
+  assert.equal(devArea({ title: "README 补充快速开始" }), null);
+  assert.equal(pickReassignTarget(store, "developer", { title: "接口超时" }), "developer", "只有一个开发智能体，没有可换的");
+  store.deleteAgent("developer");
+  assert.equal(pickDevRole(store, { title: "首页样式调整" }), "frontend-dev");
+  assert.equal(pickReassignTarget(store, "backend-dev", { title: "接口超时" }), "frontend-dev");
 });

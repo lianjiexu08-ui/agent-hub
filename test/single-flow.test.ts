@@ -109,3 +109,15 @@ test("单会话流程：项目没配验证命令时，仍由模型验收把关",
   stop(s);
 });
 
+
+test("开发智能体按单子内容挂技能：前端单带前端规范和视觉设计，后端单带后端规范", async () => {
+  const s = setup();
+  const fe = await s.work.create({ projectId: s.p.id, title: "首页按钮样式调整", description: DESC, status: "backlog" });
+  const be = await s.work.create({ projectId: s.p.id, title: "导入接口加重试", description: "接口超时要重试。", status: "backlog" });
+  const extra = (key: string) => s.work["systemExtra"]({ issueId: s.work.find(key).id, parentId: null } as never, { skills: ["git-pr-workflow"] });
+  assert.match(extra(fe.key), /前端开发规范/);
+  assert.match(extra(fe.key), /界面视觉设计/);
+  assert.doesNotMatch(extra(fe.key), /后端开发规范/);
+  assert.match(extra(be.key), /后端开发规范/);
+  assert.doesNotMatch(extra(be.key), /前端开发规范/);
+});

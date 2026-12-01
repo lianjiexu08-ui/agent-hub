@@ -17,7 +17,6 @@ export interface Rules {
   heartbeat: { on: boolean; minutes: number };
   queueWait: { on: boolean; minutes: number };
   retryFailed: { on: boolean; times: number };
-  confirmReminder: { on: boolean; hours: number };
   /** 交接记录的自动处理总开关：关掉后只记录「在等谁」、不自动恢复、不交给负责人代为决定 */
   watch: { on: boolean };
 }
@@ -28,7 +27,6 @@ const DEFAULT_RULES: Rules = {
   heartbeat: { on: true, minutes: 10 },
   queueWait: { on: true, minutes: 15 },
   retryFailed: { on: true, times: 1 },
-  confirmReminder: { on: true, hours: 4 },
   watch: { on: true },
 };
 const DEFAULT_JOBS: Job[] = [
@@ -173,15 +171,6 @@ export class Automation {
     for (const x of this.work.health() as NonNullable<ReturnType<Work["health"]>[number]>[]) {
       const st = this.state.get(x.key) ?? { level: 0 };
       this.state.set(x.key, st);
-      if (x.blocked) {
-        if (R.confirmReminder.on && x.blockedMin >= R.confirmReminder.hours * 60 && !st.reminded) {
-          st.reminded = new Date().toISOString();
-          this.assistant.post(`⏰ 提醒：${x.key}「${x.title}」的需求已等你确认 ${Math.round(x.blockedMin / 60)} 小时，确认后智能体才能继续。`);
-          this.addLog("remind", `${x.key} 需求待确认已超过 ${R.confirmReminder.hours} 小时，已通过管家提醒你`, x.key);
-          acted++;
-        }
-        continue;
-      }
       if (x.testing) continue;
       const sla = R.phaseTimeout.sla[x.phase ?? ""] ?? 30;
       const overSla = R.phaseTimeout.on && x.phaseMin >= sla;
@@ -196,10 +185,12 @@ export class Automation {
         if (!chain.length || st.level >= chain.length) continue;
         if (st.lastAt && (Date.now() - new Date(st.lastAt).getTime()) / 60000 < Math.max(5, sla / 2)) continue;
       }
-      const action = chain[Math.min(st.level, chain.length - 1)];
+      const step = chain[Math.min(st.level, chain.length - 1)];
       const reason = noBeat ? `${Math.round(x.idleMin)} 分钟无心跳` : `「${x.phase}」已 ${Math.round(x.phaseMin)} 分钟（时限 ${sla} 分钟）`;
       const issue = this.work.list().find((i) => i.key === x.key);
       const to = pickReassignTarget(this.store, x.agent, issue);
+      // 只有一个开发智能体、没有可换的：改派等于重启
+      const action = step === "reassign" && to === x.agent ? "restart" : step;
       await this.work.sentinelAct(x.key, action, { minutes: Math.round(Math.max(x.phaseMin, x.idleMin)), to, alive });
       this.addLog(action, `${x.key} ${reason} → ${{ nudge: "提醒", restart: "重启当前阶段", reassign: `改派给 ${to}`, escalate: "上报项目负责人" }[action]}`, x.key);
       st.level++;
