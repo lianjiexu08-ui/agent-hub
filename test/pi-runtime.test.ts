@@ -135,3 +135,18 @@ console.log(JSON.stringify({ type: "agent_end", messages: [] }));
     assert.deepEqual(started, ["sess-123"]);
   } finally { process.env.PATH = oldPath; }
 });
+
+test("pi 压缩点：40 万窗口的模型压到 10 万（reserveTokens = 窗口 - 10 万）；窗口小或查不到就不管", async () => {
+  const { piCompactReserve, piContextWindow } = await import("../src/runtimes.ts");
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const f = join(mkdtempSync(join(tmpdir(), "hub-pi-models-")), "models.json");
+  writeFileSync(f, JSON.stringify({ providers: { "cloudrouter-openai": { models: [{ id: "gpt-6.2-astra", contextWindow: 400000 }, { id: "small", contextWindow: 110000 }] } } }));
+  assert.equal(piContextWindow("cloudrouter-openai/gpt-6.2-astra", f), 400000);
+  assert.equal(piContextWindow("cloudrouter-openai/none", f), null);
+  assert.equal(piCompactReserve("x", 400000, 100000), 300000);
+  assert.equal(piCompactReserve("x", 110000, 100000), null, "窗口本来就小：沿用 pi 默认");
+  assert.equal(piCompactReserve("x", null, 100000), null);
+  assert.equal(piCompactReserve("x", 400000, 0), null, "设成 0 不管");
+});

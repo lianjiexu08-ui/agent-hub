@@ -284,6 +284,27 @@ export function parseCodexModels(raw: string): RuntimeModel[] {
     .map((m) => ({ id: String(m.slug), name: m.display_name ?? String(m.slug), note: m.description }));
 }
 
+/** pi 里登记的某个模型（provider/model）的上下文窗口；查不到返回 null */
+export function piContextWindow(model: string, file = join(homedir(), ".pi/agent/models.json")): number | null {
+  const [provider, ...rest] = model.split("/");
+  const id = rest.join("/");
+  if (!provider || !id) return null;
+  try {
+    const j = JSON.parse(readFileSync(file, "utf8")) as { providers?: Record<string, { models?: { id?: string; contextWindow?: number }[] }> };
+    const w = j.providers?.[provider]?.models?.find((m) => m.id === id)?.contextWindow;
+    return typeof w === "number" && w > 0 ? w : null;
+  } catch { return null; }
+}
+/**
+ * pi 自动压缩：默认等上下文涨到「窗口 - 16K」才压（40 万窗口的模型要到 38 万），
+ * 每次调用都带着十几万到几十万的上下文；从新进程续会话、缓存过期时整段重写缓存，一次几十积分。
+ * 把压缩点压到 target（默认 10 万，HUB_PI_COMPACT_AT，0 = 不管）：返回这个模型该用的 reserveTokens。
+ */
+export function piCompactReserve(model: string, window = piContextWindow(model), target = Number(process.env.HUB_PI_COMPACT_AT ?? 100_000)): number | null {
+  if (!target || !window || window - target <= 16_384) return null;
+  return window - target;
+}
+
 /** 解析 pi 的 models.json（providers → models）。
  * 注意：pi 的 --model 需要 `provider/model` 形式，只写模型名会解析失败（auth check 返回 invalid），
  * 所以这里返回带 provider 前缀的完整标识；不同 provider 下的同名模型也不会被去重掉。
