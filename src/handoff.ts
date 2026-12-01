@@ -71,7 +71,7 @@ export interface Facts {
   goalPaused?: boolean;
 }
 
-const PHASE: Record<string, string> = { understand: "需求理解", plan: "计划", do: "执行", test: "测试", review: "评审" };
+const PHASE: Record<string, string> = { understand: "需求理解", plan: "计划", do: "执行", test: "检查", review: "评审" };
 /** 护栏原因归类：测试 / CI 不过（负责人不能代为放行）、受保护路径、改动过大、其他 */
 export function guardCode(guard: string): string {
   if (/测试未通过|CI /.test(guard)) return "guard-ci";

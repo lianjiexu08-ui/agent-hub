@@ -1,5 +1,5 @@
 // ======================= 通用：视图切换 =======================
-const VIEW_TITLES = { home: "首页", issues: "工作项", center: "任务中心", testing: "验收", automation: "自动化", insights: "洞察", tasks: "调用记录", bus: "总线消息", config: "智能体与工具", project: "项目设置", settings: "设置" };
+const VIEW_TITLES = { home: "首页", goals: "目标", issues: "工作项", center: "任务中心", testing: "验收", automation: "自动化", insights: "洞察", tasks: "调用记录", bus: "总线消息", config: "智能体与工具", project: "项目设置", settings: "设置" };
 /** 把视图与子选择写进地址栏；刷新后 route() 据此恢复 */
 function setHash(view, params = {}) {
   const q = new URLSearchParams({ view });
@@ -24,8 +24,10 @@ function showView(v) {
   });
   document.querySelectorAll(".view").forEach((x) => x.classList.toggle("active", x.id === "view-" + v));
   if (v === "tasks") { if (state.selRoot) history.replaceState(null, "", "#task=" + state.selRoot); }
+  else if (v === "goals" && gv.id) history.replaceState(null, "", "#goal=" + gv.id);
   else if (v !== "issues" || !ui.openKey) setHash(v, hashParamsOf(v));
   if (v === "home") renderHome();
+  if (v === "goals") renderGoals();
   if (v === "issues") renderBoard();
   if (v === "center") renderCenter();
   if (v === "bus") loadTopics();

@@ -453,7 +453,28 @@ async function renderHome() {
     renderHome();
   });
 
+  // 首页右栏：先看要你做的事，再看目标的进度（docs/frontend-redesign.md 第 4 节）
+  const inbox = inboxItems();
+  const goals = (S.goals ?? []).filter((g) => g.status === "active" || g.status === "paused");
+  const doneGoals = (S.goals ?? []).filter((g) => g.status === "done");
+  const running = all.filter((i) => i.status === "in_progress" && i.activeRuns).length;
+  const queued = all.filter((i) => i.waitingSlot).length;
+  const today = new Date().toDateString();
+  const spent = (S.costs ?? []).filter((c) => new Date(c.startedAt).toDateString() === today).reduce((a, c) => a + (c.cost ?? 0), 0);
   fill($("#homeSide"),
+    h("div", { class: "home-strip", onclick: () => showView("center"), title: "看正在跑的单" },
+      h("span", {}, h("b", {}, running), " 张在跑"), queued ? h("span", {}, h("b", {}, queued), " 张排队") : null, h("span", {}, "今日花费 ", h("b", {}, usd(spent)))),
+    h("div", { class: "center-block" }, h("div", { class: "bh" }, "要你处理", h("span", { class: "muted" }, inbox.length ? `${inbox.length} 件，等得最久的在前` : "")),
+      h("div", { class: "panel-box" }, inbox.length ? [(homeInboxAll ? inbox : inbox.slice(0, 8)).map((x) => h("div", { class: "feed-row", onclick: () => { location.hash = "#issue=" + x.key; } },
+          h("span", { class: "ikey" }, x.key), h("span", { class: "b", title: `${x.title}：${x.text}` }, `${x.title} · ${x.text}`),
+          x.since ? h("span", { class: "time" }, ago(x.since)) : null,
+          h("button", { onclick: (e) => { e.stopPropagation(); location.hash = "#issue=" + x.key; } }, inboxAction(x)))),
+        inbox.length > 8 ? h("div", { class: "feed-row", style: "cursor:pointer", onclick: () => { homeInboxAll = !homeInboxAll; renderHome(); } }, h("a", { class: "link" }, homeInboxAll ? "收起" : `还有 ${inbox.length - 8} 件，全部展开`)) : null]
+        : h("div", { class: "empty", style: "padding:20px" }, "没有要你处理的事"))),
+    h("div", { class: "center-block" }, h("div", { class: "bh" }, "进行中的目标", h("span", { class: "muted" }, goals.length ? `${goals.length} 个` : ""),
+        h("a", { class: "link", style: "margin-left:auto;font-weight:400;font-size:12.5px", onclick: () => { gv.id = null; showView("goals"); } }, "全部目标 →")),
+      goals.length ? h("div", { class: "goal-list" }, goals.map(goalCard))
+        : h("div", { class: "panel-box" }, h("div", { class: "empty", style: "padding:20px" }, doneGoals.length ? `没有进行中的目标（最近完成 ${doneGoals.length} 个）` : "和左边的管家说一个目标，它会读代码拆成能并行的单"))),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "项目", h("span", { class: "muted" }, `${projects.length} 个`),
         h("a", { class: "link", style: "margin-left:auto;font-weight:400;font-size:12.5px", onclick: openNewProject }, "+ 新建")),
       h("div", { class: "panel-box" }, projects.map((p) => {
@@ -469,19 +490,6 @@ async function renderHome() {
                 flow.length ? h("div", { class: "phase-dots" }, CENTER_PHASES.map((ph) => { const n = flow.filter((i) => centerStage(i) === ph.id).length; return n ? h("span", { class: "tag" }, `${ph.label} ${n}`) : null; })) : null]; })()),
           h("span", { class: "badge " + m[1], title: "项目负责人" }, `负责人 · ${m[0]}`));
       }))),
-    // 收件箱：所有要人处理的事只在这里汇总（需求确认 → 失败要你拍板 → 最终验收），其他页面不再各自统计
-    (() => {
-      const KIND = { confirm: ["需求确认", 0], stuck: ["卡住", 1], failed: ["运行失败", 2], review: ["最终验收", 3] };
-      const list = att.slice().sort((a, b) => (KIND[a.kind]?.[1] ?? 3) - (KIND[b.kind]?.[1] ?? 3));
-      const counts = Object.entries(KIND).map(([k, [l]]) => [l, att.filter((a) => a.kind === k).length]).filter(([, n]) => n);
-      const shown = homeInboxAll ? list : list.slice(0, 8);
-      return h("div", { class: "center-block" }, h("div", { class: "bh" }, "需要你处理", h("span", { class: "muted" }, att.length ? counts.map(([l, n]) => `${l} ${n}`).join(" · ") : "只有需求确认和最终验收需要你")),
-        h("div", { class: "panel-box" }, list.length ? [shown.map((a) => h("div", { class: "feed-row" + (a.kind === "failed" || a.kind === "stuck" ? " fail" : ""), onclick: () => { location.hash = "#issue=" + a.issue.key; } },
-          h("span", { class: "ikey" }, a.issue.key), h("span", { class: "b", title: a.text }, `${a.issue.title} · ${a.text}`),
-          h("button", { onclick: (e) => { e.stopPropagation(); location.hash = "#issue=" + a.issue.key; } }, a.kind === "review" ? "去验收" : "查看"))),
-          list.length > 8 ? h("div", { class: "feed-row", style: "cursor:pointer", onclick: () => { homeInboxAll = !homeInboxAll; renderHome(); } }, h("a", { class: "link" }, homeInboxAll ? "收起" : `还有 ${list.length - 8} 件，全部展开`)) : null]
-          : h("div", { class: "empty", style: "padding:20px" }, "没有待处理的事项")));
-    })(),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "项目负责人动态"),
       h("div", { class: "panel-box" }, leadFeed.length ? leadFeed.map((a) => h("div", { class: "feed-row", onclick: () => { setProject(a.p.id); showView("project"); } },
         h("span", { class: "ikey" }, a.p.key), h("span", { class: "b", title: a.text }, a.text), h("span", { class: "time" }, ago(a.at))))

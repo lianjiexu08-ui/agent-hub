@@ -32,6 +32,8 @@ async function route() {
   const view = /view=(\w+)/.exec(hash);
   closeModal();
   if (issue) { tab("issues"); history.replaceState(null, "", "#issue=" + issue[1]); openIssue(issue[1]); return; }
+  const goal = /goal=([\w-]+)/.exec(hash);
+  if (goal) { gv.id = goal[1]; tab("goals"); return; }
   if (ui.openKey) closeDrawer();
   if (task) {
     tab("tasks");

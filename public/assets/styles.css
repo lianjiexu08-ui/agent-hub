@@ -451,6 +451,8 @@ button.hotfix:hover { background: color-mix(in srgb, var(--failed) 8%, var(--pan
 .home-chat { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--panel); }
 .home-chat-head { display: flex; align-items: center; gap: 8px; padding: 12px 18px; border-bottom: 1px solid var(--border); }
 .home-chat-head .muted { font-size: 12.5px; }
+.home-chat-head b { white-space: nowrap; }
+.home-chat-head > .muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .home-side { min-height: 0; overflow: auto; padding: 18px 20px; }
 .ai-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; flex: 1; }
 .home .ai-row { max-width: 92%; }
@@ -884,4 +886,48 @@ details.handoffs[open] > summary::before { content: "▾ "; }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .tile { padding: 12px 14px; }
   .tile .v { font-size: 22px; margin-top: 4px; }
+}
+
+/* ===== 目标（首页卡片、目标列表、目标详情） ===== */
+.home-strip { display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline; font-size: 13px; color: var(--muted); padding: 2px 2px 10px; cursor: pointer; }
+.home-strip b { color: var(--text); font-weight: 600; }
+.goal-list { display: flex; flex-direction: column; gap: 8px; }
+.goal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; }
+.goal-card { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); padding: 10px 12px; cursor: pointer; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.goal-card:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.goal-t { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+.goal-t b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.goal-p { display: flex; gap: 10px; align-items: center; font-size: 12.5px; color: var(--muted); }
+.goal-bar { flex: 0 0 120px; height: 6px; border-radius: 3px; background: var(--panel-2); overflow: hidden; }
+.goal-bar i { display: block; height: 100%; background: var(--completed); border-radius: 3px; }
+.goal-m { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.goal-need { font-size: 12px; color: color-mix(in srgb, var(--cancelled) 80%, var(--text)); }
+.tone-run { color: var(--running); }
+.tone-ok { color: var(--completed); }
+.tone-warn { color: color-mix(in srgb, var(--cancelled) 85%, var(--text)); }
+.tone-muted { color: var(--muted); }
+.goal-head { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+.goal-head h2 { margin: 0; font-size: 20px; }
+.goal-sum { font-size: 13.5px; }
+.goal-text { font-size: 13px; }
+.goal-text summary { cursor: pointer; color: var(--muted); }
+.goal-row { display: flex; gap: 8px; align-items: center; padding: 9px 12px; border-top: 1px solid var(--border); cursor: pointer; font-size: 13px; min-width: 0; }
+.goal-row:first-child { border-top: none; }
+.goal-row:hover { background: var(--panel-2); }
+.goal-row.need { background: color-mix(in srgb, var(--cancelled) 6%, var(--panel)); }
+.goal-row .gi { width: 16px; text-align: center; color: var(--muted); }
+.goal-row .gt { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.goal-row .gs { flex: 0 1 260px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12.5px; }
+.goal-row .gc { font-size: 12px; white-space: nowrap; }
+.goal-file { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; padding: 6px 12px; border-top: 1px solid var(--border); font-size: 12.5px; }
+.goal-file:first-child { border-top: none; }
+.goal-file code { font-size: 12px; overflow-wrap: anywhere; }
+.goal-file.clash { background: color-mix(in srgb, var(--failed) 6%, var(--panel)); }
+.goal-file.out { background: color-mix(in srgb, var(--cancelled) 6%, var(--panel)); }
+.tag.warn { color: color-mix(in srgb, var(--cancelled) 85%, var(--text)); border-color: color-mix(in srgb, var(--cancelled) 40%, var(--border)); }
+@media (max-width: 640px) {
+  .goal-grid { grid-template-columns: 1fr; }
+  .goal-row { flex-wrap: wrap; }
+  .goal-row .gs { flex-basis: 100%; order: 5; padding-left: 24px; white-space: normal; }
+  .goal-bar { flex-basis: 80px; }
 }

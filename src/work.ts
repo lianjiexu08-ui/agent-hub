@@ -37,7 +37,7 @@ import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages
 
 export const PHASES = ["understand", "plan", "do", "test", "review"] as const;
 export type Phase = (typeof PHASES)[number];
-export const PHASE_LABEL: Record<string, string> = { understand: "需求理解", plan: "计划", do: "执行", test: "测试", review: "评审" };
+export const PHASE_LABEL: Record<string, string> = { understand: "需求理解", plan: "计划", do: "执行", test: "检查", review: "评审" };
 const STATUS_LABEL: Record<string, string> = { backlog: "待规划", todo: "待办", in_progress: "进行中", in_review: "待审核", done: "完成", canceled: "已取消" };
 const PRIORITY_LABEL = ["无优先级", "紧急", "高", "中", "低"];
 const MAX_CYCLES = 3;

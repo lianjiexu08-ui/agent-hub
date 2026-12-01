@@ -258,7 +258,7 @@ $("#tokenBtn").onclick = () => (session.authenticated ? logout() : showLogin());
 const state = { roots: [], selRoot: null, selNode: null, tree: null, topics: [], selTopic: null, agents: [] };
 
 // ---------- 视图切换 ----------
-document.querySelectorAll("nav button").forEach((b) => (b.onclick = () => showView(b.dataset.view)));
+document.querySelectorAll("nav button").forEach((b) => (b.onclick = () => { if (b.dataset.view === "goals") gv.id = null; showView(b.dataset.view); }));
 
 // ---------- 任务列表 ----------
 async function loadRoots() {
