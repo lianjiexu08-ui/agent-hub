@@ -218,3 +218,32 @@ test("负责人代为决定：同一张单一小时内最多问 3 次，防止�
   assert.equal(asked, 3);
   assert.match(s.work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n"), /一小时内已经请负责人决定了 3 次/);
 });
+
+test("排队等名额不算卡住：名额一空自动开始，不走恢复、不交给负责人", () => {
+  const w = classify({ ...base, status: "todo", lastRun: null, waitingSlot: true, stuck: "已指派但还没有开始运行" } as Facts);
+  assert.equal(w.code, "slot");
+  assert.equal(w.to, "timer");
+  assert.equal(w.rescue ?? null, null);
+});
+
+test("3 轮用完：负责人可以「再给一轮」（最多追加 2 轮），不再只能选会立刻失败的重试", async () => {
+  const s = setup();
+  const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });
+  const i = s.work.find(v.key);
+  Object.assign(i, { status: "todo", assignee: "developer", cycle: 3 });
+  s.store.docPut("issues", i.id, i);
+  // 最近一次运行：3 轮用完失败
+  const t = s.runtime.submit("developer", "x", { source: "issue", issueId: i.id });
+  s.store.updateTask(t.id, { status: "failed", error: "已进行 3 轮仍未通过（测试连续 3 次未通过）" });
+  const asked: string[] = [];
+  s.runtime.callAgent = (async (_a: string, q: string) => { asked.push(q); return { taskId: "t", status: "completed", result: "只差 c1 一条，方向是对的。\n决定：再给一轮", error: null, timedOut: false }; }) as never;
+  let started = 0;
+  s.work.startRun = (async () => { started++; return null; }) as never;
+  const h = { id: 1, issueId: i.id, seq: 1, to: "agent", owner: "project-lead", code: "run-failed", reason: "运行失败，需要你处理：已进行 3 轮仍未通过（测试连续 3 次未通过）", at: new Date().toISOString(), due: null, rescue: "lead", handled: 0, endedAt: null, outcome: null };
+  const ok = await (s.work as unknown as { leadDecide: (i: unknown, h: unknown) => Promise<boolean> }).leadDecide(s.work.find(v.key), h);
+  assert.ok(asked[0].includes("「再给一轮」"));
+  assert.ok(!asked[0].includes("「重试」"), "3 轮用完时不给重试");
+  assert.equal(ok, true);
+  assert.equal(s.work.find(v.key).extraCycles, 1);
+  assert.equal(started, 1);
+});

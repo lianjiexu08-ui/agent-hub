@@ -91,6 +91,8 @@ export interface Issue {
   retest?: boolean;
   /** 运行结束时还在进行的验收：续跑时智能体重新汇报执行完成，直接接上这次的结果（不重新排队） */
   pendingQa?: string | null;
+  /** 负责人追加的轮次（3 轮用完、但离通过很近时「再给一轮」，最多 2 次） */
+  extraCycles?: number;
   /**
    * 每条验收标准被测试打回（发现缺陷）的次数，跨轮累计。同一条反复被不同反例打回，
    * 说明开发在逐个补洞：第 2 次起换返工提示，第 3 次交给架构师做设计复核
@@ -395,7 +397,7 @@ export class Work {
     const quota = !run && last?.status === "failed" && i.status === "todo" ? this.quotaOf(last) : null;
     return {
       status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, blocked: !!i.blocked?.length, leadDeciding: !!i.leadDeciding,
-      budgetHold: !!i.budgetHold, waitingDeps: !!i.waitingDeps, waitingRestart: !!i.waitingRestart,
+      budgetHold: !!i.budgetHold, waitingDeps: !!i.waitingDeps, waitingRestart: !!i.waitingRestart, waitingSlot: !!i.waitingSlot && (i.status === "todo" || i.status === "in_review"),
       quotaUntil: quota && quota.getTime() > Date.now() ? quota.toISOString() : null,
       depsPending: i.status === "todo" || i.status === "backlog" ? this.depsPending(i).map((d) => this.key(d)) : [],
       run: run ? { agent: run.agent, pending: run.status === "pending" } : null,
@@ -487,6 +489,8 @@ export class Work {
       if (act?.phase === "test") { act.result = "cancelled"; act.endedAt = now(); act.note = "验收中断，重新提交后重跑"; this.enterPhase(i, "do"); i.retest = true; }
       i.blocked = null;
       i.waitingRestart = false;
+      // 显示待审核但生命周期没走完：回到待办接着做（名额满时排队，startQueued 只放行待办）
+      if (i.status === "in_review" && !i.lifecycleDone) { i.status = "todo"; i.resumeFrom ??= act?.phase ?? "do"; }
       this.save(i);
       await this.startRun(i, "巡检", { resume: i.status === "in_progress" && !!i.phase });
       return true;
@@ -512,9 +516,12 @@ export class Work {
     const mins = Math.round((Date.now() - Date.parse(h.at)) / 60000);
     const canMerge = (h.code === "guard-size" || h.code === "guard-other" || h.code === "merge") && i.pr?.state === "open";
     const canReturn = h.code.startsWith("guard-") && !!i.assignee;
-    const canRetry = ["stuck", "run-failed", "no-pr", "stopped"].includes(h.code) && !!i.assignee;
+    // 3 轮用完：重试会立刻再失败，能选的是「再给一轮」（最多追加 2 轮）
+    const roundsOut = h.code === "run-failed" && /轮仍未通过/.test(h.reason);
+    const canMore = roundsOut && !!i.assignee && (i.extraCycles ?? 0) < 2;
+    const canRetry = ["stuck", "run-failed", "no-pr", "stopped"].includes(h.code) && !!i.assignee && !roundsOut;
     // 全流程无人值守：有可执行的选项就不给「等人」（负责人拿不准时会一律选它，最后还是落到人身上）
-    const actionable = [canMerge ? "合并" : "", canReturn ? "退回" : "", canRetry ? "重试" : ""].filter(Boolean);
+    const actionable = [canMerge ? "合并" : "", canReturn ? "退回" : "", canRetry ? "重试" : "", canMore ? "再给一轮" : ""].filter(Boolean);
     if (!actionable.length) return false;
     const choices = actionable;
     this.addComment(i.id, "system", "system", `🧭 ${h.reason.replace(/^交给负责人决定：/, "")}。交给 ${L.agent} 决定`);
@@ -527,14 +534,14 @@ export class Work {
       `需求与验收标准：\n${i.description.slice(0, 3000)}`,
       (() => { const dv = deliveryOf(p); const ci = i.pr?.ci; return `这个项目的合并门禁：${dv.ci === "local" ? `只用本地验证（\`${dv.testCmd ?? ""}\`），GitHub CI 不作为门禁` : "GitHub CI（跑不起来时有本地验证命令就改用本地验证）"}。${ci ? `当前结果：${ci.source === "local" ? "本地验证" : "GitHub CI"} ${ci.state === "passing" ? "通过" : ci.state}${ci.sha ? `（提交 ${ci.sha.slice(0, 7)}）` : ""}。` : ""}判断能否合并时以门禁为准；验收标准里另有对 CI 的要求时，单独说明。`; })(),
       `最近的记录：\n${recent}`,
-      `可选的决定：${choices.map((c) => `「${c}」`).join("、")}。\n- 合并：你确认这次改动符合需求、风险可接受，代替人放行（测试和 CI 仍然必须通过）。\n- 退回：有必须修改的问题，写清楚要改什么，交回开发。\n- 重试：问题是偶发的或已经解除，让智能体从中断处接着做。\n- 等人：这件事确实需要人来判断（拿不准、涉及产品方向或高风险改动），写明需要人看什么。`,
+      `可选的决定：${choices.map((c) => `「${c}」`).join("、")}。${choices.includes("再给一轮") ? "\n- 再给一轮：3 轮已用完；离通过已经很近（只差一两条、方向是对的）时追加一轮，从现在的代码接着改，不从头来。写清这一轮只需要解决什么。" : ""}\n- 合并：你确认这次改动符合需求、风险可接受，代替人放行（测试和 CI 仍然必须通过）。\n- 退回：有必须修改的问题，写清楚要改什么，交回开发。\n- 重试：问题是偶发的或已经解除，让智能体从中断处接着做。\n- 等人：这件事确实需要人来判断（拿不准、涉及产品方向或高风险改动），写明需要人看什么。`,
       `没有人会接手，必须在这几个选项里选一个；拿不准时选风险最小的那个（能重试先重试，其次退回，最后才合并）。最后一行必须是「决定：${choices.join(" / ")}」之一，例如「决定：${choices[0]}」。`,
     ].filter(Boolean).join("\n\n");
     const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 20 * 60_000, priority: 1 }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
     const text = (r.result ?? "").trim();
-    const said = /决定[:：]\s*(合并|退回|重试|等人)/.exec(text.split("\n").filter((l) => l.trim()).at(-1) ?? "")?.[1];
+    const said = /决定[:：]\s*(合并|退回|重试|再给一轮|等人)/.exec(text.split("\n").filter((l) => l.trim()).at(-1) ?? "")?.[1];
     // 没给出能执行的决定：按保守默认（重试 → 退回），不交给人；只有「合并」可选时不替它合并，下次巡检再问
-    const fallback = choices.includes("重试") ? "重试" : choices.includes("退回") ? "退回" : undefined;
+    const fallback = choices.includes("重试") ? "重试" : choices.includes("再给一轮") ? "再给一轮" : choices.includes("退回") ? "退回" : undefined;
     const pick = said && choices.includes(said) ? said : fallback;
     const cur = this.getIssue(i.id)!;
     // 等负责人的这段时间里人已经处理了（状态变了）：不再动
@@ -561,6 +568,12 @@ export class Work {
       cur.status = "todo"; cur.lifecycleDone = false; cur.resumeFrom = "do";
       this.save(cur);
       await this.syncStatusRemote(cur).catch(() => []);
+      await this.startRun(this.getIssue(cur.id)!, L.agent);
+    } else if (pick === "再给一轮") {
+      cur.extraCycles = (cur.extraCycles ?? 0) + 1;
+      cur.status = "todo"; cur.lifecycleDone = false; cur.resumeFrom = null; cur.phase = null;
+      this.save(cur);
+      this.addComment(cur.id, "system", "system", `🧭 负责人追加一轮（共 ${MAX_CYCLES + cur.extraCycles} 轮），从现在的代码接着改`);
       await this.startRun(this.getIssue(cur.id)!, L.agent);
     } else if (h.code === "no-pr") {
       // 代码没提交成 PR：重新审核没用（审核结论还是「没 PR」），要退回执行让开发重新汇报、由 Hub 提交
@@ -3024,7 +3037,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     return `已记录「${PHASE_LABEL[rec.phase]}」。进入「${PHASE_LABEL[next]}」阶段。${PHASE_HINT[next]}`;
   }
   private newRound(i: Issue, task: Task, why: string): string {
-    if (i.cycle >= MAX_CYCLES) {
+    if (i.cycle >= MAX_CYCLES + (i.extraCycles ?? 0)) {
       i.phase = null;
       this.save(i);
       this.runtime.fail(task.id, `已进行 ${MAX_CYCLES} 轮仍未通过（${why}）`);
@@ -4254,7 +4267,7 @@ const LIFECYCLE_GUIDE = `## 工作方式（生命周期）
 全流程没有人参与：需要别人拍板（能不能放行、选哪种做法、数据从哪来）时调用 ask_lead，项目负责人当场答复；不要结束运行去等人的回复或批准——没有人会回复，运行会被判为没走完。`;
 
 /** 智能体最后一句话是在等别人（决定 / 批准 / 确认 / 提供数据 / 回复）：这种停下来不是没干完，是在等人 */
-const WAITING_FOR_SOMEONE = /(请|需要|等待?|待)[^。\n]{0,24}(负责人|人|你|需求方|管理员|授权|谁)?[^。\n]{0,12}(决定|拍板|批准|确认|回复|答复|回填|提供|指定|授权)|谁能提供|收到[^。\n]{0,20}(批准|决定|证据|数据)前/;
+const WAITING_FOR_SOMEONE = /(请|需要|等待?|待)[^。\n]{0,24}(负责人|人|你|需求方|管理员|授权|谁)?[^。\n]{0,12}(决定|拍板|批准|确认|回复|答复|回填|提供|指定|授权)|谁能提供|收到[^。\n]{0,20}(批准|决定|证据|数据|答复)前|(仍|尚|还)(无|没有)[^。\n]{0,8}(答复|回复|决定|批准)|决策请求/;
 /** 中断后从哪个阶段继续：测试阶段由「执行」完成时的汇报触发，所以回到执行（代码已在，确认后重新汇报即可） */
 const resumePoint = (p: Phase): Phase => (p === "test" ? "do" : p);
 /** 读 CI 失败的原因，给人看的说法 */

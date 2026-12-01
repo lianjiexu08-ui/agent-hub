@@ -32,6 +32,8 @@ export interface Facts {
   budgetHold: boolean;
   waitingDeps: boolean;
   waitingRestart: boolean;
+  /** 同时进行中的工作项已满，排队等名额（有单结束就自动开始）：在排队，不是卡住 */
+  waitingSlot?: boolean;
   /** 模型额度预计恢复时间（未到） */
   quotaUntil: string | null;
   /** 还没满足的依赖（工作项编号） */
@@ -90,6 +92,8 @@ export function classify(f: Facts): Wait {
   // 从 Linear 导入、没有指派智能体、Hub 也没跑过的：人在 Linear 上处理的单，不是 Hub 流程里的，不算卡住、不等人
   if (!f.assignee && !f.run && !f.lifecycleDone && !f.lastRun && (f.status === "in_review" || f.status === "in_progress"))
     return none("unowned", "没有指派智能体，在 Linear 上由人处理，Hub 不接手");
+  // 排队等名额：名额一空就自动开始，不算卡住（以前被当成「已指派没开始」反复恢复、最后记成卡住）
+  if (f.waitingSlot && !f.run) return { to: "timer", owner: "名额", code: "slot", reason: "同时进行中的工作项已满，排队等名额", dueMin: null };
   if (f.stuck) return human("stuck", `自动恢复两次仍然卡住：${f.stuck}`);
 
   // —— 有运行在跑：球在智能体、验收、或等人回答问题 ——
