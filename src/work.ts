@@ -15,6 +15,7 @@ import type { Agent, HubEvent, Task } from "./types.ts";
 import { assessRequirement, extractCriteria } from "./quality.ts";
 import { byPriority, priorityRank } from "./priority.ts";
 import { AREA_SKILLS, devArea, pickDevRole } from "./roles.ts";
+import { breakdownPrompt, parsePlan, planDescription, planLayers, retryPrompt, validatePlan, type PlanCriterion, type PlanItem, type PlanScope } from "./breakdown.ts";
 import { classify, sameWait, type Facts, type Wait } from "./handoff.ts";
 import { parseRetro, retroPrompt, SKILL_MAX, type Retro, type ReworkEvent } from "./retro.ts";
 import type { HandoffRow } from "./db.ts";
@@ -122,6 +123,10 @@ export interface Issue {
    * 不用重新读背景。主会话见 session
    */
   altSessions?: Record<string, { id: string; started: boolean; agent: string; cycle: number; usedAt: string }>;
+  /** 拆单时定的范围：会改、新增、不动的文件（见 docs/goal-breakdown-design.md） */
+  scope?: PlanScope;
+  /** 拆单时定的验收标准与检查方式 */
+  checks?: PlanCriterion[];
   /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
   boost?: { at: string; reason: string; to: string } | null;
 }
@@ -934,6 +939,45 @@ export class Work {
     o.status = "tried";
     this.putOnboard(o);
     return o;
+  }
+  /**
+   * 目标拆单：在项目仓库的专用工作目录里，让拆单智能体（planner，没有就用 architect）读代码后把目标拆成工作项，
+   * Hub 按规则校验（文件重叠、依赖、检查方式、单张大小），不合格带着问题重拆，最多重拆两次。
+   * 返回计划和校验结果；重拆两次仍不合格的，errors 非空，交给人在卡片上决定。
+   */
+  async breakdown(projectId: string, goal: string): Promise<{ items: (PlanItem & { description: string; warnings: string[] })[]; layers: number[][]; errors: string[]; attempts: number; cost: number; agent: string }> {
+    const p = this.proj(projectId);
+    if (!p) throw new WorkError("项目不存在");
+    if (!p.repo) throw new WorkError("项目还没有绑定仓库，拆单要先读代码");
+    const who = this.store.getAgent("planner") ? "planner" : this.store.getAgent("architect") ? "architect" : null;
+    if (!who) throw new WorkError("没有拆单智能体（需要 planner 或 architect）");
+    const dir = this.simulate ? "" : await this.workspace.prepare(p, "PLAN");
+    const knowledge = this.settings.knowledge(projectId).filter((k) => k.on).map((k) => `- [${k.kind}] ${k.text}`).join("\n");
+    const exists = dir ? (f: string) => existsSync(join(dir, f)) : undefined;
+    let input = breakdownPrompt({ project: p.name, repo: p.repo.fullName, dir, base: baseOf(p), goal, knowledge, testCmd: deliveryOf(p).testCmd?.trim() });
+    let cost = 0, attempts = 0;
+    let plan: ReturnType<typeof parsePlan> = null;
+    let check = { errors: ["拆单智能体没有交回计划"], warnings: {} as Record<number, string[]> };
+    for (; attempts < 3; ) {
+      attempts++;
+      const r = await this.runtime.callAgent(who, input, { timeoutMs: 30 * 60_000, priority: 1 })
+        .catch((e) => ({ taskId: "", status: "failed", result: null as string | null, error: (e as Error).message }));
+      cost += r.taskId ? this.store.getTask(r.taskId)?.cost ?? 0 : 0;
+      const got = parsePlan(r.result ?? "");
+      if (!got) {
+        check = { errors: [r.status === "completed" ? "没有交回可解析的 json 计划" : `拆单运行失败：${(r.error ?? r.status).slice(0, 200)}`], warnings: {} };
+        if (r.status !== "completed") break;
+        input = retryPrompt(r.result ?? "", check.errors);
+        continue;
+      }
+      plan = got;
+      check = validatePlan(got.items, exists);
+      if (!check.errors.length) break;
+      input = retryPrompt(got.raw, check.errors);
+    }
+    const items = (plan?.items ?? []).map((x, k) => ({ ...x, description: planDescription(x), warnings: check.warnings[k + 1] ?? [] }));
+    this.store.docPut("autolog", `breakdown-${Date.now()}`, { id: `breakdown-${Date.now()}`, at: now(), kind: "breakdown", projectId, goal: goal.slice(0, 500), items: items.length, attempts, errors: check.errors, cost });
+    return { items, layers: planLayers(items), errors: check.errors, attempts, cost, agent: who };
   }
   /** 项目知识初稿：交给负责人（没有就用 architect）读仓库后写 3 到 8 条 */
   async draftKnowledge(projectId: string): Promise<Onboard> {
@@ -1953,7 +1997,7 @@ export class Work {
     return name;
   }
 
-  async create(input: { projectId: string; title: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; github?: boolean; linear?: boolean; hotfix?: boolean; dependsOn?: (string | number)[] }, actor = ME): Promise<ReturnType<Work["view"]>> {
+  async create(input: { projectId: string; title: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; github?: boolean; linear?: boolean; hotfix?: boolean; dependsOn?: (string | number)[]; scope?: PlanScope; checks?: PlanCriterion[] }, actor = ME): Promise<ReturnType<Work["view"]>> {
     const p = this.proj(input.projectId);
     if (!p) throw new WorkError("请先选择项目");
     if (!input.title?.trim()) throw new WorkError("标题不能为空");
@@ -1963,6 +2007,8 @@ export class Work {
       status: input.status || undefined,
     });
     if (input.dependsOn?.length) i.dependsOn = this.resolveDeps(i, input.dependsOn);
+    if (input.scope) i.scope = input.scope;
+    if (input.checks?.length) i.checks = input.checks;
     if (input.hotfix) {
       i.labels = [...new Set(["hotfix", ...i.labels])];
       i.priority = 1;

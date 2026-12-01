@@ -3177,7 +3177,7 @@ async function createPlan(card) {
   for (const [n, x] of card.items.entries()) {
     if (!x.on || !x.title.trim()) continue;
     const dependsOn = (x.dependsOn ?? []).map((d) => byIndex.get(d)).filter(Boolean);
-    const i = await issuesApi.create({ projectId: card.projectId, title: x.title.trim(), description: x.description, priority: Number(x.priority), assignee: x.assignee || null, labels: x.labels, dependsOn, status: card.startNow ? undefined : "backlog", github: !!issuesApi.project(card.projectId)?.repo && issuesApi.project(card.projectId).sync.pushNew, linear: linearPushable(issuesApi.project(card.projectId)) && issuesApi.project(card.projectId).linear.pushNew });
+    const i = await issuesApi.create({ projectId: card.projectId, title: x.title.trim(), description: x.description, priority: Number(x.priority), assignee: x.assignee || null, labels: x.labels, dependsOn, ...(x.scope ? { scope: x.scope } : {}), ...(x.checks?.length ? { checks: x.checks } : {}), status: card.startNow ? undefined : "backlog", github: !!issuesApi.project(card.projectId)?.repo && issuesApi.project(card.projectId).sync.pushNew, linear: linearPushable(issuesApi.project(card.projectId)) && issuesApi.project(card.projectId).linear.pushNew });
     keys.push(i.key);
     byIndex.set(n + 1, i.key);
   }
@@ -3223,24 +3223,54 @@ async function runAllActions() {
   else toast(`已执行 ${ok} 项`, "ok");
 }
 
+const CHECK_TEXT = { cmd: "命令", test: "测试", page: "页面操作", judge: "评审判断" };
+/** 拆单计划里一张单的详情：目标、范围、验收标准与检查方式、校验提示 */
+/** 计划卡片里展开过的详情：管家对话会随事件重绘，展开状态记在这里，不然一刷新就收起 */
+const planOpen = new Set();
+function planItemDetail(x, id) {
+  const files = (label, xs) => (xs?.length ? h("div", { class: "pc-scope" }, h("span", { class: "muted" }, label), xs.map((f) => h("code", {}, f))) : null);
+  const el = h("details", { class: "pc-detail", ontoggle: (e) => { if (e.target.open) planOpen.add(id); else planOpen.delete(id); } },
+    h("summary", {}, x.goal || "范围与验收标准"),
+    files("会改", x.scope?.modify), files("新增", x.scope?.add),
+    x.scope?.keep?.length ? h("div", { class: "pc-scope" }, h("span", { class: "muted" }, "不动"), x.scope.keep.join("；")) : null,
+    h("ol", { class: "pc-checks" }, (x.checks ?? []).map((c) => h("li", {}, c.text, " ",
+      h("span", { class: "tag check-" + c.check, title: c.how }, CHECK_TEXT[c.check] ?? c.check), c.how ? h("span", { class: "muted pc-how" }, c.how) : null))));
+  el.open = planOpen.has(id);
+  return el;
+}
 function planCard(m) {
   const c = m.card;
   if (c.created) return h("div", { class: "pcard done" }, h("div", { class: "pc-head" }, "✓ 已创建 ", c.created.map((k, n) => [n ? "、" : "", h("a", { class: "link", href: "#issue=" + k }, k)])));
   const projSel = select(issuesApi.projects().map((p) => [p.id, `${p.key} · ${p.name}`]), c.projectId, (v) => { c.projectId = v; saveButler(); }, { style: "width:auto" });
   const start = h("input", { type: "checkbox", onchange: (e) => { c.startNow = e.target.checked; saveButler(); } });
   start.checked = c.startNow;
-  return h("div", { class: "pcard" },
-    h("div", { class: "pc-head" }, h("b", {}, "拆分计划"), h("span", { class: "muted" }, "创建到"), projSel),
-    c.items.map((x) => {
-      const on = h("input", { type: "checkbox", onchange: (e) => { x.on = e.target.checked; saveButler(); } });
-      on.checked = x.on;
-      const t = h("input", { class: "pc-title", oninput: (e) => { x.title = e.target.value; saveButler(); } });
-      t.value = x.title;
-      return h("div", { class: "pc-row" }, on, h("span", { class: "muted", style: "font-size:12px;min-width:22px" }, `#${c.items.indexOf(x) + 1}`), t,
+  const rowOf = (x) => {
+    const on = h("input", { type: "checkbox", onchange: (e) => { x.on = e.target.checked; saveButler(); } });
+    on.checked = x.on;
+    const t = h("input", { class: "pc-title", oninput: (e) => { x.title = e.target.value; saveButler(); } });
+    t.value = x.title;
+    const n = c.items.indexOf(x) + 1;
+    return h("div", { class: "pc-item" + (x.warnings?.length ? " warn" : "") },
+      h("div", { class: "pc-row" }, on, h("span", { class: "muted", style: "font-size:12px;min-width:22px" }, `#${n}`), t),
+      h("div", { class: "pc-meta" },
+        x.size ? h("span", { class: "tag", title: "预计改动行数（不含测试和生成文件）" }, `约 ${x.size} 行`) : null,
         x.dependsOn?.length ? h("span", { class: "tag", title: "依赖这些项完成后才开始" }, `依赖 ${x.dependsOn.map((d) => "#" + d).join(" ")}`) : null,
         select(assigneeOptions(), x.assignee ?? "", (v) => { x.assignee = v; saveButler(); }, { style: "width:auto" }),
-        select(prioOptions(), x.priority, (v) => { x.priority = Number(v); saveButler(); }, { style: "width:auto" }));
-    }),
+        select(prioOptions(), x.priority, (v) => { x.priority = Number(v); saveButler(); }, { style: "width:auto" })),
+      x.checks?.length || x.scope ? planItemDetail(x, `${m.at ?? ""}#${n}`) : null,
+      x.warnings?.length ? h("div", { class: "pc-warn" }, x.warnings.map((w) => h("div", {}, "⚠ " + w))) : null);
+  };
+  // 读代码拆出来的计划按依赖分批显示：同一批的单会同时开始
+  const layers = c.layers?.length ? c.layers : [c.items.map((_, k) => k + 1)];
+  const bd = c.breakdown;
+  return h("div", { class: "pcard" },
+    h("div", { class: "pc-head" }, h("b", {}, bd ? "拆分计划 · 读代码拆单" : "拆分计划"), h("span", { class: "muted" }, "创建到"), projSel,
+      bd ? h("span", { class: "muted", style: "margin-left:auto;font-size:12px" }, `${bd.agent} · ${bd.attempts > 1 ? `重拆 ${bd.attempts - 1} 次 · ` : ""}${usd(bd.cost ?? 0)}`) : null),
+    c.errors?.length ? h("div", { class: "pc-errors" }, h("b", {}, "校验没通过，请看过再决定："), c.errors.map((e) => h("div", {}, "· " + e))) : null,
+    layers.map((l, n) => [
+      layers.length > 1 ? h("div", { class: "pc-layer" }, `第 ${n + 1} 批`, h("span", { class: "muted" }, n === 0 ? " · 同时开始" : ` · 等第 ${n} 批里依赖的单合并后开始`)) : null,
+      l.map((k) => c.items[k - 1]).filter(Boolean).map(rowOf),
+    ]),
     c.note ? h("div", { class: "muted", style: "font-size:12.5px" }, `已补充：${c.note}`) : null,
     h("div", { class: "pc-foot" }, h("label", { class: "chk" }, start, c.items.some((x) => x.dependsOn?.length) ? "创建后立即开始（有依赖的项等依赖完成后自动开始）" : "创建后立即开始执行"), h("span", { style: "margin-left:auto" }),
       h("button", { class: "primary", onclick: async () => {

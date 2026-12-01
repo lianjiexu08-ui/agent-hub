@@ -203,6 +203,7 @@ export function buildApi(s: Services) {
     "notify.readAll": () => notifier.readAll(),
     "assistant.butler": (text, attachments) => assistant.butler(text, attachments),
     "assistant.append": (m) => assistant.append(m),
+    "assistant.breakdown": (project, goal) => assistant.breakdownGoal(String(project ?? ""), String(goal ?? "")),
     "assistant.updateCard": (i, p) => assistant.updateCard(i, p),
     "assistant.clear": () => assistant.clear(),
     "assistant.warm": () => assistant.warm(),

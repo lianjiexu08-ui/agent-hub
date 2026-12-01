@@ -60,11 +60,18 @@ export function simulatedLLM(opts: { delayMs?: [number, number]; reviewFailRate?
         const done = msgs.filter((x) => x.role === "assistant").length;
         if (done < ids.length) call("report_case", { case_id: ids[done], status: "passed", note: "按用例执行，结果符合预期" });
         else say("全部用例已执行完毕。");
-      } else if (/最后一行必须是「判定[:：]直通」或「判定[:：]完整」/.test(firstUser(msgs))) {
-        // 负责人分诊：按需求描述的长短粗略判（演示模式没有真模型，规则要可预期）
-        const body = /## 需求\n([\s\S]*?)\n\n两条流程/.exec(firstUser(msgs))?.[1] ?? "";
-        const small = body.length < 80 && !/验收标准|接口|数据库|迁移|权限|支付|重构/.test(body);
-        say(`${small ? "改动很小，描述也写清楚了。" : "涉及的面比较大，需要先理解需求。"}\n判定：${small ? "直通" : "完整"}`);
+      } else if (firstUser(msgs).startsWith("【目标拆单】")) {
+        // 拆单：演示模式没有真模型，给一个结构完整、能通过校验的三张单计划（一张基础单 + 两张并行）
+        const goal = (/## 目标\n([^\n]+)/.exec(firstUser(msgs))?.[1] ?? "目标").slice(0, 30);
+        const plan = { items: [
+          { title: `${goal}：数据结构与接口`, goal: "先把共用的数据结构和接口定下来", notes: "", scope: { modify: ["src/models.ts"], add: ["test/models.test.ts"], keep: ["页面"] },
+            criteria: [{ text: "新字段有默认值，老数据读得出来", check: "test", how: "test/models.test.ts::读取老数据" }], size: 80, depends_on: [] },
+          { title: `${goal}：列表页`, goal: "列表页用上新接口", notes: "", scope: { modify: ["public/list.js"], add: [], keep: [] },
+            criteria: [{ text: "列表能按新字段筛选", check: "page", how: "打开列表 → 选择筛选条件 → 只剩符合条件的项" }, { text: "筛选控件和页面上其他控件样式一致", check: "judge", how: "对比现有筛选控件" }], size: 120, depends_on: [1] },
+          { title: `${goal}：导出`, goal: "导出带上新字段", notes: "", scope: { modify: ["src/export.ts"], add: ["test/export.test.ts"], keep: [] },
+            criteria: [{ text: "导出文件包含新字段", check: "test", how: "test/export.test.ts::导出新字段" }], size: 60, depends_on: [1] },
+        ] };
+        say(`读完代码，拆成三张。\n\n\`\`\`json\n${JSON.stringify(plan)}\n\`\`\``);
       } else say(`（演示模式）已完成：${firstUser(msgs).split("\n")[0].slice(0, 60)}`);
 
       return { id: `msg_sim_${seq}`, type: "message", role: "assistant", model: params.model, content, stop_reason: content.some((b) => (b as { type: string }).type === "tool_use") ? "tool_use" : "end_turn", stop_details: null, usage: { input_tokens: 1800 + Math.floor(Math.random() * 1500), output_tokens: 200 + Math.floor(Math.random() * 400) } } as unknown as BetaMessage;

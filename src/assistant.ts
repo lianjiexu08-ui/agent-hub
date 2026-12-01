@@ -30,7 +30,10 @@ const STATUS: Record<string, string> = { backlog: "待规划", todo: "待办", i
 const BUTLER_SYSTEM = `你是 Agent Hub 的管家，帮用户管理多个项目的工作。用户只参与「需求的制定与确认」和「最终成果验收」，其余由智能体完成。
 你的职责：
 1. 讨论需求：复述理解，指出不清楚的地方并提问（验收标准、边界与异常、范围、可测的数值）。
-2. 拆分任务：需求清楚后，用 propose_plan 提出拆分计划（放到合适的项目，每项写清描述与验收标准、指定合适的智能体）。不要直接创建，用户会在卡片上确认。
+2. 拆分任务：需求不清楚的地方先当场问清楚（只在这一步问，拆出来的单开跑后不会再停下来问）。需求清楚后：
+   - 项目绑定了仓库：用 breakdown_goal 把目标交给拆单智能体，它会读代码，拆成能并行、能独立验证的工作项（写清范围和每条验收标准的检查方式），几分钟后计划卡片会出现在对话里。把讨论里定下来的内容都写进 goal。
+   - 项目没有仓库，或只是一两句话就能说清的小改动：用 propose_plan 直接提出（每项写清描述与验收标准）。
+   两种都不要直接创建，用户会在卡片上确认。
 3. 调整任务：用 propose_action 提出调整（改优先级、指派、暂停、取消、运行、开关项目负责人的持续迭代、创建 Hotfix），由用户确认执行。
 4. 汇总进展：先用 list_projects / list_issues 查数据再回答，不要编造。
 回答简洁，用中文。`;
@@ -46,6 +49,36 @@ export class Assistant {
    * 对不上（清空了对话、记录被截断）就关掉重开，用数据库里的记录重新铺底。
    */
   private live: { s: LiveSession; system: string; lastAt: string | null; cards: Map<string, string> } | null = null;
+  /** 不经过管家对话直接拆单（界面按钮、调试用）：结果同样以计划卡片出现在对话里 */
+  breakdownGoal(project: string, goal: string) {
+    this.append({ role: "me", text: `拆单：${goal}` });
+    return this.butlerTool("breakdown_goal", { project, goal }, []);
+  }
+  /** 正在拆单的项目：一个项目同时只拆一次 */
+  private breaking = new Set<string>();
+  /** 后台拆单：完成后把计划卡片追加到对话里 */
+  private async runBreakdown(projectId: string, key: string, goal: string) {
+    this.breaking.add(projectId);
+    this.emit();
+    try {
+      const r = await this.work.breakdown(projectId, goal);
+      if (!r.items.length) { this.post(`拆单没有成功：${r.errors.join("；") || "没有交回计划"}。可以把目标说得更具体一些再试，或者让我直接提出拆分计划。`); return; }
+      const items = r.items.map((x) => ({
+        title: x.title, description: x.description, assignee: this.store.getAgent("developer") ? "developer" : "", priority: 3, labels: [], on: true, dependsOn: x.dependsOn,
+        scope: x.scope, checks: x.criteria, size: x.size, goal: x.goal, warnings: x.warnings,
+      }));
+      const lines = r.layers.length > 1 ? `分 ${r.layers.length} 批：${r.layers.map((l, n) => `第 ${n + 1} 批 ${l.map((k) => `#${k}`).join(" ")}`).join("；")}` : `${items.length} 张都可以同时开始`;
+      const text = r.errors.length
+        ? `拆成了 ${items.length} 张，但重拆 ${r.attempts - 1} 次后还有问题没解决，请看卡片上的提示再决定：\n${r.errors.map((e) => `- ${e}`).join("\n")}`
+        : `${key} 的目标拆成了 ${items.length} 张单，${lines}。每张都写了范围和每条验收标准的检查方式，确认后创建。`;
+      this.append({ role: "ai", text, card: { type: "plan", projectId, items, layers: r.layers, errors: r.errors, breakdown: { goal: goal.slice(0, 2000), attempts: r.attempts, cost: r.cost, agent: r.agent }, startNow: false, created: false } });
+    } catch (e) {
+      this.post(`拆单没有成功：${(e as Error).message}`);
+    } finally {
+      this.breaking.delete(projectId);
+      this.emit();
+    }
+  }
   /** 管家一次只处理一条消息：长驻会话的上下文同步依赖顺序 */
   private butlerLock: Promise<unknown> = Promise.resolve();
   /** 正在处理的这条消息的进度（工具调用、中途说的话），给界面实时显示；处理完清空 */
@@ -340,6 +373,7 @@ export class Assistant {
       { name: "list_issues", description: "列出工作项。可按项目前缀、状态、Linear 创建人过滤；返回里带 Linear 侧的创建人与指派人", input_schema: { type: "object", properties: { project: { type: "string" }, status: { type: "string", description: "backlog / todo / in_progress / in_review / done / canceled" }, creator: { type: "string", description: "Linear 创建人，按包含匹配，如 lianjiexu" } }, additionalProperties: false } },
       { name: "get_issue", description: "查看工作项详情", input_schema: { type: "object", properties: { issue: { type: "string" } }, required: ["issue"], additionalProperties: false } },
       { name: "propose_plan", description: "提出拆分计划，用户确认后创建为工作项", input_schema: { type: "object", properties: { project: { type: "string", description: "项目前缀" }, items: { type: "array", items: { type: "object", properties: { title: { type: "string" }, description: { type: "string" }, assignee: { type: "string" }, priority: { type: "integer" }, labels: { type: "array", items: { type: "string" } }, depends_on: { type: "array", items: { type: "integer" }, description: "依赖本计划里的第几项（从 1 开始，只能依赖排在前面的项）。依赖完成或 PR 合并后才会开始" } }, required: ["title", "description"] } } }, required: ["project", "items"], additionalProperties: false } },
+      { name: "breakdown_goal", description: "把一个目标交给拆单智能体：它读项目代码，拆成能并行、能独立验证的工作项（范围、验收标准与检查方式、依赖、大小），Hub 校验后以计划卡片的形式出现在对话里（需要几分钟，后台进行）。项目必须绑定了仓库", input_schema: { type: "object", properties: { project: { type: "string", description: "项目前缀" }, goal: { type: "string", description: "完整的目标：要达成什么、讨论里已经定下来的范围、约束、验收要求。拆单智能体看不到我们的对话，要写完整" } }, required: ["project", "goal"], additionalProperties: false } },
       { name: "propose_action", description: "提出一个调整操作，用户确认后执行。op: update（args: key, patch）/ run（args: key）/ lead（args: project, mode: off|on_demand|autopilot）/ hotfix（args: project, title, description）", input_schema: { type: "object", properties: { label: { type: "string" }, op: { type: "string", enum: ["update", "run", "lead", "hotfix"] }, args: { type: "object" } }, required: ["label", "op", "args"], additionalProperties: false } },
       {
         name: "ask_agent",
@@ -364,6 +398,7 @@ export class Assistant {
       list_issues: () => `查看工作项${input?.project ? `（${input.project}${input.status ? ` · ${STATUS[input.status] ?? input.status}` : ""}）` : ""}`,
       get_issue: () => `查看 ${input?.issue ?? "工作项"}`,
       propose_plan: () => `整理拆分计划（${(input?.items ?? []).length} 项）`,
+      breakdown_goal: () => `交给拆单智能体读代码拆单（${input?.project ?? ""}）`,
       propose_action: () => `准备操作：${input?.label ?? input?.op ?? ""}`,
       ask_agent: () => `请 ${input?.agent ?? "智能体"} 帮忙（等它回复）`,
     };
@@ -388,6 +423,16 @@ export class Assistant {
         const d = this.work.detail(input.issue);
         const link = d.linear ? `\nLinear：${d.linear.identifier} · 创建人 ${d.linear.creator?.name ?? "未知"} · 指派人 ${d.linear.assignee?.name ?? "未指派"}` : "";
         return `${d.key} ${d.title}\n状态：${STATUS[d.status]}${link}\n描述：${d.description}\n最近动态：\n${d.activity.slice(-6).map((c) => `[${c.author}] ${c.body.slice(0, 300)}`).join("\n")}`;
+      }
+      if (name === "breakdown_goal") {
+        const p = this.work.projectsRaw().find((x) => x.key === String(input.project).toUpperCase());
+        if (!p) return `没有前缀为 ${input.project} 的项目`;
+        if (!p.repo) return "这个项目没有绑定仓库，拆单智能体没有代码可读：改用 propose_plan 直接提出拆分计划。";
+        const goal = String(input.goal ?? "").trim();
+        if (!goal) return "goal 是空的";
+        if (this.breaking.has(p.id)) return "这个项目已经有一次拆单在进行，等它的计划卡片出来。";
+        void this.runBreakdown(p.id, p.key, goal);
+        return "已交给拆单智能体，它会先读代码再拆，通常要几分钟，计划卡片会自动出现在对话里。告诉用户等一下即可，不要再调用 propose_plan。";
       }
       if (name === "propose_plan") {
         const p = this.work.projectsRaw().find((x) => x.key === String(input.project).toUpperCase()) ?? this.work.projectsRaw()[0];

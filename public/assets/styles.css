@@ -460,6 +460,24 @@ button.hotfix:hover { background: color-mix(in srgb, var(--failed) 8%, var(--pan
 .pc-row { display: flex; gap: 6px; align-items: center; }
 .pc-row input[type=checkbox] { width: auto; accent-color: var(--accent); box-shadow: none; }
 .pc-row .pc-title { flex: 1; min-width: 120px; }
+/* 读代码拆出来的计划：每张单的范围、验收标准与检查方式、校验提示，按批分组 */
+.pc-item { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border-top: 1px solid var(--border); }
+.pc-item:first-of-type { border-top: none; }
+.pc-item.warn .pc-title { border-color: color-mix(in srgb, var(--cancelled) 55%, var(--border)); }
+.pc-layer { font-size: 12.5px; font-weight: 600; margin-top: 4px; }
+.pc-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-left: 50px; }
+.pc-meta select { font-size: 12.5px; padding-top: 3px; padding-bottom: 3px; }
+.pc-detail { margin-left: 50px; font-size: 12.5px; }
+.pc-detail summary { cursor: pointer; color: var(--muted); }
+.pc-detail summary:hover { color: var(--text); }
+.pc-scope { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: baseline; margin-top: 4px; }
+.pc-scope code { font-size: 11.5px; background: var(--panel-2); border-radius: 4px; padding: 1px 5px; overflow-wrap: anywhere; }
+.pc-checks { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.pc-checks .tag { font-size: 11px; }
+.pc-checks .pc-how { display: block; font-size: 11.5px; overflow-wrap: anywhere; }
+.pc-warn { margin-left: 50px; font-size: 12px; color: color-mix(in srgb, var(--cancelled) 80%, var(--text)); }
+.pc-errors { font-size: 12.5px; border: 1px solid color-mix(in srgb, var(--failed) 45%, var(--border)); background: color-mix(in srgb, var(--failed) 6%, var(--panel)); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; }
+@media (max-width: 640px) { .pc-detail, .pc-warn, .pc-meta { margin-left: 0; } }
 .pc-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .proj-row { display: flex; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border); cursor: pointer; align-items: flex-start; }
 .proj-row:hover { background: var(--hover); }
