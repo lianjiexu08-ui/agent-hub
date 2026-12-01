@@ -277,3 +277,25 @@ test("自定义 webhook 工具与 MCP 工具", async () => {
     await runtime.mcp.closeAll();
   }
 });
+
+test("网关渠道不认某个可选参数（cache_control: Extra inputs are not permitted）：去掉它重试，不让整次调用失败", async () => {
+  const { Store } = await import("../src/db.ts");
+  const { Runtime } = await import("../src/runtime.ts");
+  const { AgentSchema } = await import("../src/types.ts");
+  const store = new Store(":memory:");
+  store.upsertAgent(AgentSchema.parse({ name: "lead", description: "d" }));
+  const seen: string[][] = [];
+  const llm = { create: async (p: Record<string, unknown>) => {
+    seen.push(Object.keys(p));
+    if ("cache_control" in p) throw new Error('Claude API error 400: 400 {"error":{"message":"cache_control: Extra inputs are not permitted"}}');
+    return { content: [{ type: "text", text: "好" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } };
+  } };
+  const rt = new Runtime(store, llm as never, { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
+  const t = rt.submit("lead", "决定一下");
+  const done = await rt.waitFor(t.id, 10_000);
+  assert.equal(done.status, "completed", done.error ?? "");
+  assert.equal(seen.length, 2);
+  assert.ok(seen[0].includes("cache_control"));
+  assert.ok(!seen[1].includes("cache_control"), "去掉后重试");
+  assert.ok(seen[1].includes("output_config"), "其他参数照带");
+});

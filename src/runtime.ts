@@ -296,6 +296,28 @@ export class Runtime {
   }
 
   /** 模型调用遇到网络抖动时退避重试，最多约 7 分钟；其他错误原样抛出 */
+  /**
+   * 调模型，遇到「某个参数不认」的 400 就去掉它重试。只对这一次请求去掉、不记住：
+   * 只有部分渠道不认，其他渠道带着 cache_control 能省钱。
+   * 网关会把请求轮到不同上游渠道：有的渠道不认顶层 cache_control、fallbacks 等较新的参数，
+   * 报「cache_control: Extra inputs are not permitted」。这些都是锦上添花的参数，去掉不影响结果；
+   * 不处理的话整次调用失败（11-30 负责人代为决定因此失败 35 次，单子全落到人身上）。
+   */
+  private async createTolerant(params: Record<string, unknown>, signal: AbortSignal) {
+    const OPTIONAL = ["cache_control", "fallbacks", "betas", "output_config"];
+    const drop = new Set<string>();
+    for (let n = 0; ; n++) {
+      const p = Object.fromEntries(Object.entries(params).filter(([k]) => !drop.has(k)));
+      try { return await this.llm.create(p as never, { signal }); }
+      catch (e) {
+        const m = /(\w+)(?:\.\w+)*: Extra inputs are not permitted|Unrecognized request argument supplied: (\w+)|unknown (?:field|parameter)[:\s"']+(\w+)/i.exec(String((e as Error)?.message ?? e));
+        const field = m?.[1] ?? m?.[2] ?? m?.[3];
+        if (!field || !OPTIONAL.includes(field) || drop.has(field) || n >= OPTIONAL.length) throw e;
+        drop.add(field);
+        console.warn(`[模型] 这次请求的上游渠道不认参数 ${field}，去掉后重试`);
+      }
+    }
+  }
   private async createWithRetry<T>(taskId: string, fn: () => Promise<T>, signal: AbortSignal): Promise<T> {
     for (let n = 0; ; n++) {
       try { return await fn(); }
@@ -558,22 +580,19 @@ export class Runtime {
         const beat = setInterval(() => this.touch(id), 30_000);
         beat.unref?.();
         // 网络抖动（连接超时、5xx、限流、过载）就地重试，不让整次运行失败——对话进度都在内存里，失败就白跑了
-        const response = await this.sem.run(() => this.createWithRetry(id, () =>
-          this.llm.create(
-            {
-              model: agent.model,
-              max_tokens: 16000,
-              system,
-              messages,
-              ...(tools.length ? { tools } : {}),
-              output_config: { effort: agent.effort },
-              cache_control: { type: "ephemeral" },
-              // 安全分类器拒答时由服务端自动切换到回退模型
-              betas: ["server-side-fallback-2026-07-01"],
-              fallbacks: "default",
-            },
-            { signal: controller.signal },
-          ), controller.signal), task.priority, controller.signal).finally(() => clearInterval(beat));
+        const params: Record<string, unknown> = {
+          model: agent.model,
+          max_tokens: 16000,
+          system,
+          messages,
+          ...(tools.length ? { tools } : {}),
+          output_config: { effort: agent.effort },
+          cache_control: { type: "ephemeral" },
+          // 安全分类器拒答时由服务端自动切换到回退模型
+          betas: ["server-side-fallback-2026-07-01"],
+          fallbacks: "default",
+        };
+        const response = await this.sem.run(() => this.createWithRetry(id, () => this.createTolerant(params, controller.signal), controller.signal), task.priority, controller.signal).finally(() => clearInterval(beat));
 
         inputTokens +=
           response.usage.input_tokens +
