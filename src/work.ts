@@ -1,27 +1,23 @@
 /**
  * 工作项服务的对外入口。实现按领域拆在 src/work/ 下：
- *   core.ts        基础读写、交接记录、项目、工作项、执行与生命周期、交付
+ *   core.ts        基础读写、项目、项目负责人、工作项、依赖、开始运行、运行结束的收尾；
+ *                  上层要实现、core 要调用的方法在类开头声明为 abstract
  *   linear-sync.ts Linear 同步：绑定团队、导入与推送、状态流转、自动执行范围
  *   goals.ts       目标与拆单：一次拆分计划建出来的一组工作项；读代码拆单、校验、重拆
  *   onboard.ts     新项目自动接入：检查仓库、试跑命令、起草项目知识、逐项采纳
  *   recycle.ts     worktree 回收：已结束的工作目录、磁盘占用、定期清扫
  *   retro.ts       每周复盘：返工原因归类，起草技能修改，人批准后生效
  *   handoff.ts     交接记录：每张单现在在等谁、卡住检测与自动恢复、负责人代为决定
- * 一层继承一层，Work 是最外层；其他模块照旧从这里导入类型和函数。
+ *   sentinel.ts    哨兵与启动恢复：运行健康、超时处理、失败重试、花费明细、重启后的对账
+ *   tools.ts       智能体工具：report_phase、comment_issue、ask_lead、load_skill 等 Hub 工具的注册
+ *   checks.ts      汇报与检查：执行完成的汇报、验证命令与逐条检查、模型验收、新一轮、提交代码
+ *   deliver.ts     交付：等 CI 与本地验证、安全护栏、独立评审、合并、冲突与 CI 修复、测试报告回填
+ *   actions.ts     合并后验收与人工操作：页面验收、重新评审、重跑 CI、手动合并、回滚、推到 GitHub
+ *   input.ts       运行的输入：任务说明、技能、续跑与催促提示、会话钩子
+ * 一层继承一层（按上面列的顺序，每个文件继承前一个），Work 是最外层；其他模块照旧从这里导入类型和函数。
+ * 实例字段一律放在 core：子类的字段在基类构造函数之后才初始化，而构造函数里会调用 reconcile、registerTools。
  */
 export * from "./work/core.ts";
-import { WorkCore } from "./work/core.ts";
+import { WorkInput } from "./work/input.ts";
 
-import { WorkLinear } from "./work/linear-sync.ts";
-
-import { WorkGoals } from "./work/goals.ts";
-
-import { WorkOnboard } from "./work/onboard.ts";
-
-import { WorkRecycle } from "./work/recycle.ts";
-
-import { WorkRetro } from "./work/retro.ts";
-
-import { WorkHandoff } from "./work/handoff.ts";
-
-export class Work extends WorkHandoff {}
+export class Work extends WorkInput {}

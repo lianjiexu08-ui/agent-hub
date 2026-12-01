@@ -107,9 +107,6 @@ export abstract class WorkHandoff extends WorkRetro {
     }
     return false;
   }
-  /** 等人超过期限：让项目负责人看一眼，代为决定。每次交接只问一次 */
-  /** 每张单最近找负责人代为决定的时间：同一张单一小时内最多问 3 次，防止「重试 → 又卡住 → 再问」空转 */
-  protected leadAsked = new Map<number, number[]>();
   protected async leadDecide(i: Issue, h: HandoffRow): Promise<boolean> {
     const L = this.leadOf(i), p = this.proj(i.projectId);
     if (!L || !p || !this.store.getAgent(L.agent)) return false;

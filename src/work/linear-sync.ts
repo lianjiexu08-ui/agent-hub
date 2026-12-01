@@ -58,9 +58,6 @@ export abstract class WorkLinear extends WorkCore {
   /** 曾被自动接手、现在已不在范围内 */
   protected linearAutoOut(i: Issue): boolean { return !!i.linear?.auto?.claimed && !this.linearAutoAllows(i); }
 
-  protected autoPassing = new Set<string>();
-  /** 跑的过程中又被触发（同步完成、设置又改了）：跑完再补一次，不能丢 */
-  protected autoPassAgain = new Set<string>();
   /**
    * 按自动执行范围过一遍项目里的 Linear 工作项，返回本次开始执行的数量。
    * - 进入范围（指派人命中 + 状态命中）且还没有智能体：按内容选研发角色，指派并开始执行。每次进入范围只触发一次，
