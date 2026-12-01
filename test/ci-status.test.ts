@@ -13,6 +13,7 @@ import { Linear } from "../src/linear.ts";
 import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
+import { tmpWs } from "./helpers.ts";
 
 test("汇总 check runs：失败优先，其次未完成；跳过算通过；没有 CI 记为 none", () => {
   const run = (name: string, status: string, conclusion: string | null) => ({ name, status, conclusion });
@@ -43,7 +44,7 @@ test("CI 失败：人合并被拦下并说明哪个 job；确认后可以仍然�
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 1] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
   const github = new GitHub(() => "tok", `http://127.0.0.1:${(server.address() as { port: number }).port}`);
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const p = work.saveProject({ name: "演示", key: "CI" });
   await work.connectRepo(p.id, "x/y");
   const v = await work.create({ projectId: p.id, title: "归一化", status: "backlog" });
@@ -99,7 +100,7 @@ test("人点合并遇到冲突：不受自动处理次数上限约束，总是�
     const settings = new Settings(store);
     const runtime = new Runtime(store, simulatedLLM({ delayMs: [200, 300] }), { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
     const github = new GitHub(() => "tok", `http://127.0.0.1:${(srv.address() as { port: number }).port}`);
-    const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+    const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
     const p = work.saveProject({ name: "演示", key: "MC" });
     await work.connectRepo(p.id, "x/y");
     const v = await work.create({ projectId: p.id, title: "归一化", status: "backlog" });
@@ -131,7 +132,7 @@ test("等 CI 期间：进度实时写进 PR，工作项不出现在「需要你�
     const settings = new Settings(store);
     const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 1] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
     const github = new GitHub(() => "tok", `http://127.0.0.1:${(srv.address() as { port: number }).port}`);
-    const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+    const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
     const p = work.saveProject({ name: "演示", key: "WC" });
     await work.connectRepo(p.id, "x/y");
     const v = await work.create({ projectId: p.id, title: "网关", status: "backlog" });
@@ -166,7 +167,7 @@ test("CI 未通过：交回开发智能体修复（附失败 job 链接），最
     const settings = new Settings(store);
     const runtime = new Runtime(store, simulatedLLM({ delayMs: [300, 400] }), { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
     const github = new GitHub(() => "tok", `http://127.0.0.1:${(srv.address() as { port: number }).port}`);
-    const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+    const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
     const p = work.saveProject({ name: "演示", key: "CF" });
     await work.connectRepo(p.id, "x/y");
     work.setLead(p.id, { mode: "on_demand", mergePolicy: "auto" });

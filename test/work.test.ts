@@ -16,6 +16,7 @@ import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
 import { assessRequirement } from "../src/quality.ts";
 import { nextRun } from "../src/automation.ts";
+import { tmpWs } from "./helpers.ts";
 
 const qas: QA[] = [];
 after(() => qas.forEach((q) => q.stop()));
@@ -26,7 +27,7 @@ function setup(opts: { reviewFailRate?: number; qaFail?: boolean | null } = {}) 
   const settings = new Settings(store);
   const notify = new Notifier(store, () => settings.get().notify);
   const github = new GitHub(() => null);
-  const workspace = new Workspace("/tmp/agent-hub-test-ws", () => null);
+  const workspace = new Workspace(tmpWs(), () => null);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5, 15], reviewFailRate: opts.reviewFailRate ?? 0 }), { maxConcurrency: 8, maxDepth: 3, maxHops: 3 });
   const work = new Work(store, runtime, { notify, settings, github, linear: new Linear(() => null), workspace, simulate: true });
   const qa = new QA(store, runtime, settings, (id) => work.proj(id), true, { stepMs: 2 });

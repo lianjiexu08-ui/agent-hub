@@ -4,8 +4,7 @@
  */
 import { byPriority } from "../priority.ts";
 import { pickDevRole } from "../roles.ts";
-import { pickState, type Linear, type LinearState } from "../linear.ts";
-import { join } from "node:path";
+import { pickState, type LinearState } from "../linear.ts";
 import { WorkCore, type Issue, type LinearAutoRun, ME, PRIORITY_LABEL, type Project, STATUS_LABEL, defaultLinear, flowOf, normalizeAutoRun, now, remoteStatusOf, sinceFor, WorkError } from "./core.ts";
 
 export abstract class WorkLinear extends WorkCore {

@@ -16,6 +16,7 @@ import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
 import { extractCriteria } from "../src/quality.ts";
 import { parsePlan, planDescription, planLayers, validatePlan, type PlanItem } from "../src/breakdown.ts";
+import { tmpWs } from "./helpers.ts";
 
 const item = (o: Partial<PlanItem> & { files?: string[] }): PlanItem => ({
   title: o.title ?? "一张单", goal: o.goal ?? "交付一件事", notes: "",
@@ -80,7 +81,7 @@ function setup() {
   for (const name of ["developer", "planner", "project-lead"]) store.upsertAgent(AgentSchema.parse({ name, description: name }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5, 15] }), { maxConcurrency: 8, maxDepth: 3, maxHops: 3 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: true });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
   const p = work.saveProject({ name: "演示", key: "BD" });
   const pp = work.proj(p.id)!;
   pp.repo = { fullName: "x/y", defaultBranch: "main" };

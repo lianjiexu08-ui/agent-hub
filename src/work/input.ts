@@ -5,7 +5,6 @@
 import type { Task } from "../types.ts";
 import { AREA_SKILLS, devArea } from "../roles.ts";
 import { DEFAULT_SKILLS } from "../settings.ts";
-import { join } from "node:path";
 import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { WorkActions } from "./actions.ts";
 

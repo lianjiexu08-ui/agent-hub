@@ -96,7 +96,6 @@ export function registerToolbox(runtime: Runtime, deps: { work: Work; workspace:
     const walk = (d: string, lv: number): string[] => {
       const out: string[] = [];
       for (const e of readdirSync(d, { withFileTypes: true }).filter((x) => x.name !== ".git").sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name)).slice(0, 200)) {
-        const rel = relative(dir, resolve(d, e.name));
         out.push(`${"  ".repeat(lv - 1)}${e.name}${e.isDirectory() ? "/" : ""}`);
         if (e.isDirectory() && lv < (depth ?? 1)) out.push(...walk(resolve(d, e.name), lv + 1));
       }

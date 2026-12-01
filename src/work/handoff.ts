@@ -4,8 +4,6 @@
  */
 import { classify, sameWait, type Facts, type Wait } from "../handoff.ts";
 import type { HandoffRow } from "../db.ts";
-import { type GitHub } from "../github.ts";
-import { join } from "node:path";
 import { WorkRetro } from "./retro.ts";
 
 import { type Issue, MAX_CYCLES, TERMINAL, baseOf, deliveryOf, now } from "./core.ts";

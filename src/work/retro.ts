@@ -2,14 +2,10 @@
  * 每周复盘：返工原因归类，起草技能修改，人批准后生效
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
-import { byPriority } from "../priority.ts";
-import { pickDevRole } from "../roles.ts";
 import { parseRetro, retroPrompt, SKILL_MAX, type Retro, type ReworkEvent } from "../retro.ts";
-import { join } from "node:path";
-import { createHash } from "node:crypto";
 import { WorkRecycle } from "./recycle.ts";
 
-import { type Issue, type Lead, ME, STATUS_LABEL, TERMINAL, modelLabel, now, WorkError } from "./core.ts";
+import { ME, modelLabel, now, WorkError } from "./core.ts";
 export abstract class WorkRetro extends WorkRecycle {
   /**
    * 从一次失败的经历里学习（参考 Hindsight 的 retain → observation）：

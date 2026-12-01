@@ -13,6 +13,7 @@ import { Linear } from "../src/linear.ts";
 import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
+import { tmpWs } from "./helpers.ts";
 
 const created: { path: string; body: Record<string, unknown> }[] = [];
 const existing = new Set(["me/taken"]);
@@ -51,7 +52,7 @@ function setup() {
   g.github = { connected: true, method: "pat", login: "me", scopes: ["repo"], repos: ["me/old"], tokenHint: "ghp_…test", connectedAt: new Date().toISOString() };
   store.docPut("settings", "global", { id: "global", ...g });
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 1] }), { maxConcurrency: 2, maxDepth: 2, maxHops: 2 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => "ghp_test", base), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => "ghp_test", base), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   return { work, settings };
 }
 

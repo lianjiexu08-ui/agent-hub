@@ -3,10 +3,9 @@
  */
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFileSync } from "node:child_process";
 import { Store } from "../src/db.ts";
 import { Runtime } from "../src/runtime.ts";
 import { Settings } from "../src/settings.ts";
@@ -38,14 +37,6 @@ function setup(opt: { simulate?: boolean } = {}) {
 }
 const setDelivery = (s: ReturnType<typeof setup>, dv: Record<string, unknown>) => { const pp = s.work.proj(s.p.id)!; pp.delivery = { baseBranch: "", mode: "pr", localPath: "", afterMerge: "", ...dv } as never; s.work["saveProj"](pp); };
 const log = (s: ReturnType<typeof setup>, key: string) => s.work.detail(key).activity.map((a: { body: string }) => a.body).join("\n");
-/** 在工作项目录里建一个有一次提交的 git 仓库 */
-function gitDir(s: ReturnType<typeof setup>, key: string) {
-  const dir = s.work["workspace"].dir(s.work.proj(s.p.id)!, key);
-  mkdirSync(dir, { recursive: true });
-  const git = (...a: string[]) => execFileSync("git", a, { cwd: dir, stdio: "ignore" });
-  git("init", "-q"); git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x");
-  return execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
-}
 
 
 function withQa(s: ReturnType<typeof setup>) {
@@ -104,7 +95,7 @@ test("单会话流程：项目没配验证命令时，仍由模型验收把关",
   const n = withQa(s);
   
   const v = await s.work.create({ projectId: s.p.id, title: "批量导入", description: DESC, assignee: "developer", status: "todo" });
-  const i = await run(s, v.key);
+  await run(s, v.key);
   assert.equal(n.queued, 1);
   stop(s);
 });

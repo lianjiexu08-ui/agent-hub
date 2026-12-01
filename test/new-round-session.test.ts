@@ -13,6 +13,7 @@ import { Linear } from "../src/linear.ts";
 import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { AgentSchema } from "../src/types.ts";
+import { tmpWs } from "./helpers.ts";
 
 async function setup(rt = "pi deepseek/deepseek-v4-pro") {
   const store = new Store(":memory:");
@@ -20,7 +21,7 @@ async function setup(rt = "pi deepseek/deepseek-v4-pro") {
   const settings = new Settings(store);
   const runtime = new Runtime(store, { create: async () => { throw new Error("不调模型"); } }, { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
   runtime.cli = { run: () => new Promise(() => {}) };
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: true });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
   const p = work.saveProject({ name: "演示", key: "NR" });
   const v = await work.create({ projectId: p.id, title: "批量导入", description: "从 CSV 导入。\n\n验收标准：\n- 支持四列\n- 错误行提示行号", status: "backlog" });
   const i = work.find(v.key);

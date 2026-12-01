@@ -13,6 +13,7 @@ import { Linear } from "../src/linear.ts";
 import { Workspace } from "../src/workspace.ts";
 import { Work, modelLabel } from "../src/work.ts";
 import { AgentSchema } from "../src/types.ts";
+import { tmpWs } from "./helpers.ts";
 
 const GOOD = "从 CSV 批量创建工作项。\n\n验收标准：\n- 支持标题、描述、负责人、优先级四列\n- 格式错误的行给出行号提示，其余行照常导入\n- 一次最多 500 行";
 
@@ -31,7 +32,7 @@ function setup(opt: { agent?: Record<string, unknown>; fail?: boolean; escalatio
   if (opt.escalation) settings.patch({ escalation: opt.escalation as never });
   const runtime = new Runtime(store, { create: async () => { throw new Error("不应调用内置模型"); } }, { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
   runtime.cli = cli;
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: true });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
   const p = work.saveProject({ name: "演示", key: "ES" });
   const run = async (preset: Record<string, unknown> = {}) => {
     const v = await work.create({ projectId: p.id, title: "批量导入", description: GOOD, status: "backlog" });

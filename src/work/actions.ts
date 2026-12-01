@@ -2,9 +2,6 @@
  * 合并后验收与人工操作：页面验收、重新评审、重跑 CI、手动合并、回滚、推到 GitHub
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
-import { type GitHub } from "../github.ts";
-import { type Linear } from "../linear.ts";
-import { join } from "node:path";
 import { WorkDeliver } from "./deliver.ts";
 
 import { CiAfterSync, ME, STATUS_LABEL, WorkError, isMergeConflict, now } from "./core.ts";

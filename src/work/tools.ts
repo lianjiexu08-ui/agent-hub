@@ -4,7 +4,6 @@
  */
 import { z } from "zod";
 import type { Task } from "../types.ts";
-import { join } from "node:path";
 import { WorkSentinel } from "./sentinel.ts";
 
 import { type Issue, PHASES, PHASE_LABEL, PRIORITY_LABEL, STATUS_LABEL } from "./core.ts";

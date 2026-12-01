@@ -14,6 +14,7 @@ import { Work } from "../src/work.ts";
 import { QA } from "../src/qa.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
+import { tmpWs } from "./helpers.ts";
 
 const qas: QA[] = [];
 after(() => qas.forEach((q) => q.stop()));
@@ -23,7 +24,7 @@ function setup(delayMs: [number, number] = [2, 6]) {
   for (const name of ["developer", "tester", "project-lead"]) store.upsertAgent(AgentSchema.parse({ name, description: name }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs, reviewFailRate: 0 }), { maxConcurrency: 8, maxDepth: 3, maxHops: 3 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: true });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
   const qa = new QA(store, runtime, settings, (id) => work.proj(id), true, { stepMs: 1 });
   qa.forceFail = false;
   work.qa = qa;

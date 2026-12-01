@@ -2,7 +2,6 @@
  * 新项目自动接入：检查仓库、试跑命令、起草项目知识、逐项采纳
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
-import { type GitHub } from "../github.ts";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { inspectDir, type Onboard, type OnboardItem } from "../onboard.ts";

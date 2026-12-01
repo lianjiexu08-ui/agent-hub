@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "../src/db.ts";
 import { Settings } from "../src/settings.ts";
+import { tmpWs } from "./helpers.ts";
 
 test("新内置技能「界面视觉设计」自动加入，前端规范要求加载它", () => {
   const store = new Store(":memory:");
@@ -34,7 +35,7 @@ test("常驻技能正文直接进提示，其余技能只列目录", async () =>
   const store = new Store(":memory:");
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 2] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: true });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
   const extra = (work as unknown as { systemExtra: (t: unknown, a: { skills: string[] }) => string }).systemExtra({}, { skills: ["ui-visual-design", "git-pr-workflow"] });
   assert.match(extra, /必须遵守的技能规范[\s\S]*截图自查/);
   assert.match(extra, /可用技能[\s\S]*git-pr-workflow/);

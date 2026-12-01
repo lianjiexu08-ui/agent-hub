@@ -17,7 +17,7 @@ import { costOf } from "./pricing.ts";
 import { priorityRank } from "./priority.ts";
 import { PrioritySlots } from "./slots.ts";
 import { builtinReceipt, recordReceipt } from "./receipt.ts";
-import { backoffMs, CLI_RETRY_MS, downKind, downUntil, isTransientError, providerDown, quotaReset, retryInPlace, sleep } from "./transient.ts";
+import { backoffMs, CLI_RETRY_MS, downKind, downUntil, isTransientError, providerDown, retryInPlace, sleep } from "./transient.ts";
 
 /** 非内置运行底座（Claude Code 等 CLI）的执行器 */
 export interface CliExecutor {

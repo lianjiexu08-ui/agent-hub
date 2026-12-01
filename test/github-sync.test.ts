@@ -14,6 +14,7 @@ import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
+import { tmpWs } from "./helpers.ts";
 
 type GhI = { number: number; title: string; body: string; state: "open" | "closed"; state_reason: string | null; labels: { name: string }[]; updated_at: string };
 const sinceSeen: string[] = [];
@@ -55,7 +56,7 @@ test("GitHub：分页导入全部 open issue；远端关闭 / not planned / 重�
   const settings = new Settings(store);
   const github = new GitHub(() => "ghp_test", base);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 2] }), { maxConcurrency: 2, maxDepth: 2, maxHops: 2 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const p = work.saveProject({ name: "GH", key: "GH" });
   await work.connectRepo(p.id, "o/r");
 
@@ -85,7 +86,7 @@ test("GitHub：完成全流程进入待审核时打 in-review 标签，完成后
   const settings = new Settings(store);
   const github = new GitHub(() => "ghp_test", base);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 2] }), { maxConcurrency: 2, maxDepth: 2, maxHops: 2 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const p = work.saveProject({ name: "REV", key: "REV" });
   await work.connectRepo(p.id, "o/r");
   await work.sync(p.id);

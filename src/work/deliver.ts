@@ -2,10 +2,9 @@
  * 交付：等 CI 与本地验证、安全护栏、独立评审、合并、冲突与 CI 修复、测试报告回填
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
-import type { Agent, Task } from "../types.ts";
+import type { Task } from "../types.ts";
 import { CHECK_LABEL, parseJudgements } from "../breakdown.ts";
-import { failureExcerpt, type CiStatus, type GitHub } from "../github.ts";
-import { type Linear } from "../linear.ts";
+import { failureExcerpt, type CiStatus } from "../github.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { WorkChecks } from "./checks.ts";
@@ -220,7 +219,6 @@ export abstract class WorkDeliver extends WorkChecks {
       }
       this.addComment(i.id, "system", "system", `🧪 ${why}：在工作目录执行 \`${cmd}\``);
       const t0 = Date.now();
-      const key = this.key(i);
       // 和预览一样传工作项标识：项目可以据此隔离测试库，几张单同时验证互不干扰
       const r = await this.workspace.runIn(dir, cmd, 30 * 60_000, { HUB_ISSUE_KEY: this.hubKey(i), HUB_ISSUE_SLUG: this.hubKey(i).toLowerCase().replace(/[^a-z0-9]+/g, "_"), CI: "true" });
       const secs = Math.round((Date.now() - t0) / 1000);

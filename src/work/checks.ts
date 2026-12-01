@@ -2,9 +2,9 @@
  * 汇报与检查：执行完成的汇报、验证命令与逐条检查、模型验收、新一轮、提交代码
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
-import type { Agent, Task } from "../types.ts";
-import { CHECK_LABEL, testRef, type CheckResult, type PlanCriterion } from "../breakdown.ts";
-import { failureExcerpt, type GitHub } from "../github.ts";
+import type { Task } from "../types.ts";
+import { CHECK_LABEL, testRef, type CheckResult } from "../breakdown.ts";
+import { failureExcerpt } from "../github.ts";
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { sandboxAvailable, sandboxProfile, writablePaths } from "../sandbox.ts";
@@ -314,7 +314,6 @@ export abstract class WorkChecks extends WorkTools {
     if (!p?.repo || !cmd || dv?.precheck === false || this.simulate) return null;
     const dir = this.workspace.dir(p, this.hubKey(i));
     if (!existsSync(dir)) return null;
-    const key = this.key(i);
     const head = await this.workspace.runIn(dir, "git rev-parse HEAD", 30_000);
     const sha = head.ok ? head.output.trim() : "";
     this.addComment(i.id, "system", "system", `🧪 验收前先跑本地验证：\`${cmd}\``);

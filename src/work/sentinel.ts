@@ -2,7 +2,6 @@
  * 哨兵与启动恢复：运行健康、超时处理、失败重试、花费明细、重启后的对账
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
-import { type GitHub } from "../github.ts";
 import { WorkHandoff } from "./handoff.ts";
 
 import { type Issue, PHASE_LABEL, type Phase, modelLabel, now } from "./core.ts";

@@ -8,32 +8,27 @@
  * - 交付时合并前做一次独立评审，要求修改就交回去；涉及界面的单合并后再做页面验收
  * 人只在红线（受保护路径、测试 / CI 没过）和最终验收时参与，其余由 AI（含项目负责人）完成。
  */
-import { z } from "zod";
 import type { Store } from "../db.ts";
 import type { Runtime } from "../runtime.ts";
 import type { Agent, HubEvent, Task } from "../types.ts";
-import { assessRequirement, extractCriteria } from "../quality.ts";
+import { assessRequirement } from "../quality.ts";
 import { byPriority, priorityRank } from "../priority.ts";
-import { AREA_SKILLS, devArea, pickDevRole } from "../roles.ts";
-import { goalFiles, summarize, type Goal, type GoalIssue } from "../goals.ts";
-import { breakdownPrompt, CHECK_LABEL, parseJudgements, parsePlan, planDescription, planLayers, retryPrompt, testRef, validatePlan, type CheckResult, type PlanCriterion, type PlanItem, type PlanScope } from "../breakdown.ts";
-import { classify, sameWait, type Facts, type Wait } from "../handoff.ts";
-import { parseRetro, retroPrompt, SKILL_MAX, type Retro, type ReworkEvent } from "../retro.ts";
+import { devArea, pickDevRole } from "../roles.ts";
+import { type Goal } from "../goals.ts";
+import { type CheckResult, type PlanCriterion, type PlanScope } from "../breakdown.ts";
+import { type Wait } from "../handoff.ts";
 import type { HandoffRow } from "../db.ts";
 import type { Notifier } from "../notify.ts";
-import { DEFAULT_SKILLS, type Settings } from "../settings.ts";
-import { failureExcerpt, type CiStatus, type GitHub } from "../github.ts";
-import { pickState, statusForStateType, type Linear, type LinearState } from "../linear.ts";
+import { type Settings } from "../settings.ts";
+import { type CiStatus, type GitHub } from "../github.ts";
+import { type Linear, type LinearState } from "../linear.ts";
 import type { Workspace } from "../workspace.ts";
 import { backoffMs, isTransientError, quotaReset, balanceExhausted } from "../transient.ts";
 export { quotaReset };
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
 import { findLeftovers, reapLeftovers, type Leftover } from "../reaper.ts";
-import { inspectDir, type Onboard, type OnboardItem } from "../onboard.ts";
-import { sandboxAvailable, sandboxProfile, writablePaths } from "../sandbox.ts";
+import { type Onboard } from "../onboard.ts";
 import { createHash, randomUUID } from "node:crypto";
-import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 
 export const PHASES = ["understand", "plan", "do", "test", "review"] as const;
 export type Phase = (typeof PHASES)[number];
