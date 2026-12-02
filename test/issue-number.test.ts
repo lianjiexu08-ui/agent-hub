@@ -27,10 +27,10 @@ test("已经重复的编号：开过工的保留，没开工的换新编号并�
   z.number = x.number;
   for (const i of [y, z]) store.docPut("issues", i.id, i);
   const out = (work as unknown as { fixDuplicateNumbers: () => string[] }).fixDuplicateNumbers();
-  const byId = (i: { id: number }) => work.issues().find((x) => x.id === i.id)!;
+  const byId = (i: { id: number }) => work["issues"]().find((x) => x.id === i.id)!;
   const hub = [x, y, z].map((i) => work.hubKey(byId(i)));
   assert.equal(new Set(hub).size, 3, `编号各不相同：${hub.join(",")}`);
   assert.equal(hub[1], "NUM-1", "开过工的那张保留原编号（工作目录和分支已经按它建了），哪怕它不是最早建的");
   assert.equal(out.length, 2, "x、z 都没开工，各换一个新编号");
-  assert.match(work.comments(x.id).map((c) => c.body).join("\n"), /编号 NUM-1 和别的单重复了/);
+  assert.match(work["comments"](x.id).map((c) => c.body).join("\n"), /编号 NUM-1 和别的单重复了/);
 });
