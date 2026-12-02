@@ -5,17 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { Store } from "../src/db.ts";
-import { Runtime } from "../src/runtime.ts";
-import { Settings } from "../src/settings.ts";
-import { Notifier } from "../src/notify.ts";
-import { GitHub } from "../src/github.ts";
-import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
-import { Work } from "../src/work.ts";
-import { simulatedLLM } from "../src/simulate.ts";
-import { AgentSchema } from "../src/types.ts";
-import { tmpWs } from "./helpers.ts";
+import { setupWork } from "./helpers.ts";
 
 async function scenario(afterSync: "success" | "failure", checksDelay = 0) {
   let head = "old0001";
@@ -38,12 +28,11 @@ async function scenario(afterSync: "success" | "failure", checksDelay = 0) {
     send({}, 404);
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
-  const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "d" }));
-  const settings = new Settings(store);
-  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
-  const github = new GitHub(() => "tok", `http://127.0.0.1:${(srv.address() as { port: number }).port}`);
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
+  const { store, runtime, work } = setupWork({
+    agents: [{ name: "developer", description: "d" }],
+    delayMs: [5000, 6000], maxConcurrency: 2, maxDepth: 1, maxHops: 1,
+    githubToken: "tok", githubBase: `http://127.0.0.1:${(srv.address() as { port: number }).port}`,
+  });
   work.syncPollMs = 20;
   const p = work.saveProject({ name: "演示", key: "MS" });
   await work.connectRepo(p.id, "x/y");

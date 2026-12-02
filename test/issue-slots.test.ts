@@ -4,24 +4,14 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Store } from "../src/db.ts";
-import { Runtime } from "../src/runtime.ts";
-import { Settings } from "../src/settings.ts";
-import { Notifier } from "../src/notify.ts";
-import { GitHub } from "../src/github.ts";
-import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
-import { Work } from "../src/work.ts";
-import { simulatedLLM } from "../src/simulate.ts";
-import { AgentSchema } from "../src/types.ts";
+import { setupWork } from "./helpers.ts";
 
 async function setup(limit: number) {
-  const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "d" }));
-  const settings = new Settings(store);
+  const { store, settings, runtime, work } = setupWork({
+    agents: [{ name: "developer", description: "d" }],
+    delayMs: [8000, 9000], maxDepth: 1, maxHops: 1, simulate: true,
+  });
   settings.patch({ concurrency: { ...settings.get().concurrency, issues: limit } } as never);
-  const runtime = new Runtime(store, simulatedLLM({ delayMs: [8000, 9000] }), { maxConcurrency: 8, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-slot-ws", () => null), simulate: true });
   const p = work.saveProject({ name: "演示", key: "SL" });
   const keys: string[] = [];
   for (let n = 0; n < 4; n++) {

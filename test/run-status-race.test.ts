@@ -4,23 +4,13 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Store } from "../src/db.ts";
-import { Runtime } from "../src/runtime.ts";
-import { Settings } from "../src/settings.ts";
-import { Notifier } from "../src/notify.ts";
-import { GitHub } from "../src/github.ts";
-import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
-import { Work } from "../src/work.ts";
-import { simulatedLLM } from "../src/simulate.ts";
-import { AgentSchema } from "../src/types.ts";
+import { setupWork } from "./helpers.ts";
 
 function setup() {
-  const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "d" }));
-  const settings = new Settings(store);
-  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-race-ws", () => null), simulate: true });
+  const { store, work, runtime } = setupWork({
+    agents: [{ name: "developer", description: "d" }],
+    delayMs: [5000, 6000], maxConcurrency: 2, maxDepth: 1, maxHops: 1, simulate: true,
+  });
   return { store, work, runtime };
 }
 

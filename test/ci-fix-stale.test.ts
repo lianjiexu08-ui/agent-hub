@@ -4,26 +4,13 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Store } from "../src/db.ts";
-import { Runtime } from "../src/runtime.ts";
-import { Settings } from "../src/settings.ts";
-import { Notifier } from "../src/notify.ts";
-import { GitHub } from "../src/github.ts";
-import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
-import { Work } from "../src/work.ts";
-import { simulatedLLM } from "../src/simulate.ts";
-import { AgentSchema } from "../src/types.ts";
-import { tmpWs } from "./helpers.ts";
+import { setupWork } from "./helpers.ts";
 
 function setup(opt: { local?: boolean; infra?: boolean }) {
-  const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
-  const settings = new Settings(store);
-  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
-  const workspace = new Workspace(tmpWs(), () => null);
+  const { store, workspace, work } = setupWork({
+    agents: ["developer"], delayMs: [5000, 6000], maxConcurrency: 1, maxDepth: 1, maxHops: 1,
+  });
   (workspace as unknown as { head: () => Promise<string> }).head = async () => "abc1234";
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace, simulate: false });
   const p = work.saveProject({ name: "演示", key: "CF", ...(opt.local ? { delivery: { ci: "local", testCmd: "true" } } : {}) });
   return { work, store, p };
 }
