@@ -8,6 +8,7 @@ import { failureExcerpt, type CiStatus } from "../github.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { WorkChecks } from "./checks.ts";
+import { devArea } from "../roles.ts";
 
 import { CiAfterSync, type Issue, ME, type Project, WorkError, baseOf, ciReadError, defaultLead, deliveryOf, globMatch, isMergeConflict, now, addRework, reworkCount } from "./core.ts";
 export abstract class WorkDeliver extends WorkChecks {
@@ -24,6 +25,9 @@ export abstract class WorkDeliver extends WorkChecks {
       if (out && typeof out === "object") this.addComment(i.id, "system", "system", `⚠ 交付代码与本地开发分支冲突：${out.conflict.join("、")}，需要处理后才能合并`);
       i = this.getIssue(i.id) ?? i;
     }
+    // 无代码交付：工作区干净、分支相对基线也没有新提交（纯运维 / 重启 / 验证 / 调研类单）。
+    // 这类单没有可合并的代码，按「无代码交付」完成生命周期，不退回执行、也不要求负责人决定。
+    if (!i.pr && await this.noCodeDelivery(i)) return;
     // 再登记也没拿到 PR：退回执行阶段，让智能体检查 git 状态后重新提交（只兜一次）
     if (await this.missingPr(i)) return;
     const key = this.key(i);
@@ -143,6 +147,37 @@ export abstract class WorkDeliver extends WorkChecks {
     this.addComment(i.id, L.agent, "lead", lines.join("\n"));
     this.save(i);
     this.emit("lead");
+  }
+
+  /**
+   * 无代码交付：工作目录里没有可提交的改动、分支相对基线也没有新提交（纯运维 / 重启 / 验证 / 调研类单）。
+   * 这类单没有可合并的代码，按「无代码交付」完成生命周期：不退回执行，也不要求负责人决定。
+   * 判定可审计：在评论里写明「无代码改动，按无代码交付完成」，附 git status 与 rev-list 证据。
+   * 返回是否已按无代码交付处理。
+   */
+  protected async noCodeDelivery(i: Issue): Promise<boolean> {
+    if (i.pr || this.simulate || !i.assignee) return false;
+    // 只对运维类的单（重启、验证、排查）：开发单没改出代码多半是没做成，照旧退回执行，不能悄悄关单
+    if (i.assignee !== "devops" && devArea(i) !== "devops") return false;
+    const p = this.proj(i.projectId);
+    if (!p?.repo || !this.workspace.enabledFor(p, this.store.getAgent(i.assignee))) return false;
+    const diff = await this.workspace.noDiff(p, this.hubKey(i)).catch(() => null);
+    if (!diff || !diff.clean || diff.ahead !== 0) return false;
+    const key = this.key(i);
+    const dir = this.workspace.dir(p, this.hubKey(i));
+    this.addComment(i.id, "system", "system", `无代码改动，按无代码交付完成。\n\n工作目录 ${dir} 相对基线 origin/${diff.base} 没有新提交（\`git rev-list --count origin/${diff.base}..HEAD\` = ${diff.ahead}），工作区也干净。\n\ngit 状态证据（\`git status --porcelain\`）：\n\`\`\`\n${diff.status || "（空）"}\n\`\`\``);
+    i.status = "done";
+    i.phase = null;
+    i.lifecycleDone = true;
+    i.resumeFrom = null;
+    this.save(i);
+    await this.syncStatusRemote(i).catch(() => []);
+    this.releaseDependents(i.id);
+    this.recycle(i, "无代码交付，工作项完成");
+    this.leadLog(p, `✅ ${key} 无代码改动，按无代码交付完成`);
+    this.notify.push("review", `${key} 无代码交付完成`, `${i.title}：工作区无 diff，无需合并代码。`, key);
+    this.emit("issue");
+    return true;
   }
 
   /**

@@ -189,6 +189,27 @@ export class Workspace {
   /** 工作项工作目录当前的提交（没有工作目录时 null） */
   head(p: Proj, key: string): Promise<string | null> { return git(["rev-parse", "HEAD"], this.dir(p, key)).catch(() => null); }
 
+  /**
+   * 工作目录「无 diff」判定：没有可提交的改动（Hub 自己写进的配置除外），分支相对基线也没有新提交。
+   * 纯运维 / 重启 / 验证 / 调研类单没有可合并的代码，据此按「无代码交付」完成生命周期。
+   * 返回 null 表示无法判定（没有工作目录或 git 不可用）。
+   */
+  async noDiff(p: Proj, key: string): Promise<{ clean: boolean; ahead: number; base: string; status: string } | null> {
+    const dir = this.dir(p, key);
+    if (!existsSync(join(dir, ".git"))) return null;
+    const base = baseOfP(p);
+    // 基线取到最新，保证 rev-list 比较的是当前主干（失败不致命：提交都推不上去，比较自然也不会成立）
+    await git(["fetch", this.baseSrc(p), `+refs/heads/${base}:refs/remotes/origin/${base}`], dir).catch(() => {});
+    const status = await git(["status", "--porcelain"], dir).catch(() => null);
+    if (status === null) return null;
+    const aheadStr = await git(["rev-list", "--count", `origin/${base}..HEAD`], dir).catch(() => null);
+    if (aheadStr === null) return null;
+    const ahead = Number(aheadStr.trim()) || 0;
+    // 排除 Hub 运行时写进工作目录的配置（含任务令牌）：它们不算本次交付的改动
+    const meaningful = status.split("\n").map((l) => l.trim()).filter(Boolean).filter((l) => !HUB_FILES.some((f) => l.endsWith(f)));
+    return { clean: meaningful.length === 0, ahead, base, status: status.trim() };
+  }
+
   private baseSrc(p: Proj) { return isLocal(p) ? p.delivery!.localPath! : this.url(p); }
 
   /**

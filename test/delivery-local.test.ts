@@ -76,6 +76,28 @@ test("本地交付：冲突时撤销合并，本机仓库保持原样", async ()
   assert.equal(git(local, "status", "--porcelain"), "", "不留半合并状态");
 });
 
+test("无 diff 判定：新工作区干净且无新提交；有改动或已提交都不算无 diff", async () => {
+  const { ws, p } = setup();
+  const dir = await ws.prepare(p, "OPS-12");
+  // 刚准备完：工作区干净，分支相对基线没有新提交
+  const clean = await ws.noDiff(p, "OPS-12");
+  assert.ok(clean, "能判定");
+  assert.equal(clean.clean, true);
+  assert.equal(clean.ahead, 0);
+  assert.equal(clean.status, "");
+  // 改了没提交：有 diff
+  writeFileSync(join(dir, "app.txt"), "changed\n");
+  const dirty = await ws.noDiff(p, "OPS-12");
+  assert.ok(dirty);
+  assert.equal(dirty.clean, false, "有未提交改动不算无 diff");
+  // 提交后：工作区干净但分支有新提交，也不该按无代码交付
+  await ws.commitAndPush(p, "OPS-12", "OPS-12: 改 app");
+  const committed = await ws.noDiff(p, "OPS-12");
+  assert.ok(committed);
+  assert.equal(committed.clean, true);
+  assert.equal(committed.ahead, 1, "分支相对基线有 1 个新提交");
+});
+
 test("本地交付：共享仓库只有一个主干来源——<base> 是 origin/<base> 的符号引用，origin 指向本机仓库（OPS-464）", async () => {
   const { ws, p, local } = setup();
   const dir = await ws.prepare(p, "OPS-464");

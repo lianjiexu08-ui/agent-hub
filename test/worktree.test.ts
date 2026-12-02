@@ -15,7 +15,7 @@ import { AgentSchema } from "../src/types.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function setup(prepare: () => Promise<string>) {
+function setup(prepare: () => Promise<string>, noDiff: () => Promise<{ clean: boolean; ahead: number; base: string; status: string } | null> = async () => ({ clean: false, ahead: 1, base: "main", status: "M app.txt" })) {
   const store = new Store(":memory:");
   store.upsertAgent(AgentSchema.parse({ name: "backend-dev", runtime: "claude-code" }));
   const settings = new Settings(store);
@@ -26,6 +26,8 @@ function setup(prepare: () => Promise<string>) {
     prepare: async (_p: unknown, key: string) => { const d = await prepare(); ready.add(key); return d; },
     dir: (_p: unknown, key: string) => `/tmp/wt/${key}`,
     commitAndPush: async () => null,
+    noDiff,
+    remove: async () => true,
   } as unknown as Workspace;
   const runtime = new Runtime(store, { create: async () => { throw new Error("不应调用内置模型"); } }, { maxConcurrency: 4, maxDepth: 2, maxHops: 2 });
   const cli: CliExecutor = { async run(task) { seenAtStart.push(ready.size > 0); await sleep(5); return { result: `完成 ${task.id}` }; } };
@@ -59,6 +61,7 @@ test("worktree：准备失败时不启动，退回待办并说明原因", async 
 });
 
 test("生命周期走完却没有 PR：退回执行阶段重新提交（只自动处理 1 次）", async () => {
+  // 有 diff（提交失败）的兜底场景：默认 noDiff 返回「有改动」，仍走原来的退回逻辑
   const { work, store, projectId } = setup(async () => "/tmp/wt");
   const v = await work.create({ projectId, title: "工作台", status: "backlog", assignee: "backend-dev" });
   for (const t of store.listTasks({ status: "running" })) work["runtime"].cancel(t.id);
@@ -78,4 +81,35 @@ test("生命周期走完却没有 PR：退回执行阶段重新提交（只自�
   await work["afterDeliver"](work.find(v.key));
   assert.equal(started.length, 1, "第二次不再自动退回，交给人");
   assert.equal(work.find(v.key).status, "in_review");
+});
+
+test("无代码交付：工作区没有 diff 时按无代码交付完成，不退回执行、不要求负责人决定", async () => {
+  const { work, store, projectId } = setup(async () => "/tmp/wt", async () => ({ clean: true, ahead: 0, base: "main", status: "" }));
+  store.upsertAgent(AgentSchema.parse({ name: "devops", runtime: "claude-code" }));
+  const v = await work.create({ projectId, title: "重启测试环境", status: "backlog", assignee: "devops" });
+  for (const t of store.listTasks({ status: "running" })) work["runtime"].cancel(t.id);
+  const i = work.find(v.key);
+  Object.assign(i, { status: "in_review", lifecycleDone: true, cycle: 1, pr: null });
+  store.docPut("issues", i.id, i);
+  const started: string[] = [];
+  work["startRun"] = async () => { started.push("run"); return null; };
+  await work["afterDeliver"](work.find(v.key));
+  const a = work.find(v.key);
+  assert.equal(a.status, "done", "无代码交付直接完成");
+  assert.equal(a.lifecycleDone, true);
+  assert.equal(started.length, 0, "不退回执行阶段");
+  assert.ok(work.detail(v.key).activity.some((c) => /无代码改动，按无代码交付完成/.test(c.body)), "写明了无代码交付的评论");
+});
+
+test("无代码交付只对运维类的单：开发单没改出代码照旧退回执行，不悄悄关单", async () => {
+  const { work, store, projectId } = setup(async () => "/tmp/wt", async () => ({ clean: true, ahead: 0, base: "main", status: "" }));
+  const v = await work.create({ projectId, title: "接口超时", status: "backlog", assignee: "backend-dev" });
+  for (const t of store.listTasks({ status: "running" })) work["runtime"].cancel(t.id);
+  const i = work.find(v.key);
+  Object.assign(i, { status: "in_review", lifecycleDone: true, cycle: 1, pr: null });
+  store.docPut("issues", i.id, i);
+  work["startRun"] = async () => null;
+  await work["afterDeliver"](work.find(v.key));
+  assert.notEqual(work.find(v.key).status, "done", "开发单不按无代码交付完成");
+  assert.ok(!work.detail(v.key).activity.some((c) => /按无代码交付完成/.test(c.body)));
 });
