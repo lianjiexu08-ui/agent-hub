@@ -301,6 +301,7 @@ export class QA implements QAPort {
     return `测试环境 ${a.env} 一次只跑一个页面验收`;
   }
   tick() {
+    if (this.settings.get().paused) return; // 暂停流转：排着的验收不开始
     const s = this.settings.get().qa;
     let changed = false;
     const running = this.runs().filter((r) => r.status === "running");

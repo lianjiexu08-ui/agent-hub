@@ -378,7 +378,7 @@ export abstract class WorkCore {
   constructor(store: Store, runtime: Runtime, deps: { notify: Notifier; settings: Settings; github: GitHub; linear: Linear; workspace: Workspace; simulate: boolean }) {
     this.store = store;
     this.runtime = runtime;
-    this.notify = deps.notify;
+    this.notify = this.gateNotify(deps.notify);
     this.settings = deps.settings;
     this.github = deps.github;
     this.linear = deps.linear;
@@ -443,6 +443,33 @@ export abstract class WorkCore {
       if (!st.length) this.hubOps.delete(issueId);
       this.queueTrack(issueId);
     }
+  }
+  /**
+   * 「需要你处理」类的通知先过交接记录：发通知的那一刻球不在人手里（负责人代为决定、Hub 在收尾、智能体在改），就不发。
+   * 原来散在交付、卡住等各处直接发，单子进了待审核或卡住就发，同一张单发十几条，大多是负责人一分钟内就接手的（12-02 未读 100 条）。
+   * 真正转成等人时由 track() 统一发一次（见 handoff.ts）。只拦标题里写着「需要你 / 等你」的；完成、上线等告知类照发
+   */
+  protected gateNotify(n: Notifier): Notifier {
+    const push = n.push.bind(n);
+    const gated = Object.create(n) as Notifier;
+    gated.push = (kind, title, body, key) => {
+      if (!key || (kind !== "review" && kind !== "guard") || !/需要你|等你/.test(title)) return push(kind, title, body, key);
+      // 发通知的调用方通常刚保存，交接记录在下一轮才重新判定：稍等再看
+      setTimeout(() => {
+        let id: number | null = null;
+        try { id = this.find(key).id; } catch { return; }
+        if (this.waitOf(id)?.to === "human") push(kind, title, body, key);
+      }, 100).unref?.();
+    };
+    return gated;
+  }
+  /** 转成等人时统一发的通知：标题按原因归类 */
+  protected notifyHumanWait(issueId: number, code: string, reason: string) {
+    const i = this.getIssue(issueId);
+    if (!i) return;
+    const key = this.key(i);
+    const title = code === "accept" ? `${key} 等你最终验收` : code === "merge" ? `${key} 等你验收并合并` : code === "stuck" ? `${key} 卡住了，需要你处理` : code.startsWith("guard-") ? `${key} 被安全护栏拦下，需要你确认` : `${key} 需要你处理`;
+    this.notify.push(code.startsWith("guard-") ? "guard" : "review", title, `${i.title}：${reason}`, key);
   }
   protected trackQueue = new Set<number>();
   /** 状态可能变了：这一轮同步代码跑完后重新判定一次（合并同一轮里的多次保存，也避开改到一半的中间状态） */
@@ -1369,7 +1396,7 @@ export abstract class WorkCore {
     const limit = this.settings.get().concurrency.issues;
     if (limit <= 0) return 0;
     let free = limit - this.activeIssues().length;
-    if (free <= 0 || this.memoryLow()) return 0;
+    if (free <= 0 || this.memoryLow() || this.settings.get().paused) return 0;
     let n = 0;
     // 先收尾、再开新：越接近做完的越先放行（已过的阶段越多、代码已经交付过的优先），同一档再按优先级。
     // 只按优先级排时，代码早就做完、只差一次验收的单会被一串还没开工的新单挡在后面（12-01 OPS-386）
@@ -1443,6 +1470,7 @@ export abstract class WorkCore {
     if ((i.netRetries ?? 0) > 0 && i.status === "in_progress") return { text: "网络重试中", tone: "wait", title: "网络异常，稍后从中断的阶段继续" };
     const waiting = deps.filter((d) => !d.met);
     if (waiting.length && ["todo", "backlog"].includes(i.status)) return { text: "等依赖", tone: "wait", title: `等 ${waiting.map((d) => d.key).join("、")} 完成` };
+    if (this.settings.get().paused && !this.activeRun(i.id) && i.status !== "done" && i.status !== "canceled" && i.status !== "backlog") return { text: "已暂停", tone: "wait", title: "Hub 暂停了流转，继续后接着推" };
     if (this.pauseStarts && i.assignee && i.status === "todo") return { text: "重启后开始", tone: "wait" };
     if (i.waitingSlot && i.status === "todo" && this.memoryLow()) return { text: "等内存", tone: "wait", title: `本机可用内存不足 ${Math.round(MEM_LOW_MB / 1024)} GB，暂缓开新单，内存回来后自动开始` };
     if (i.waitingSlot && i.status === "todo") return { text: "等名额", tone: "wait", title: `同时进行中的工作项已满（${this.settings.get().concurrency.issues} 个），有单结束就自动开始` };
@@ -1583,6 +1611,8 @@ export abstract class WorkCore {
   }
   /** 开始一次运行。resume = 从当前阶段继续（哨兵重启、需求确认后恢复） */
   async startRun(i: Issue, by: string, opts: { resume?: boolean; hops?: number } = {}): Promise<Task | null> {
+    // 暂停流转：什么都不开始（续跑也不），继续时由交接记录接着推
+    if (this.settings.get().paused) return null;
     // 即将空闲重启：新的运行先挂起，重启后自动开始（继续中的生命周期不受影响）
     if (this.pauseStarts && !opts.resume) {
       if (!i.waitingRestart) {

@@ -55,6 +55,8 @@ export abstract class WorkHandoff extends WorkRetro {
     if (w.orphan && !periodic) return open ? { h: open, w } : null;
     const h = this.store.handoffPush(issueId, { to: w.to, owner: w.owner, code: w.code, reason: w.reason, due: w.dueMin != null ? new Date(Date.now() + w.dueMin * 60_000).toISOString() : null, rescue: w.rescue ?? null });
     this.waitCache = null;
+    // 球刚转到人手里（之前不是在等人、或等的是别的事）：通知一次。之后同一件事不再发
+    if (w.to === "human" && !(open?.to === "human" && open.code === w.code)) this.notifyHumanWait(issueId, w.code, w.reason);
     return { h, w };
   }
   /**
@@ -62,6 +64,8 @@ export abstract class WorkHandoff extends WorkRetro {
    * 一小时内已经救过两次还卡住，就交给人并写明原因。只看状态，不调模型（交给负责人决定的那一步除外）。
    */
   async watch(act = true): Promise<number> {
+    // 暂停流转：只记录在等谁，不推
+    if (this.settings.get().paused) act = false;
     let acted = 0;
     for (const x of this.issues()) {
       if ((x.status === "done" || x.status === "canceled") && !this.waitOf(x.id)) continue;
@@ -80,6 +84,7 @@ export abstract class WorkHandoff extends WorkRetro {
    * 接着跑的错开几秒，免得同时拉起一堆进程。在接好验收队列之后调用（补做页面验收要用到它）。返回推了几张
    */
   resumeAfterRestart(): number {
+    if (this.settings.get().paused) return 0; // 暂停流转：继续时由巡检按交接记录接着推
     let n = 0;
     for (const x of this.issues()) {
       if (x.status === "done" || x.status === "canceled") continue;

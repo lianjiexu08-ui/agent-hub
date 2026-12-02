@@ -84,6 +84,8 @@ export interface GlobalSettings {
   escalation: { on: boolean; runtime: string; model: string; reworks: number };
   /** 小单分流：拆单建的、全部标准都能用命令 / 测试检查、预计行数不超过 maxLines、不是前端的单，开发改用这个（便宜的）模型 */
   smallTickets: { on: boolean; runtime: string; model: string; maxLines: number };
+  /** 暂停流转：不开始任何运行（包括续跑）、不自动恢复、不交负责人决定。正在跑的那一轮跑完就停住。重启后仍然有效 */
+  paused: boolean;
   budget: BudgetConfig;
   /** CLI 底座模型的价格（每百万 tokens，单位同预算），键为 provider/model 或模型名。没配的按 $4 / $20 估 */
   cliPrices?: Record<string, { input: number; output: number; cacheRead?: number; cacheWrite?: number }>;
@@ -109,6 +111,7 @@ const defaults = (): GlobalSettings => ({
   fallback: { on: true, chain: [{ runtime: "claude-code", model: "" }] },
   escalation: { on: true, runtime: "claude-code", model: "", reworks: 2 },
   smallTickets: { on: false, runtime: "pi", model: "cloudrouter-deepseek/deepseek-v4-pro", maxLines: 300 },
+  paused: false,
   budget: { daily: 50, perIssue: 10, perProject: {} },
   guard: { isolation: "worktree", network: "allowlist", protectedBranches: ["main", "release/*"], protectedPaths: [".github/**", "**/migrations/**", "infra/**", "**/auth/**", "**/payment/**"], maxDiff: 800, requireTests: true, access: "token", secrets: [] },
   notify: DEFAULT_NOTIFY,
@@ -157,9 +160,9 @@ export class Settings {
   }
   private put(s: GlobalSettings) { this.store.docPut("settings", "global", { id: "global", ...s }); }
   /** 允许前端修改的部分（不含密钥） */
-  patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "cliPrices" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback" | "escalation" | "smallTickets">>) {
+  patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "cliPrices" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback" | "escalation" | "smallTickets" | "paused">>) {
     const s = this.get();
-    for (const k of ["defaultModel", "defaultEffort", "models", "assistantModel"] as const) if (p[k] !== undefined) (s as any)[k] = p[k];
+    for (const k of ["defaultModel", "defaultEffort", "models", "assistantModel", "paused"] as const) if (p[k] !== undefined) (s as any)[k] = p[k];
     for (const k of ["runtimes", "budget", "guard", "notify", "qa", "concurrency", "fallback", "escalation", "smallTickets", "cliPrices"] as const) if (p[k]) (s as any)[k] = { ...(s as any)[k], ...p[k] };
     this.put(s);
   }
