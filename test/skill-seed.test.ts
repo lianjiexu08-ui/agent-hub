@@ -21,7 +21,7 @@ test("用户改写过的内置技能：升级时保留", () => {
   new Settings(store);
   const cur = store.docGet<{ instructions: string; seedVersion: number }>("skills", "frontend-dev")!;
   assert.equal(cur.instructions, mine);
-  assert.equal(cur.seedVersion, 3);
+  assert.equal(cur.seedVersion, 4);
 });
 
 test("常驻技能正文直接进提示，其余技能只列目录", async () => {

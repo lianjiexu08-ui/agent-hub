@@ -64,8 +64,8 @@ test("内置技能：旧模板被升级为完整规范，用户改过的不动",
 
   const review = store.docGet<{ instructions: string }>("skills", "code-review")!;
   assert.ok(review.instructions.length > 800, "旧模板被替换成长文");
-  assert.match(review.instructions, /检查清单/, "新版包含检查清单");
-  assert.match(review.instructions, /输出模板/, "新版包含输出模板");
+  assert.match(review.instructions, /结论：通过/, "新版要求最后一行写结论");
+  assert.match(review.instructions, /输出格式/, "新版包含输出格式");
 
   const mine = store.docGet<{ name: string; instructions: string }>("skills", "chinese-copy")!;
   assert.equal(mine.name, "我的文案规范", "用户改过的保留原样");

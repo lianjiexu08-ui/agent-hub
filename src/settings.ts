@@ -125,6 +125,13 @@ import { DEFAULT_SKILLS } from "./skills-seed.ts";
 /** 内置技能历次版本正文的 sha256：数据库里的正文和其中某一版一致，说明用户没改过，可以升级到新版 */
 const PREV_SEED_HASHES: Record<string, string[]> = {
   "frontend-dev": ["45df1f76f362a3fdbcd4c59ef1675ab473555685fef347f4ba2e10654b83094e"],
+  // 第 3 版：按多角色流程写的（PR 由智能体开、测试派给别人、评审结论没有固定格式）
+  "single-session-delivery": ["0ee831a237a28178742488420bc94084ca464b54b64cf1f08c6b7dc29ef2bce3"],
+  "task-decomposition": ["b220db3cd62d8fb8425c83ca6d6ca76e6c3ffb9f9a4110f7f640c6b6885fc62c"],
+  "code-review": ["db9c81e9b0afc663065920012ceb247dfcdd6533fef0db0eb1743f3a3a40a3b9"],
+  "git-pr-workflow": ["53434d6b9b611f55e8d988b95aea9120a4a04c552ceacaacab2f2acc2aaf8a5e"],
+  "issue-triage": ["75e14ded6a091cdaded48f74a367c39703a88c8d41ad8b459501c3be6638293a"],
+  "test-dispatch": ["5bea9eeb29d522ee5199d093e5fb76f88cb9d575cf47d577494e3aebf6c2732f"],
 };
 const hint = (k: string) => (k.length > 12 ? `${k.slice(0, 7)}…${k.slice(-4)}` : "••••");
 
@@ -143,7 +150,7 @@ export class Settings {
     this.store.docPut("meta", "seed-skills", { id: "seed-skills", skills: [...seeded] });
     // 内置技能正文升级过一次（从几条要点扩成完整作业规范）。
     // 只覆盖「仍是旧模板」的行：旧模板最长不到 400 字，被用户改写过的一律保留。
-    const SEED_VERSION = 3;
+    const SEED_VERSION = 4;
     for (const s of DEFAULT_SKILLS) {
       const cur = this.store.docGet<Skill & { seedVersion?: number }>("skills", s.id);
       if (!cur || cur.seedVersion === SEED_VERSION) continue;
