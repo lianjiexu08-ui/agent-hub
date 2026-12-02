@@ -63,7 +63,7 @@ function miniSteps(i) {
   return h("div", {},
     h("div", { class: "steps", title: segs.map(([l, st]) => `${l}：${{ pass: "通过", fail: "未通过", active: "进行中", cancelled: "已停止", blocked: "待确认", pending: "未开始" }[st] ?? "未开始"}`).join("\n") },
       segs.map(([, st]) => h("i", { class: st ?? "pending" }))),
-    h("div", { class: "steps-label" }, stage ? h("b", {}, stageText(i)) : h("span", {}, i.status === "in_review" ? "等你验收" : ""), i.cycle > 1 ? h("span", {}, `第 ${i.cycle} 轮`) : null));
+    h("div", { class: "steps-label" }, stage ? h("b", {}, stageText(i)) : h("span", {}, i.status === "in_review" ? reviewText(i) : ""), i.cycle > 1 ? h("span", {}, `第 ${i.cycle} 轮`) : null));
 }
 /** 返工记录的类型（后端 ReworkKind） */
 const REWORK_KIND = { ci: "CI 没过，交回修复", conflict: "和主干冲突，交回解决", senior: "独立评审要求修改", "no-pr": "没提交成 PR，退回重交" };

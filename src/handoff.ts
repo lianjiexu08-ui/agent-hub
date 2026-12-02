@@ -29,6 +29,8 @@ export interface Facts {
   lifecycleDone: boolean;
   /** 开工被拦下、在等什么（Issue.hold）：slot 名额 · memory 内存 · budget 预算 · restart 重启 · deps 依赖 · files 文件被占 */
   hold: { kind: string; on?: string[] } | null;
+  /** Hub 暂停了流转：没在跑的单都是在等继续，不算没人负责 */
+  paused?: boolean;
   /** 模型额度预计恢复时间（未到） */
   quotaUntil: string | null;
   /** 还没满足的依赖（工作项编号） */
@@ -91,6 +93,7 @@ export function classify(f: Facts): Wait {
 
   if (f.status === "done" || f.status === "canceled") return none("closed", f.status === "done" ? "已完成" : "已取消");
   // 从 Linear 导入、没有指派智能体、Hub 也没跑过的：人在 Linear 上处理的单，不是 Hub 流程里的，不算卡住、不等人
+  if (f.paused && !f.run && !f.qa && !f.hubOp && f.status !== "backlog") return { to: "timer", owner: "暂停", code: "paused", reason: "Hub 暂停了流转，继续后接着推", dueMin: null };
   if (!f.assignee && !f.run && !f.lifecycleDone && !f.lastRun && (f.status === "in_review" || f.status === "in_progress"))
     return none("unowned", "没有指派智能体，在 Linear 上由人处理，Hub 不接手");
   // 排队等名额：名额一空就自动开始，不算卡住（以前被当成「已指派没开始」反复恢复、最后记成卡住）

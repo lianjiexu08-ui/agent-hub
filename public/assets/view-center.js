@@ -40,12 +40,25 @@ function acceptStep(i) {
   if (w.owner === "senior-review" || w.owner === "senior-review-wait") return "独立评审";
   return "交付收尾";
 }
+/** 待审核、没在跑的单此刻在等什么：以交接记录为准（原来一律写「等你验收」，负责人在处理、排队的也这么写） */
+function reviewText(i) {
+  const w = i.wait;
+  if (i.leadAccepted) return "负责人已验收 · 等提测";
+  if (!w) return "待审核";
+  if (w.to === "human") return w.code === "merge" ? "等你合并" : "等你验收";
+  if (w.to === "agent") return `${w.owner} 在处理`;
+  if (w.code === "paused") return "已暂停";
+  if (w.to === "timer") return w.code === "slot" ? "排队等名额" : w.code === "memory" ? "等内存" : w.reason;
+  if (w.code === "lead-accepted") return "负责人已验收 · 等提测";
+  if (w.to === "none" && w.code.startsWith("orphan")) return "没人负责";
+  return "待审核";
+}
 /** 「检查」跑的是什么：配了验证命令就跑命令；没配时由测试智能体验收 */
 const testName = (i) => (issuesApi.project(i.projectId)?.delivery?.testCmd?.trim() ? "验证命令" : "模型验收");
 /** 进行中的工作项在哪：执行 / 检查 · 验证命令 / 交付 · 独立评审 … */
 function stageText(i) {
   const st = centerStage(i);
-  if (!st) return i.status === "in_review" ? "等你验收" : statusOf(i.status).label;
+  if (!st) return i.status === "in_review" ? reviewText(i) : statusOf(i.status).label;
   if (st === "test") return `检查 · ${testName(i)}`;
   return st === "accept" ? `交付 · ${acceptStep(i)}` : CENTER_PHASES.find((p) => p.id === st).label;
 }

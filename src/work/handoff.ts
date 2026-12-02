@@ -38,6 +38,7 @@ export abstract class WorkHandoff extends WorkRetro {
       prRetried: reworkCount(i, "no-pr") >= 1,
       sla: { understand: 15, plan: 15, do: 45, test: 30, review: 20, ...R?.phaseTimeout?.sla },
       humanWaitMin: L ? L.humanWaitMin ?? 30 : 0,
+      paused: !!this.settings.get().paused,
       preparing: this.preparing.has(i.id),
     };
   }

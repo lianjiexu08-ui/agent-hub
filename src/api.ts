@@ -147,6 +147,8 @@ export function buildApi(s: Services) {
       (s.runtime.cli as { pump?: () => void } | null)?.pump?.();
       // 调了预算：因熔断暂停的工作项立即重试（仍超限会继续等）
       if (p?.budget) void work.resumeBudgetHeld().catch(() => {});
+      // 继续流转：暂停期间卡住的单立刻按交接记录接着推，名额空着的排队单也放行（不等 3 分钟的孤儿期限）
+      if (p?.paused === false) { work.resumeAfterRestart(); void work.startQueued().catch(() => {}); }
     },
     "settings.verifyProvider": (id, f) => settings.verifyProvider(id, f),
     "settings.listProviderModels": (id) => settings.listProviderModels(id),
