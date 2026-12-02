@@ -17,20 +17,20 @@ test("先读出项目、期间又建了单、再整对象写回：计数器不�
   assert.notEqual(work.hubKey(work.find(a.key)), work.hubKey(work.find(b.key)));
 });
 
-test("已经重复的编号：开过工的保留，没开工的换新编号并留言", async () => {
+test("已经重复的编号：有 PR 的保留，没有 PR 的换新编号并留言", async () => {
   const { work, store } = setupWork({ simulate: true });
   const p = work.saveProject({ name: "演示", key: "NUM" });
   const keys = [];
   for (const t of ["一", "二", "三"]) keys.push((await work.create({ projectId: p.id, title: t, status: "backlog" })).key);
   const [x, y, z] = keys.map((k) => work.find(k));
-  y.number = x.number; y.session = { id: "s", agent: "developer", cycle: 1, started: true, prevTask: null };
+  y.number = x.number; y.pr = { number: 3, branch: "agent/num-1", state: "open" } as never;
   z.number = x.number;
   for (const i of [y, z]) store.docPut("issues", i.id, i);
   const out = (work as unknown as { fixDuplicateNumbers: () => string[] }).fixDuplicateNumbers();
   const byId = (i: { id: number }) => work["issues"]().find((x) => x.id === i.id)!;
   const hub = [x, y, z].map((i) => work.hubKey(byId(i)));
   assert.equal(new Set(hub).size, 3, `编号各不相同：${hub.join(",")}`);
-  assert.equal(hub[1], "NUM-1", "开过工的那张保留原编号（工作目录和分支已经按它建了），哪怕它不是最早建的");
-  assert.equal(out.length, 2, "x、z 都没开工，各换一个新编号");
+  assert.equal(hub[1], "NUM-1", "有 PR 的那张保留原编号（分支已经按它建了），哪怕它不是最早建的");
+  assert.equal(out.length, 2, "x、z 都没有 PR，各换一个新编号");
   assert.match(work["comments"](x.id).map((c) => c.body).join("\n"), /编号 NUM-1 和别的单重复了/);
 });

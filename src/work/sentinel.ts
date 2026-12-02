@@ -151,8 +151,8 @@ export abstract class WorkSentinel extends WorkHandoff {
   }
   /**
    * 编号重复（计数器曾被旧对象写回退回去）：同一个编号的单共用工作树和分支。
-   * 每组里已经开过工的（有会话、有阶段记录或 PR）保留原编号——它们的工作目录和分支已经按这个编号建了；
-   * 还没开工的换一个新编号，以后各用各的目录。都开过工的只能保留，交给人看（返回值里不含）。
+   * 每组里有 PR 的保留原编号——分支和验收记录已经按这个编号建了；
+   * 没有 PR、没结束、此刻没在跑的换一个新编号，以后各用各的目录。
    */
   protected fixDuplicateNumbers(): string[] {
     const out: string[] = [];
@@ -164,11 +164,12 @@ export abstract class WorkSentinel extends WorkHandoff {
       if (fresh.nextNumber <= max) fresh.nextNumber = max + 1;
       for (const list of groups.values()) {
         if (list.length < 2) continue;
-        const started = (i: Issue) => !!(i.session || i.pr || i.phases.length);
-        // 留一张用原编号：优先开过工的里最早建的，都没开工就留最早建的
-        const keep = [...list].sort((a, b) => Number(started(b)) - Number(started(a)) || a.createdAt.localeCompare(b.createdAt))[0];
+        // 编号的主人：分支已经按它提交过（有 PR，合并了的验收记录也挂在这个编号上）。
+        // 没有 PR 的单在这个目录里没有成果，换新编号只是以后各用各的目录；正在跑的不动（下次启动再看），结束了的不管
+        const owns = (i: Issue) => !!i.pr;
+        const keep = [...list].sort((a, b) => Number(owns(b)) - Number(owns(a)) || a.createdAt.localeCompare(b.createdAt))[0];
         for (const i of list) {
-          if (i === keep || started(i)) continue;
+          if (i === keep || owns(i) || i.status === "done" || i.status === "canceled" || this.activeRun(i.id)) continue;
           const old = this.hubKey(i);
           i.number = fresh.nextNumber++;
           this.save(i);

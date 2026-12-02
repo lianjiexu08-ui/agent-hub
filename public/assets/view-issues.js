@@ -169,6 +169,7 @@ async function renderBoard() {
         sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, s.id === "in_progress" ? items.filter((i) => !qaQueued(i)).length : items.length),
         s.id === "in_progress" && items.some(qaQueued) ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "已合并、排队等合并后页面验收（共用 8100，一个一个来），不算在进行中" }, `排队验收 ${items.filter(qaQueued).length}`) : null,
         s.id === "in_review" && items.length ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "等你：在 Hub 里做最终验收；其余：等测试同学在 Linear 上提测（Done = 完成，打回 = 退回智能体）" }, `等你 ${mine}`) : null,
+        (() => { const n = items.reduce((k, i) => k + (i.activeRuns || 0), 0); return n ? h("span", { class: "live", style: "font-size:11.5px;font-weight:500", title: `这一列有 ${n} 个智能体正在运行（开发、评审、验收…）` }, `运行中 ${n}`) : null; })(),
         h("button", { class: "icon-btn", title: `在「${s.label}」新建`, onclick: () => openCreate({ status: s.id }) }, "+")),
       h("div", { class: "bcol-body" }, items.length ? items.map(issueCard) : h("div", { class: "bcol-empty" }, q || ui.assignee ? "没有匹配的工作项" : s.id === "in_review" ? "交付完、等你验收或等提测的会出现在这里" : "拖拽卡片到这里")));
     col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("over"); });
