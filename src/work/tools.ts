@@ -29,8 +29,8 @@ export abstract class WorkTools extends WorkSentinel {
 
     this.runtime.addTool({
       name: "report_phase",
-      description: "汇报当前生命周期阶段的结论（需求理解 understand → 计划 plan → 执行 do → 测试 test（由 Hub 自动执行）→ 评审 review）。每个阶段完成后必须调用；只有评审可以报告 fail。",
-      input_schema: { type: "object", properties: { phase: { type: "string", enum: ["understand", "plan", "do", "review"] }, result: { type: "string", enum: ["pass", "fail"] }, note: { type: "string", description: "本阶段的结论摘要（1-3 句）" } }, required: ["phase", "result", "note"], additionalProperties: false },
+      description: "单会话交付流程里，执行完成时调用一次 report_phase(phase=\"do\", result=\"pass\")。需求理解、计划、评审都在会话内自己完成，不要汇报；测试由 Hub 自动执行，结果会作为这次调用的返回值。",
+      input_schema: { type: "object", properties: { phase: { type: "string", enum: ["do"] }, result: { type: "string", enum: ["pass", "fail"] }, note: { type: "string", description: "本阶段的结论摘要（1-3 句）" } }, required: ["phase", "result", "note"], additionalProperties: false },
     }, wrap(z.object({ phase: z.enum(PHASES), result: z.enum(["pass", "fail"]), note: z.string() }), (input, task, _a, signal) => this.reportPhase(task, input, signal)), (task) => isIssueRoot(task));
 
     this.runtime.addTool({

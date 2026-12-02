@@ -123,6 +123,19 @@ export abstract class WorkChecks extends WorkTools {
       rec = i.phases.at(-1)!;
     }
     if (!rec || !i.phase) throw new WorkError("当前没有进行中的阶段");
+    // 旧流程留下的阶段（需求理解 / 计划 / 评审）：单会话流程里都在会话内自己完成，不是 Hub 管的阶段。
+    // 汇报「执行」时把它收掉、进入执行，而不是和上面的守卫互相推诿（report_phase(do) 说先报评审、report_phase(review) 说不用报）。
+    if (input.phase === "do" && i.status === "in_progress" && rec.phase !== "do" && rec.phase !== "test") {
+      const legacy = rec.phase;
+      rec.result = "cancelled";
+      rec.endedAt = now();
+      rec.note = rec.note || "单会话流程：该阶段在会话内完成，汇报执行时收口";
+      this.enterPhase(i, "do");
+      i.resumeFrom = null;
+      this.save(i);
+      this.addComment(i.id, "system", "system", `⟳ 旧流程留下的「${PHASE_LABEL[legacy]}」阶段在单会话流程里由会话内完成，按这次汇报收口并进入执行`, task.id);
+      rec = i.phases.at(-1)!;
+    }
     // 上次运行在等验收时结束、验收还在跑或刚跑完：这次汇报执行完成，接上那次验收的结果，不重新排队
     if (input.phase === "do" && rec.phase === "do" && i.pendingQa && (this.qa?.run?.(i.pendingQa)?.status ?? "cancelled") !== "cancelled") {
       const qaRun = i.pendingQa;

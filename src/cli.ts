@@ -330,7 +330,7 @@ export class CliRunner implements CliExecutor {
     const skillsDir = adopted ? (adopted.skills ? "adopted" : null) : agent.runtime === "claude-code" ? this.writeSkills(agent, cwd) : null;
 
     // pi 的 MCP 工具藏在 codemode 后面，告诉它去哪找 Hub 的工具
-    const system = agent.runtime === "pi" ? `${ctx.system}\n\n## Hub 工具\nreport_phase、comment_issue、load_skill 等 Hub 工具由 MCP 服务器「hub」提供，工具名形如 mcp__hub__report_phase。生命周期每个阶段完成后必须调用它汇报。` : ctx.system;
+    const system = agent.runtime === "pi" ? `${ctx.system}\n\n## Hub 工具\nreport_phase、comment_issue、load_skill 等 Hub 工具由 MCP 服务器「hub」提供，工具名形如 mcp__hub__report_phase。单会话交付流程：需求理解、计划、执行、测试、评审都在会话内自己完成，全部做完后调用一次 report_phase(phase=\"do\", result=\"pass\")。` : ctx.system;
     // 会话：同一底座用主会话；兜底换了底座时，由 sessionFor 给出这张单在这个底座上的会话（没有就新开，并补上任务背景）
     const sess = this.sessionFor?.(task, agent) ?? null;
     const input = sess?.preamble ? `${sess.preamble}\n\n${task.input}` : task.input;
