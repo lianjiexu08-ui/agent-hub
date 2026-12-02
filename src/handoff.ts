@@ -19,7 +19,7 @@ export interface Wait {
   /** 没有负责者：持续一段时间还在这个状态，就按 rescue 接着推 */
   orphan?: boolean;
   /** 期限到了（或确认是孤儿）之后做什么：start 接着运行 · retry 重试失败的运行 · deliver 重做交付收尾 · lead-accept 负责人验收 · lead 交给负责人决定 */
-  rescue?: "start" | "retry" | "deliver" | "lead-accept" | "page-qa" | "lead" | null;
+  rescue?: "start" | "retry" | "deliver" | "pr" | "lead-accept" | "page-qa" | "lead" | null;
 }
 
 export interface Facts {
@@ -61,6 +61,8 @@ export interface Facts {
   leadAccepted: boolean;
   /** 本地交付已合并、负责人验收打开、但合并后页面验收还没通过也没在跑：要补做页面验收 */
   needPageQa: boolean;
+  /** 生命周期走完却没有 PR 时，已经自动退回重新提交过一次 */
+  prRetried?: boolean;
   /** 各阶段时限（分钟） */
   sla: Record<string, number>;
   /** 等人多久后交给负责人决定；0 = 只等人 */
@@ -135,7 +137,10 @@ export function classify(f: Facts): Wait {
 
   if (f.status === "in_review") {
     if (!f.lifecycleDone) return orphan("start", "显示待审核，但生命周期没有走完");
-    if (!f.pr) return f.hasRepo && f.assignee ? human("no-pr", "代码没有提交成 PR，需要你检查分支") : human("accept", "已交付，等你最终验收", false);
+    if (!f.pr) {
+      if (!f.hasRepo || !f.assignee) return human("accept", "已交付，等你最终验收", false);
+      return f.prRetried ? human("no-pr", "代码没有提交成 PR，需要你检查分支") : orphan("pr", "生命周期走完了，代码还没有提交成 PR");
+    }
     if (f.pr.state === "merged") {
       if (f.leadAccepted) return none("lead-accepted", "负责人已验收完成，Linear 上留在 In Review 等测试同学提测");
       if (f.leadAccepts) return orphan("lead-accept", "已合并，应由负责人验收，但没有在进行");

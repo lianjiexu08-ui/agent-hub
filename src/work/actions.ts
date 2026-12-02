@@ -4,7 +4,7 @@
  */
 import { WorkDeliver } from "./deliver.ts";
 
-import { CiAfterSync, ME, STATUS_LABEL, WorkError, isMergeConflict, now } from "./core.ts";
+import { CiAfterSync, ME, STATUS_LABEL, WorkError, isMergeConflict, now, reworkCount } from "./core.ts";
 export abstract class WorkActions extends WorkDeliver {
   postMergeQa(id: number) {
     const i = this.getIssue(id);
@@ -100,7 +100,8 @@ export abstract class WorkActions extends WorkDeliver {
     if (i.status !== "in_review" || i.pr?.state !== "open" || !i.pr.guard) throw new WorkError("只有被安全护栏拦下、PR 还开着的工作项可以重新评审");
     if (/测试未通过|CI /.test(i.pr.guard)) throw new WorkError(`这次拦截的原因是「${i.pr.guard}」，资深评审不能代替`);
     if (this.seniorRunning.has(i.id) || this.activeRun(i.id)) throw new WorkError("正在评审或执行中", 409);
-    i.seniorReviews = Math.min(i.seniorReviews ?? 0, 1);
+    // 人要求重评：之前的次数清到只剩 1 次（再要求修改一次就交给人）
+    if (reworkCount(i, "senior") > 1) i.reworkLog = [...(i.reworkLog ?? []), { kind: "senior", at: now(), by: ME, reset: true }, { kind: "senior", at: now() }];
     i.seniorSkipped = false;
     i.pr.guard = null;
     this.save(i);
@@ -143,11 +144,11 @@ export abstract class WorkActions extends WorkDeliver {
     catch (e) {
       if (e instanceof CiAfterSync) {
         i.mergeApproved = { by: ME, at: now() };
-        if (await this.fixCiFailure(i, ME)) throw new WorkError(`${e.message}，已交回 ${i.assignee} 修复（第 ${i.ciFixes} 次）。你已批准合并，修好后测试与 CI 通过会直接合并`, 409);
+        if (await this.fixCiFailure(i, ME)) throw new WorkError(`${e.message}，已交回 ${i.assignee} 修复（第 ${reworkCount(i, "ci")} 次）。你已批准合并，修好后测试与 CI 通过会直接合并`, 409);
         throw new WorkError(`${e.message}，请手动处理`, 409);
       }
       if (isMergeConflict(e)) {
-        if (await this.fixMergeConflict(i, ME)) throw new WorkError(`PR #${i.pr.number} 与主干冲突，已安排 ${i.assignee} 合并主干、解决冲突后重新提交（第 ${i.mergeFixes} 次）。你已批准合并，解决后测试与 CI 通过会直接合并`, 409);
+        if (await this.fixMergeConflict(i, ME)) throw new WorkError(`PR #${i.pr.number} 与主干冲突，已安排 ${i.assignee} 合并主干、解决冲突后重新提交（第 ${reworkCount(i, "conflict")} 次）。你已批准合并，解决后测试与 CI 通过会直接合并`, 409);
         throw new WorkError(`PR #${i.pr.number} 与主干冲突，而且没有可以交回的开发智能体（先指派一个），请手动处理`, 409);
       }
       throw e;

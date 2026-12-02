@@ -14,6 +14,7 @@ import { GitHub } from "../src/github.ts";
 import { Linear } from "../src/linear.ts";
 import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
+import { reworkCount } from "../src/work/core.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
 import { tmpWs } from "./helpers.ts";
@@ -79,7 +80,7 @@ test("改动超限、资深评审通过：自动合并", async () => {
 test("资深评审需要修改：不合并，交回开发", async () => {
   const s = await scenario("1. 迁移编号冲突\n结论：需要修改");
   assert.deepEqual(s.merged, []);
-  assert.equal(s.i.seniorReviews, 1);
+  assert.equal(reworkCount(s.i, "senior"), 1);
   assert.equal(s.i.resumeFrom, "do");
   assert.match(s.log, /需要修改，已交回 developer/);
 });
@@ -117,14 +118,14 @@ test("评审两次都没有结论：交给人，不合并", async () => {
 
 test("通过后因冲突 / CI 被交回、修好再交付：不受次数限制，照常评审", async () => {
   // 之前一次「需要修改」+ 一次「通过」（老数据计为 2）；只有「需要修改」才计次
-  const s = await scenario("结论：通过", undefined, { preset: { seniorReviews: 1 } });
+  const s = await scenario("结论：通过", undefined, { preset: { reworkLog: [{ kind: "senior", at: "" }] } });
   assert.equal(s.asked.length, 1);
   assert.deepEqual(s.merged, [50]);
-  assert.equal(s.i.seniorReviews, 1, "通过不计次");
+  assert.equal(reworkCount(s.i, "senior"), 1, "通过不计次");
 });
 
 test("已经两次要求修改：不再自动评审，并留言说明原因", async () => {
-  const s = await scenario("结论：通过", undefined, { preset: { seniorReviews: 2 } });
+  const s = await scenario("结论：通过", undefined, { preset: { reworkLog: [{ kind: "senior", at: "" }, { kind: "senior", at: "" }] } });
   assert.equal(s.asked.length, 0);
   assert.deepEqual(s.merged, []);
   assert.match(s.log, /已经 2 次要求修改，这次不再自动评审/);
@@ -134,7 +135,7 @@ test("PR 与主干冲突导致 CI 没跑：不干等也不当成「CI 没有运�
   const s = await scenario("结论：通过", undefined, { conflict: true });
   assert.equal(s.asked.length, 0);
   assert.deepEqual(s.merged, []);
-  assert.equal(s.i.mergeFixes, 1);
+  assert.equal(reworkCount(s.i, "conflict"), 1);
   assert.equal(s.i.resumeFrom, "do");
   assert.match(s.log, /GitHub 不会在冲突的 PR 上运行 CI/);
   assert.doesNotMatch(s.i.pr?.guard ?? "", /CI 没有运行/);
@@ -144,7 +145,7 @@ test("CI 通过但 PR 已经与主干冲突：先交回解决冲突，不浪费�
   const s = await scenario("结论：通过", undefined, { dirty: true });
   assert.equal(s.asked.length, 0);
   assert.deepEqual(s.merged, []);
-  assert.equal(s.i.mergeFixes, 1);
+  assert.equal(reworkCount(s.i, "conflict"), 1);
   assert.match(s.log, /与主干冲突，已安排 developer 合并主干/);
 });
 
@@ -162,7 +163,7 @@ test("默认由人验收：合并后停在等人验收", async () => {
 });
 
 test("评审次数用完交给人后，人可以让资深评审再看一次：通过就自动合并", async () => {
-  const s = await scenario("结论：通过", undefined, { preset: { seniorReviews: 2 }, reReview: true });
+  const s = await scenario("结论：通过", undefined, { preset: { reworkLog: [{ kind: "senior", at: "" }, { kind: "senior", at: "" }] }, reReview: true });
   assert.equal(s.asked.length, 1);
   assert.deepEqual(s.merged, [50]);
   assert.match(s.log, /重新做一次资深评审/);
@@ -171,7 +172,7 @@ test("评审次数用完交给人后，人可以让资深评审再看一次：�
 test("CI 因 GitHub 账户额度没启动：不交回开发修，拦下来说明原因", async () => {
   const s = await scenario("结论：通过", undefined, { infra: true });
   assert.deepEqual(s.merged, []);
-  assert.equal(s.i.ciFixes ?? 0, 0, "不浪费返工次数");
+  assert.equal(reworkCount(s.i, "ci"), 0, "不浪费返工次数");
   assert.equal(s.asked.length, 0);
   assert.match(s.i.pr!.ci!.infra ?? "", /spending limit/);
   assert.match(s.i.pr!.guard ?? "", /CI 没能启动.*不是代码问题/);
@@ -188,7 +189,7 @@ test("GitHub CI 没能启动、配置了本地验证命令：改用本地验证�
 test("只用本地验证：不看 GitHub CI；本地失败交回开发，带上失败日志", async () => {
   const s = await scenario("结论：通过", undefined, { dv: { ci: "local", testCmd: "echo 'FAILED tests/test_x.py::test_a'; exit 1" } });
   assert.deepEqual(s.merged, []);
-  assert.equal(s.i.ciFixes, 1);
+  assert.equal(reworkCount(s.i, "ci"), 1);
   assert.equal(s.i.resumeFrom, "do");
   assert.match(s.log, /本地验证没有通过/);
   assert.match(s.log, /FAILED tests\/test_x\.py::test_a/);

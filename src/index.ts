@@ -136,7 +136,7 @@ qa.worktreeFor = (key) => {
 // tester 报「依赖别的工作项」时校验编号
 qa.resolveIssue = (ref) => { try { const i = work.find(ref); return { key: work.key(i), hubKey: work.hubKey(i), status: i.status }; } catch { return null; } };
 work.qa = qa;
-{ const n = work.resumePostMergeQa(); if (n) console.log(`[系统] ${n} 个被重启打断的合并后页面验收重新排队`); }
+{ const n = work.resumeAfterRestart(); if (n) console.log(`[系统] ${n} 张被重启打断的工作项接着推`); }
 void detectDevEye().then((ok) => { qa.cliDevEye = ok; });
 const cliRunner = new CliRunner(settings, {
   store,

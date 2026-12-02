@@ -535,7 +535,8 @@ export class CliRunner implements CliExecutor {
         // 接回来的进程不是这个 Hub 的子进程，收不到 close 事件：看进程还在不在
         if (!child && !cliAlive(pid, adopted!.bin)) finish(null);
       }, 300);
-      poll.unref?.();
+      // 接回来的运行没有子进程句柄撑着事件循环：轮询本身就是在等它，不能 unref（否则没有 HTTP 服务时进程会提前退出）
+      if (!adopted) poll.unref?.();
       this.runs.set(task.id, {
         taskId: task.id, pid, bin: adopted?.bin ?? cmd, runtime: agent.runtime, model: agent.cliModel, cwd, out: outFile, err: errFile,
         restore: restoreFiles.map((r) => ({ file: r.file, before: r.before })), skills: !!skillsDir, started: adopted?.started ?? new Date().toISOString(),

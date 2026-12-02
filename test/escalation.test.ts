@@ -60,7 +60,7 @@ test("平时：用智能体自己的模型，并记在这次运行上", async ()
 
 test("返工达到次数：这张单升级到强模型，留言说明原因，会话也换新的", async () => {
   const s = setup();
-  const r = await s.run({ ciFixes: 1, seniorReviews: 1 });
+  const r = await s.run({ reworkLog: [{ kind: "ci", at: "" }, { kind: "senior", at: "" }] });
   assert.ok(s.used.every((u) => u === "claude-code"), s.used.join("|"));
   assert.equal(r.task.runtime, "claude-code");
   assert.equal(modelLabel(r.task), "claude-code 默认");
@@ -71,7 +71,7 @@ test("返工达到次数：这张单升级到强模型，留言说明原因，�
 
 test("只返工一次：不升级", async () => {
   const s = setup();
-  const r = await s.run({ ciFixes: 1 });
+  const r = await s.run({ reworkLog: [{ kind: "ci", at: "" }] });
   assert.equal(s.used[0], "pi deepseek/deepseek-v4-pro");
   assert.doesNotMatch(r.log(), /⬆/);
 });
@@ -88,18 +88,18 @@ test("连续两次运行失败：第三次升级", async () => {
 
 test("关闭升级、或智能体本来就在用升级模型：不动", async () => {
   const off = setup({ escalation: { on: false } });
-  const a = await off.run({ ciFixes: 2, seniorReviews: 1 });
+  const a = await off.run({ reworkLog: [{ kind: "ci", at: "" }, { kind: "ci", at: "" }, { kind: "senior", at: "" }] });
   assert.equal(off.used[0], "pi deepseek/deepseek-v4-pro");
   assert.doesNotMatch(a.log(), /⬆/);
   const same = setup({ agent: { runtime: "claude-code", cliModel: "" } });
-  const b = await same.run({ ciFixes: 2 });
+  const b = await same.run({ reworkLog: [{ kind: "ci", at: "" }, { kind: "ci", at: "" }] });
   assert.equal(same.used[0], "claude-code");
   assert.doesNotMatch(b.log(), /⬆/);
 });
 
 test("可以指定升级到的模型", async () => {
   const s = setup({ escalation: { runtime: "claude-code", model: "opus" } });
-  const r = await s.run({ ciFixes: 2 });
+  const r = await s.run({ reworkLog: [{ kind: "ci", at: "" }, { kind: "ci", at: "" }] });
   assert.equal(s.used[0], "claude-code opus");
   assert.equal(r.task.model, "opus");
 });
@@ -125,7 +125,7 @@ test("小单分流：超过行数上限、有页面或评审判断的标准、�
 
 test("小单返工够次数：升级回开发智能体自己的强模型", async () => {
   const s = setup({ agent: OPUS, small: SMALL, escalation: { on: true, runtime: "claude-code", model: "claude-opus-5-5", reworks: 2 } });
-  const r = await s.run({ ...CHECKED, ciFixes: 1, seniorReviews: 1 });
+  const r = await s.run({ ...CHECKED, reworkLog: [{ kind: "ci", at: "" }, { kind: "senior", at: "" }] });
   assert.equal(s.used[0], "claude-code claude-opus-5-5");
   assert.match(r.log(), /⬆ 已经返工 2 次/);
 });

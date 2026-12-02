@@ -45,7 +45,7 @@ test("旧会话没记底座、这次升级到 claude-code：开新会话，不�
   const v = await work.create({ projectId: p.id, title: "批量导入", description: GOOD, status: "backlog" });
   const i = work.find(v.key);
   // 旧版本留下的会话：pi 上跑过（started），没有 rt；返工次数已够升级
-  Object.assign(i, { assignee: "developer", reqConfirmed: true, ciFixes: 1, seniorReviews: 1, session: { id: "pi-old-session", agent: "developer", cycle: i.cycle, started: true, prevTask: null } });
+  Object.assign(i, { assignee: "developer", reqConfirmed: true, reworkLog: [{ kind: "ci", at: "" }, { kind: "senior", at: "" }], session: { id: "pi-old-session", agent: "developer", cycle: i.cycle, started: true, prevTask: null } });
   store.docPut("issues", i.id, i);
   const t = await work.startRun(work.find(v.key), "测试", { resume: true });
   await runtime.waitFor(t!.id);

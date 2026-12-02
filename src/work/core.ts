@@ -32,6 +32,34 @@ import { createHash, randomUUID } from "node:crypto";
 
 export const PHASES = ["understand", "plan", "do", "test", "review"] as const;
 export type Phase = (typeof PHASES)[number];
+export type ReworkKind = "ci" | "conflict" | "senior" | "no-pr";
+export interface ReworkEntry { kind: ReworkKind; at: string; by?: string; /** 人重新放行：这之前的不再算进自动处理上限 */ reset?: boolean }
+/** 这类返工自动处理了几次（最近一次 reset 之后） */
+export function reworkCount(i: { reworkLog?: ReworkEntry[] }, kind: ReworkKind): number {
+  let n = 0;
+  for (const e of i.reworkLog ?? []) if (e.kind === kind) n = e.reset ? 0 : n + 1;
+  return n;
+}
+/** 这类返工一共发生过几次（统计用，不管 reset） */
+export function reworkTotal(i: { reworkLog?: ReworkEntry[] }, kind: ReworkKind): number {
+  return (i.reworkLog ?? []).filter((e) => e.kind === kind && !e.reset).length;
+}
+/** 记一次返工；返回记完之后的次数 */
+export function addRework(i: { reworkLog?: ReworkEntry[] }, kind: ReworkKind, by?: string): number {
+  i.reworkLog = [...(i.reworkLog ?? []), { kind, at: new Date().toISOString(), ...(by ? { by } : {}) }];
+  return reworkCount(i, kind);
+}
+/** 旧数据：四个独立计数器折成返工记录（只在启动时做一次，之后字段就没了） */
+export function migrateReworks(i: Record<string, unknown> & { reworkLog?: ReworkEntry[] }): boolean {
+  const old: [string, ReworkKind][] = [["ciFixes", "ci"], ["mergeFixes", "conflict"], ["seniorReviews", "senior"], ["missingPrFixes", "no-pr"]];
+  let changed = false;
+  for (const [f, kind] of old) {
+    const n = Number(i[f]) || 0;
+    if (f in i) { delete i[f]; changed = true; }
+    for (let k = 0; k < n; k++) i.reworkLog = [...(i.reworkLog ?? []), { kind, at: "" }];
+  }
+  return changed;
+}
 export const PHASE_LABEL: Record<string, string> = { understand: "需求理解", plan: "计划", do: "执行", test: "检查", review: "评审" };
 export const STATUS_LABEL: Record<string, string> = { backlog: "待规划", todo: "待办", in_progress: "进行中", in_review: "待审核", done: "完成", canceled: "已取消" };
 export const PRIORITY_LABEL = ["无优先级", "紧急", "高", "中", "低"];
@@ -76,14 +104,10 @@ export interface Issue {
   dependsOn?: number[];
   /** 因基础设施原因（重启、运行失败、提前收工）中断时所在的阶段：下次运行从这里继续，不新开一轮 */
   resumeFrom?: Phase | null;
-  /** 生命周期走完却没有 PR、被自动退回执行阶段的次数（上限 1） */
-  missingPrFixes?: number;
   /** 交回修 CI 时失败的那个提交：汇报执行完成时代码还停在这里，说明没修，不接受 */
   ciFixSha?: string | null;
   /** 因「没有新的修复」被退回的次数 */
   ciFixRejects?: number;
-  /** 资深评审做过几次（超过上限的大改动 / 受保护路径） */
-  seniorReviews?: number;
   /** 资深评审这次没给结论 / 次数用完，已交给人：重启时不再自动重评 */
   seniorSkipped?: boolean;
   /** 验收被重启打断，退回执行阶段等智能体重新 report_phase(do) */
@@ -104,10 +128,11 @@ export interface Issue {
    * 这张单的智能体在输入里看到这些待办，做完后去重跑；这张单交付后 Hub 回头通知那些工作项
    */
   followUps?: { fromId: number; title: string; note: string; runId: string; at: string; done?: boolean }[];
-  /** 因 CI 未通过被自动交回开发智能体的次数（上限 2） */
-  ciFixes?: number;
-  /** 因与主干冲突被自动交回开发智能体的次数（上限 2） */
-  mergeFixes?: number;
+  /**
+   * 返工记录：CI 没过交回修、和主干冲突交回解决、资深评审要求修改、没提交成 PR 退回重交。
+   * 各自的自动处理上限按「最近一次 reset 之后」的条数算；统计（一次通过率、冲突次数）按全部条数算
+   */
+  reworkLog?: ReworkEntry[];
   /** 人已经批准合并（点了合并，只是因为冲突没合进去）：解决冲突后测试与 CI 通过就直接合并，不再要人二次审核 */
   mergeApproved?: { by: string; at: string } | null;
   /** 正在等依赖（已提示过），依赖满足后自动开始 */
@@ -548,6 +573,8 @@ export abstract class WorkCore {
       .map((d) => ({ key: this.key(d), title: d.title, status: d.status, met: this.depMet(d) }));
     return {
       ...i, key: this.key(i), hubKey: this.hubKey(i), projectName: p?.name ?? "", projectKey: p?.key ?? "",
+      // 界面和目标统计还按这几个数读（一次通过率、冲突次数）
+      ciFixes: reworkTotal(i, "ci"), mergeFixes: reworkTotal(i, "conflict"), seniorReviews: reworkTotal(i, "senior"),
       deps, waitingDeps: deps.some((d) => !d.met),
       live: this.liveOf(i, runs, deps),
       /** 正在进行时：此刻具体在做的那一步（会随运行刷新） */
@@ -1796,7 +1823,8 @@ export abstract class WorkCore {
   /** 测试 / 评审未通过、CI 修复、资深评审退回，合计返工了几次 */
   protected reworks(i: Issue) {
     const tests = i.phases.filter((r) => r.result === "fail" && (r.phase === "test" || r.phase === "review")).length;
-    return { tests, ci: i.ciFixes ?? 0, senior: i.seniorReviews ?? 0, total: tests + (i.ciFixes ?? 0) + (i.seniorReviews ?? 0) };
+    const ci = reworkTotal(i, "ci"), senior = reworkTotal(i, "senior");
+    return { tests, ci, senior, total: tests + ci + senior };
   }
   /** 还能不能升级（没升级过，且设置里有可用的升级模型） */
   canBoost(i: Issue) { return !i.boost && !!this.boostFor(i); }
@@ -1964,22 +1992,6 @@ export abstract class WorkCore {
       this.addComment(id, "system", "system", `🧹 回收了智能体运行结束后留下的 ${xs.length} 个进程（约 ${mb} MB）${big.length ? `：\n${big.slice(0, 5).map((x) => `- \`${x.cmd.slice(0, 120)}\`（${x.rssMb} MB）`).join("\n")}` : ""}\n自己起的开发服务、测试用完请关掉。`);
     }
     return done;
-  }
-  /**
-   * 启动时（接好验收队列之后）调用：合并后的页面验收被重启打断——验收队列启动时会把没人接的验收取消——
-   * 就没人再等它的结果，单子会一直停在待审核。已合并本地 dev、最近一次合并后验收是被取消的，重新排一次。
-   * 不能放进 reconcile：那时 this.qa 还没接上。
-   */
-  resumePostMergeQa(): number {
-    let n = 0;
-    for (const i of this.issues().filter((x) => x.status === "in_review" && !this.pageQaSkipped(x) && x.pr?.local === "local" && x.pr.state === "merged" && !this.leadAccepts(x))) {
-      const last = this.qa?.runsFor(this.hubKey(i)).find((r) => r.trigger === "post-merge");
-      if (last?.status !== "cancelled") continue;
-      this.addComment(i.id, "system", "system", "服务重启打断了合并后的页面验收，重新排队");
-      // 浏览器验收一次一个，排着就行；错开一点，免得同一时刻全挤进队列
-      setTimeout(() => this.postMergeQa(i.id), 2000 + n++ * 500);
-    }
-    return n;
   }
   /** 最近一次 Hub 探到额度恢复的时间：在这之前因「余额不足」失败的运行不再等 */
   balanceOkAt = 0;

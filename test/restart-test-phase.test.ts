@@ -31,7 +31,8 @@ test("重启时正在验收：退回执行阶段，续跑提示要求重新 repo
     { phase: "test", cycle: 1, result: "active", startedAt: t0, endedAt: null, note: "" },
   ] });
   store.docPut("issues", i.id, i);
-  (work as unknown as { reconcile: () => void }).reconcile();
+  assert.equal(work.resumeAfterRestart(), 1, "重启后接着推");
+  await new Promise((r) => setTimeout(r, 3200));
   const cur = work.find(v.key);
   assert.equal(cur.phase, "do");
   assert.equal(cur.retest, true);
@@ -40,9 +41,7 @@ test("重启时正在验收：退回执行阶段，续跑提示要求重新 repo
   assert.match(input, /report_phase\(phase="do"\)/);
   assert.match(input, /不要重做执行阶段，也不要自己测试或汇报测试阶段/);
   assert.match(input, /超时设 1 小时/);
-  // 不让 3 秒后的自动续跑真的拉起运行
-  cur.status = "done";
-  store.docPut("issues", cur.id, cur);
+  for (const t of store.listTasks({})) runtime.cancel(t.id);
 });
 
 test("智能体换了底座 / 模型：旧会话接不上，不再拿旧会话续跑", async () => {

@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { WorkChecks } from "./checks.ts";
 
-import { CiAfterSync, type Issue, ME, type Project, WorkError, baseOf, ciReadError, defaultLead, deliveryOf, globMatch, isMergeConflict, now } from "./core.ts";
+import { CiAfterSync, type Issue, ME, type Project, WorkError, baseOf, ciReadError, defaultLead, deliveryOf, globMatch, isMergeConflict, now, addRework, reworkCount } from "./core.ts";
 export abstract class WorkDeliver extends WorkChecks {
   /** 交付后：项目负责人审核、护栏检查、按合并策略处理 PR、通知 */
   protected afterDeliver(i: Issue) { return this.op(i.id, "deliver", () => this.afterDeliverInner(i)); }
@@ -53,7 +53,7 @@ export abstract class WorkDeliver extends WorkChecks {
     const conflicted = !!i.pr?.ci?.conflict || (!!i.pr && i.pr.state === "open" && !i.pr.simulated && !i.pr.local && !!p.repo && this.github.available()
       && await this.github.pr(p.repo.fullName, i.pr.number).then((r) => r.mergeable === false, () => false));
     if (i.pr && conflicted && await this.fixMergeConflict(i, L.agent)) {
-      lines.push(`PR #${i.pr.number} 与主干冲突${i.pr.ci?.conflict ? "，GitHub 不会在冲突的 PR 上运行 CI" : ""}，已安排 ${i.assignee} 合并主干、解决冲突后重新提交（第 ${i.mergeFixes} 次）。`);
+      lines.push(`PR #${i.pr.number} 与主干冲突${i.pr.ci?.conflict ? "，GitHub 不会在冲突的 PR 上运行 CI" : ""}，已安排 ${i.assignee} 合并主干、解决冲突后重新提交（第 ${reworkCount(i, "conflict")} 次）。`);
       this.addComment(i.id, L.agent, "lead", lines.join("\n"));
       this.save(i);
       this.emit("lead");
@@ -94,7 +94,7 @@ export abstract class WorkDeliver extends WorkChecks {
     }
     // CI 没过多半是代码问题：交回开发智能体看日志修复（最多 2 次），而不是停在人这里
     if (i.pr?.ci?.state === "failing" && await this.fixCiFailure(i, L.agent)) {
-      lines.push(`❌ CI 未通过（${i.pr.ci.failed.join("、")}），已交回 ${i.assignee} 查看日志并修复（第 ${i.ciFixes} 次），修好后重新走测试和评审。`);
+      lines.push(`❌ CI 未通过（${i.pr.ci.failed.join("、")}），已交回 ${i.assignee} 查看日志并修复（第 ${reworkCount(i, "ci")} 次），修好后重新走测试和评审。`);
       this.addComment(i.id, L.agent, "lead", lines.join("\n"));
       this.save(i);
       this.emit("lead");
@@ -127,7 +127,7 @@ export abstract class WorkDeliver extends WorkChecks {
           }
         }
       } catch (e) {
-        if (e instanceof CiAfterSync && await this.fixCiFailure(i, L.agent)) lines.push(`${e.message}：和期间合入主干的改动合在一起出了问题，已交回 ${i.assignee} 查看日志并修复（第 ${i.ciFixes} 次）。`);
+        if (e instanceof CiAfterSync && await this.fixCiFailure(i, L.agent)) lines.push(`${e.message}：和期间合入主干的改动合在一起出了问题，已交回 ${i.assignee} 查看日志并修复（第 ${reworkCount(i, "ci")} 次）。`);
         else if (isMergeConflict(e) && await this.fixMergeConflict(i, L.agent)) lines.push(`合并 PR #${i.pr.number} 时与主干冲突（评审期间主干有新提交），已安排 ${i.assignee} 合并主干、解决冲突后重新走测试和评审。`);
         else {
           lines.push(`合并 PR #${i.pr.number} 失败：${(e as Error).message}。请手动处理。`);
@@ -150,10 +150,10 @@ export abstract class WorkDeliver extends WorkChecks {
    * 退回「执行」阶段续跑一次，重新提交并创建 PR，再走测试和评审。只自动处理 1 次，再缺就交给人。返回是否已安排。
    */
   protected async missingPr(i: Issue): Promise<boolean> {
-    if (i.pr || this.simulate || !i.assignee || (i.missingPrFixes ?? 0) >= 1) return false;
+    if (i.pr || this.simulate || !i.assignee || reworkCount(i, "no-pr") >= 1) return false;
     const p = this.proj(i.projectId);
     if (!p?.repo || !this.workspace.enabledFor(p, this.store.getAgent(i.assignee))) return false;
-    i.missingPrFixes = (i.missingPrFixes ?? 0) + 1;
+    addRework(i, "no-pr");
     i.status = "todo";
     i.lifecycleDone = false;
     i.resumeFrom = "do";
@@ -171,8 +171,8 @@ export abstract class WorkDeliver extends WorkChecks {
    */
   protected async fixMergeConflict(i: Issue, by: string): Promise<boolean> {
     // 上限只约束自动合并（防止负责人自动合并陷入循环）；人点了合并就是明确要合，总是交回开发去解决
-    if (!i.assignee || (by !== ME && (i.mergeFixes ?? 0) >= 2)) return false;
-    i.mergeFixes = (i.mergeFixes ?? 0) + 1;
+    if (!i.assignee || (by !== ME && reworkCount(i, "conflict") >= 2)) return false;
+    addRework(i, "conflict", by);
     i.status = "todo";
     i.lifecycleDone = false;
     i.resumeFrom = "do"; // 只需合并主干、解决冲突后重新提交，不必重新理解需求
@@ -277,9 +277,9 @@ export abstract class WorkDeliver extends WorkChecks {
   /** CI 未通过：交回开发智能体修复（从执行阶段继续），最多 2 次，再失败交给人。返回是否已安排 */
   protected async fixCiFailure(i: Issue, by: string): Promise<boolean> {
     // job 根本没启动（账户额度 / 付款）：改代码修不了，交给人，不浪费一次返工
-    if (!i.assignee || !i.pr?.ci || i.pr.ci.infra || (i.ciFixes ?? 0) >= 2) return false;
+    if (!i.assignee || !i.pr?.ci || i.pr.ci.infra || reworkCount(i, "ci") >= 2) return false;
     const ci = i.pr.ci;
-    i.ciFixes = (i.ciFixes ?? 0) + 1;
+    addRework(i, "ci", by);
     const learnCi = () => this.learn(i, "CI 未通过", `失败的检查：${ci.failed.join("、")}\n${logs.join("\n").slice(0, 4000)}`);
     i.status = "todo";
     i.lifecycleDone = false;
@@ -347,15 +347,15 @@ export abstract class WorkDeliver extends WorkChecks {
     const p = this.proj(i.projectId);
     if (!R?.agent || !i.pr || !p || !this.store.getAgent(R.agent)) return "skip";
     // 次数只算「需要修改」交回的轮次；通过后因冲突 / CI 被交回、修好再交付时照常评审
-    if ((i.seniorReviews ?? 0) >= 2) {
-      this.addComment(i.id, "system", "system", `🔍 资深评审已经 ${i.seniorReviews} 次要求修改，这次不再自动评审，交给你决定`);
+    if (reworkCount(i, "senior") >= 2) {
+      this.addComment(i.id, "system", "system", `🔍 资深评审已经 ${reworkCount(i, "senior")} 次要求修改，这次不再自动评审，交给你决定`);
       i.seniorSkipped = true;
       this.save(i);
       return "skip";
     }
     const key = this.key(i);
     const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
-    this.addComment(i.id, "system", "system", `🔍 ${why}。按设置交给 ${R.agent} 对整个 PR 做资深评审（第 ${(i.seniorReviews ?? 0) + 1} 次），通过后自动合并`);
+    this.addComment(i.id, "system", "system", `🔍 ${why}。按设置交给 ${R.agent} 对整个 PR 做资深评审（第 ${reworkCount(i, "senior") + 1} 次），通过后自动合并`);
     this.emit("issue");
     const input = [
       `请对 ${key}「${i.title}」的 PR #${i.pr.number}（分支 ${i.pr.branch} → ${baseOf(p)}）做一次全面的资深评审。${why.startsWith("单会话") ? `这张单走${why}：开发智能体一个会话做完，Hub 的验证命令已通过，你是合并前唯一的独立检查` : `它被安全护栏拦下：${why}`}。你的结论将代替人工决定是否合并。`,
@@ -387,7 +387,7 @@ export abstract class WorkDeliver extends WorkChecks {
       return "pass";
     }
     if (r.status === "completed" && /结论[:：]\s*需要修改/.test(last) && i.assignee) {
-      i.seniorReviews = (i.seniorReviews ?? 0) + 1;
+      addRework(i, "senior", R.agent);
       this.addComment(i.id, R.agent, "lead", `🔍 资深评审：需要修改，已交回 ${i.assignee}\n\n${text.slice(-6000)}`);
       this.learn(i, "资深评审要求修改", text.slice(-6000));
       i.status = "todo";

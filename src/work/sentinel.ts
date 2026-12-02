@@ -4,7 +4,7 @@
  */
 import { WorkHandoff } from "./handoff.ts";
 
-import { type Issue, PHASE_LABEL, type Phase, modelLabel, now } from "./core.ts";
+import { type Issue, PHASE_LABEL, type Phase, migrateReworks, modelLabel } from "./core.ts";
 export abstract class WorkSentinel extends WorkHandoff {
   // ======================= 哨兵用 =======================
   // testing：智能体在等 Hub 干活（验收、视觉评审、交付收尾、等 CI…），不是卡住——它的运行在这期间没有心跳。
@@ -110,71 +110,23 @@ export abstract class WorkSentinel extends WorkHandoff {
     return n;
   }
 
+  /**
+   * 构造时调用：只修正记录与事实对不上的地方。「接下来谁接着推」不在这里决定——
+   * 重启打断的单由交接记录统一判定、接好验收队列后由 resumeAfterRestart 接着推（见 docs/handoff-design.md 第三步）。
+   */
   protected reconcile() {
     // 负责人代为决定是内置底座的调用，重启时不会交接：做到一半被打断的，记录已标为「问过」、再也不会问。
     // 还在等人的统统重新交给负责人（决定过的单状态已经变了，不会有未结束的等人记录）
     const reopened = this.store.handoffsOpen().filter((h) => h.rescue === "lead" && h.handled);
     for (const h of reopened) this.store.handoffPatch(h.id, { handled: 0 });
     if (reopened.length) console.log(`[系统] ${reopened.length} 条等人的记录重新交给负责人决定`);
+    // 旧数据：四个返工计数器折成返工记录
+    let migrated = 0;
+    for (const i of this.issues()) if (migrateReworks(i as unknown as Record<string, unknown>)) { this.save(i); migrated++; }
+    if (migrated) console.log(`[系统] ${migrated} 张工作项的返工次数改为返工记录`);
     const healed = this.healActiveRuns();
     if (healed) console.warn(`修正了 ${healed} 个「在跑却显示待办」的工作项`);
-    for (const i of this.issues().filter((x) => x.status === "in_review" && x.lifecycleDone && !x.pr && !this.activeRun(x.id)))
-      setImmediate(() => void this.missingPr(this.getIssue(i.id)!).catch(() => {}));
-    // 交付收尾（等 CI、审核、合并）做到一半被重启打断：PR 还开着、没被拦、也没审核完，重新做一遍收尾
-    for (const i of this.issues().filter((x) => x.status === "in_review" && x.lifecycleDone && x.pr?.state === "open" && !x.pr.guard && !x.pr.reviewed && (this.leadOf(x) || x.mergeApproved || x.labels.includes("hotfix")) && !this.activeRun(x.id))) {
-      this.addComment(i.id, "system", "system", "服务重启时交付收尾（等 CI、审核、合并）还没做完，重新进行");
-      setImmediate(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}));
-    }
-    // 负责人验收：已合并、在等验收的（开启设置前合并的，或验收前被重启打断的）
-    for (const i of this.issues().filter((x) => this.leadAccepts(x))) setImmediate(() => void this.leadAccept(i, "重启后补做").catch(() => {}));
-    // 开启「资深评审代替人放行」之前就被护栏拦下的：按新规则再判断一次（测试 / CI 不过的不管）
-    if (this.settings.guard().reviewer?.agent)
-      for (const i of this.issues().filter((x) => x.status === "in_review" && x.pr?.state === "open" && x.pr.guard && !/测试未通过|CI /.test(x.pr.guard) && !x.seniorSkipped && (x.seniorReviews ?? 0) < 2 && !this.activeRun(x.id)))
-        setImmediate(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}));
-    // 因「CI 没有运行」被拦的：常见原因是 PR 与主干冲突（GitHub 不跑 CI），重新收尾一次，冲突就交回开发解决
-    for (const i of this.issues().filter((x) => x.status === "in_review" && x.pr?.state === "open" && /CI 没有运行|CI 没能启动/.test(x.pr.guard ?? "") && !x.pr.ci?.conflict && !this.activeRun(x.id)))
-        setImmediate(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}));
-    // 本地交付的项目：护栏不再拦合并。之前被拦下（改动大 / 受保护路径）、测试没问题的，重新走一遍交付收尾，直接合并到本地
-    {
-      let n = 0;
-      for (const i of this.issues().filter((x) => x.status === "in_review" && x.pr?.local === "local" && x.pr.state === "open" && x.pr.guard && !/测试未通过|CI /.test(x.pr.guard) && !this.activeRun(x.id))) {
-        const cur = this.getIssue(i.id)!;
-        cur.pr!.guard = null;
-        this.save(cur);
-        // 一个一个来：都往同一个本地分支合，错开几秒，减少互相冲突
-        setTimeout(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}), 5000 + n++ * 15000);
-      }
-    }
-    let resumed = 0;
-    for (const i of this.issues().filter((x) => x.status === "in_progress")) {
-      if (this.activeRun(i.id)) continue;
-      // 生命周期已经走完，只是交付收尾（审核、合并）被重启打断：补做收尾，而不是打回待办
-      if (i.lifecycleDone) {
-        i.status = "in_review";
-        i.phase = null;
-        this.save(i);
-        this.addComment(i.id, "system", "system", "服务重启时交付收尾还没处理完，重新进行审核");
-        setImmediate(() => void this.afterDeliver(this.getIssue(i.id)!).catch(() => {}));
-        continue;
-      }
-      const act = i.phases.findLast((r) => r.result === "active");
-      // 测试阶段是 Hub 在 report_phase(do) 里跑验收队列，智能体没法汇报「测试」：退回执行阶段末尾，让它重新 report_phase(do) 触发验收
-      if (act?.phase === "test") {
-        act.result = "cancelled"; act.endedAt = now(); act.note = "服务重启，验收中断，重新提交后重跑";
-        this.enterPhase(i, "do");
-        i.retest = true;
-      }
-      // 其余：保持进行中、阶段不变，启动完成后带着原来的对话接着跑（错开几秒，避免同时拉起一堆进程）
-      else if (act) act.note = "服务重启，自动接着跑";
-      this.save(i);
-      this.addComment(i.id, "system", "system", `Hub 重启，「${act ? PHASE_LABEL[act.phase] : "当前阶段"}」会在启动后接着跑（保留之前的对话，不重做）`);
-      const delay = 3000 + resumed++ * 4000;
-      setTimeout(() => {
-        const cur = this.getIssue(i.id);
-        if (cur && cur.status === "in_progress" && cur.assignee && !this.activeRun(cur.id)) void this.startRun(cur, "重启恢复", { resume: true }).catch(() => {});
-      }, delay);
-      void this.syncStatusRemote(i).catch(() => []);
-    }
   }
+
 
 }

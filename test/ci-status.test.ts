@@ -12,6 +12,7 @@ import { GitHub, summarizeChecks } from "../src/github.ts";
 import { Linear } from "../src/linear.ts";
 import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
+import { reworkCount } from "../src/work/core.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { tmpWs } from "./helpers.ts";
 
@@ -111,7 +112,7 @@ test("人点合并遇到冲突：不受自动处理次数上限约束，总是�
       store.docPut("issues", i.id, i);
       await assert.rejects(work.mergePR(v.key), new RegExp(`已安排 developer 合并主干.*第 ${n} 次`));
     }
-    assert.equal(work.find(v.key).mergeFixes, 3, "超过 2 次仍然交回");
+    assert.equal(reworkCount(work.find(v.key), "conflict"), 3, "超过 2 次仍然交回");
     for (const t of runtime["store"].listTasks({ status: "running" })) runtime.cancel(t.id);
   } finally { srv.close(); }
 });
@@ -181,16 +182,16 @@ test("CI 未通过：交回开发智能体修复（附失败 job 链接），最
     };
     await deliver();
     const after1 = work.find(v.key);
-    assert.equal(after1.ciFixes, 1);
+    assert.equal(reworkCount(after1, "ci"), 1);
     assert.equal(after1.pr!.guard ?? null, null, "交回修复，不挂护栏等人");
     const bodies = () => work.detail(v.key).activity.map((c) => c.body).join("\n");
     assert.match(bodies(), /CI 没有通过：compose smoke（提交 bad5eed）[\s\S]*actions\/runs\/1\/job\/2[\s\S]*gh run view --log-failed/);
     assert.match(bodies(), /已交回 backend-dev 查看日志并修复（第 1 次）/);
     await deliver();
-    assert.equal(work.find(v.key).ciFixes, 2);
+    assert.equal(reworkCount(work.find(v.key), "ci"), 2);
     await deliver();
     const after3 = work.find(v.key);
-    assert.equal(after3.ciFixes, 2, "超过 2 次不再自动交回");
+    assert.equal(reworkCount(after3, "ci"), 2, "超过 2 次不再自动交回");
     assert.match(after3.pr!.guard ?? "", /CI 未通过（compose smoke）/, "交给人");
     assert.equal(after3.pr!.state, "open", "始终没有合并");
     for (const t of store.listTasks({ status: "running" })) runtime.cancel(t.id);

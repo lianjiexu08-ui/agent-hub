@@ -6,7 +6,7 @@ import { classify, sameWait, type Facts, type Wait } from "../handoff.ts";
 import type { HandoffRow } from "../db.ts";
 import { WorkRetro } from "./retro.ts";
 
-import { type Issue, MAX_CYCLES, TERMINAL, baseOf, deliveryOf, now } from "./core.ts";
+import { type Issue, MAX_CYCLES, PHASE_LABEL, TERMINAL, baseOf, deliveryOf, now, reworkCount } from "./core.ts";
 export abstract class WorkHandoff extends WorkRetro {
   // ======================= 交接记录：每张单「现在在等谁」 =======================
   protected facts(i: Issue): Facts {
@@ -32,7 +32,10 @@ export abstract class WorkHandoff extends WorkRetro {
       pr: i.pr ? { number: i.pr.number, state: i.pr.state, guard: i.pr.guard ?? null, reviewed: !!i.pr.reviewed, local: !!i.pr.local, ciFailing: i.pr.ci?.state === "failing" || i.pr.checks === "failing" } : null,
       seniorSkipped: !!i.seniorSkipped, hasRepo: !!p?.repo && !this.simulate,
       lead: L?.agent ?? null, autoMerge: !!L && (L.mergePolicy === "auto" || !!i.mergeApproved || i.labels.includes("hotfix")), leadAccepts: this.leadAccepts(i), leadAccepted: !!i.leadAccepted,
-      needPageQa: !!L && L.acceptance === "lead" && i.status === "in_review" && i.pr?.local === "local" && i.pr.state === "merged" && !i.leadAccepted && !qa && !this.pageQaSkipped(i) && this.lastPageQa(i) !== "passed",
+      // 合并后页面验收：负责人验收的项目要等它通过；其余项目只在上一次被（重启）取消、没人再等结果时补做
+      needPageQa: i.status === "in_review" && i.pr?.local === "local" && i.pr.state === "merged" && !i.leadAccepted && !qa && !this.pageQaSkipped(i)
+        && (L?.acceptance === "lead" ? this.lastPageQa(i) !== "passed" : this.qa?.runsFor(this.hubKey(i)).find((r) => r.trigger === "post-merge")?.status === "cancelled"),
+      prRetried: reworkCount(i, "no-pr") >= 1,
       sla: { understand: 15, plan: 15, do: 45, test: 30, review: 20, ...R?.phaseTimeout?.sla },
       humanWaitMin: L ? L.humanWaitMin ?? 30 : 0,
       preparing: this.preparing.has(i.id),
@@ -71,10 +74,32 @@ export abstract class WorkHandoff extends WorkRetro {
     this.waitCache = null;
     return acted;
   }
-  protected async rescue(i: Issue, h: HandoffRow): Promise<boolean> {
+  /**
+   * 重启后：没人负责的单立刻接着推，不等 3 分钟的孤儿期限——刚启动时看到的没人负责不是两步之间的过渡，是被重启打断了。
+   * 走和巡检一样的恢复（rescue），但记为「resumed」，不算进一小时两次的恢复上限：重启不是这张单自己的问题。
+   * 接着跑的错开几秒，免得同时拉起一堆进程。在接好验收队列之后调用（补做页面验收要用到它）。返回推了几张
+   */
+  resumeAfterRestart(): number {
+    let n = 0;
+    for (const x of this.issues()) {
+      if (x.status === "done" || x.status === "canceled") continue;
+      const t = this.track(x.id, true);
+      if (!t?.w.orphan || !t.h.rescue || t.h.handled) continue;
+      this.store.handoffPatch(t.h.id, { handled: 1 });
+      const h = t.h, delay = h.rescue === "start" ? 3000 + n * 4000 : 1000 + n * 500;
+      n++;
+      setTimeout(() => {
+        const cur = this.getIssue(x.id);
+        if (cur) void this.rescue(cur, h, true).catch((e) => this.addComment(x.id, "system", "system", `🧭 重启后恢复失败：${(e as Error).message}`));
+      }, delay);
+    }
+    this.waitCache = null;
+    return n;
+  }
+  protected async rescue(i: Issue, h: HandoffRow, afterRestart = false): Promise<boolean> {
     const key = this.key(i);
     if (h.rescue === "lead") return this.leadDecide(i, h);
-    const recent = this.store.handoffList(i.id, 40).filter((r) => r.outcome === "rescued" && Date.now() - Date.parse(r.at) < 60 * 60_000).length;
+    const recent = afterRestart ? 0 : this.store.handoffList(i.id, 40).filter((r) => r.outcome === "rescued" && Date.now() - Date.parse(r.at) < 60 * 60_000).length;
     if (recent >= 2) {
       i.stuck = { at: now(), reason: h.reason };
       this.save(i);
@@ -84,15 +109,17 @@ export abstract class WorkHandoff extends WorkRetro {
       return true;
     }
     // 结束这条记录：推了之后还是没人负责，下一轮巡检会重新记一条，再到期就是第二次恢复（一小时内两次封顶）
-    this.store.handoffClose(i.id, "rescued");
+    this.store.handoffClose(i.id, afterRestart ? "resumed" : "rescued");
     this.waitCache = null;
+    const what = afterRestart ? `Hub 重启打断了：${h.reason}` : h.reason;
     if (h.rescue === "retry") return this.retryFailed(key);
-    if (h.rescue === "lead-accept") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，补做一次`); await this.leadAccept(i, "巡检补做"); return true; }
-    if (h.rescue === "page-qa") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，补做页面验收`); this.postMergeQa(i.id); return true; }
-    if (h.rescue === "deliver") { this.addComment(i.id, "system", "system", `🧭 ${h.reason}，重新进行`); await this.afterDeliver(i); return true; }
+    if (h.rescue === "pr") return this.missingPr(i);
+    if (h.rescue === "lead-accept") { this.addComment(i.id, "system", "system", `🧭 ${what}，补做一次`); await this.leadAccept(i, afterRestart ? "重启后补做" : "巡检补做"); return true; }
+    if (h.rescue === "page-qa") { this.addComment(i.id, "system", "system", `🧭 ${what}，补做页面验收`); this.postMergeQa(i.id); return true; }
+    if (h.rescue === "deliver") { this.addComment(i.id, "system", "system", `🧭 ${what}，重新进行`); await this.afterDeliver(i); return true; }
     if (h.rescue === "start") {
       if (!i.assignee || this.activeRun(i.id)) return false;
-      this.addComment(i.id, "system", "system", `🧭 ${h.reason}，接着推进`);
+      this.addComment(i.id, "system", "system", afterRestart ? `🧭 Hub 重启，「${PHASE_LABEL[i.phase ?? "do"] ?? "当前阶段"}」接着做（保留之前的对话，不重做）` : `🧭 ${h.reason}，接着推进`);
       if (i.lifecycleDone && i.status !== "todo") { i.status = "in_review"; i.phase = null; this.save(i); await this.afterDeliver(i); return true; }
       const act = i.phases.findLast((r) => r.result === "active");
       if (act?.phase === "test") { act.result = "cancelled"; act.endedAt = now(); act.note = "验收中断，重新提交后重跑"; this.enterPhase(i, "do"); i.retest = true; }
@@ -182,7 +209,7 @@ export abstract class WorkHandoff extends WorkRetro {
       await this.startRun(this.getIssue(cur.id)!, L.agent);
     } else if (h.code === "no-pr") {
       // 代码没提交成 PR：重新审核没用（审核结论还是「没 PR」），要退回执行让开发重新汇报、由 Hub 提交
-      cur.missingPrFixes = 0;
+      cur.reworkLog = [...(cur.reworkLog ?? []), { kind: "no-pr", at: now(), by: L.agent, reset: true }];
       this.save(cur);
       await this.missingPr(this.getIssue(cur.id)!);
     } else {
