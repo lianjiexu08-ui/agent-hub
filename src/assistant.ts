@@ -11,6 +11,7 @@ import type { LLM, Runtime } from "./runtime.ts";
 import type { Settings } from "./settings.ts";
 import type { HubEvent } from "./types.ts";
 import type { Work } from "./work.ts";
+import type { PlanCard } from "./work/plans.ts";
 import type { Attachment, Uploads } from "./uploads.ts";
 import { PHASE_LABEL } from "./work.ts";
 import { transcriptPrompt, type CliChat, type LiveSession, type VirtualTool } from "./assistant-cli.ts";
@@ -24,7 +25,7 @@ const cardState = (c?: Record<string, any>) => (!c ? "" : c.created ? "已创建
 const isAuthError = (msg: string) => /auth|api.?key|credential|401|还没有配置 API Key/i.test(msg);
 export type Engine = { kind: "api" } | { kind: "cli" } | { kind: "none"; reason: string };
 
-export interface ButlerMsg { role: "me" | "ai"; text: string; /** 这条回复走的通道，界面上标注，避免把规则回复当成 AI */ via?: "api" | "claude-code" | "rules"; /** 模型的思考摘要，供界面折叠展示；没有思考时为空 */ thinking?: string; card?: Record<string, any>; attachments?: Attachment[]; at?: string }
+export interface ButlerMsg { role: "me" | "ai"; text: string; /** 这条回复走的通道，界面上标注，避免把规则回复当成 AI */ via?: "api" | "claude-code" | "rules"; /** 模型的思考摘要，供界面折叠展示；没有思考时为空 */ thinking?: string; card?: Record<string, any>; breakdownError?: { projectId: string; goal: string }; attachments?: Attachment[]; at?: string }
 const STATUS: Record<string, string> = { backlog: "待规划", todo: "待办", in_progress: "进行中", in_review: "待审核", done: "完成", canceled: "已取消" };
 
 const BUTLER_SYSTEM = `你是 Agent Hub 的管家，帮用户管理多个项目的工作。用户只参与「需求的制定与确认」和「最终成果验收」，其余由智能体完成。
@@ -51,18 +52,24 @@ export class Assistant {
   private live: { s: LiveSession; system: string; lastAt: string | null; cards: Map<string, string> } | null = null;
   /** 不经过管家对话直接拆单（界面按钮、调试用）：结果同样以计划卡片出现在对话里 */
   breakdownGoal(project: string, goal: string) {
+    const p = this.work.projectsRaw().find((x) => x.key === project.toUpperCase());
+    if (!p?.repo || !goal.trim()) throw new Error("请选择已绑定仓库的项目并填写目标");
+    if (this.breaking.has(p.id)) throw new Error("该项目已有拆分计划正在生成");
     this.append({ role: "me", text: `拆单：${goal}` });
-    return this.butlerTool("breakdown_goal", { project, goal }, []);
+    void this.runBreakdown(p.id, p.key, goal.trim());
+    return { projectId: p.id };
   }
   /** 正在拆单的项目：一个项目同时只拆一次 */
-  private breaking = new Set<string>();
+  private breaking = new Map<string, string>();
+  breakdownProgress() { return Array.from(this.breaking, ([projectId, goal]) => ({ projectId, goal })); }
   /** 后台拆单：完成后把计划卡片追加到对话里 */
   private async runBreakdown(projectId: string, key: string, goal: string) {
-    this.breaking.add(projectId);
+    this.breaking.set(projectId, goal);
+    const failure = (message: string) => this.append({ role: "ai", text: `拆单没有成功：${message}`, breakdownError: { projectId, goal } });
     this.emit();
     try {
       const r = await this.work.breakdown(projectId, goal);
-      if (!r.items.length) { this.post(`拆单没有成功：${r.errors.join("；") || "没有交回计划"}。可以把目标说得更具体一些再试，或者让我直接提出拆分计划。`); return; }
+      if (!r.items.length) { failure(r.errors.join("；") || "没有交回计划"); return; }
       const items = r.items.map((x) => ({
         title: x.title, description: x.description, assignee: this.store.getAgent("developer") ? "developer" : "", priority: 3, labels: [], on: true, dependsOn: x.dependsOn,
         scope: x.scope, checks: x.criteria, size: x.size, goal: x.goal, warnings: x.warnings,
@@ -73,7 +80,7 @@ export class Assistant {
         : `${key} 的目标拆成了 ${items.length} 张单，${lines}。每张都写了范围和每条验收标准的检查方式，确认后创建。`;
       this.append({ role: "ai", text, card: { type: "plan", projectId, items, layers: r.layers, errors: r.errors, breakdown: { goal: goal.slice(0, 2000), attempts: r.attempts, cost: r.cost, agent: r.agent }, startNow: false, created: false } });
     } catch (e) {
-      this.post(`拆单没有成功：${(e as Error).message}`);
+      failure((e as Error).message);
     } finally {
       this.breaking.delete(projectId);
       this.emit();
@@ -102,20 +109,45 @@ export class Assistant {
     this.settings = settings;
     this.llm = llm;
     this.simulate = simulate;
+    // 已有待确认卡片只迁移一次；清空、截断聊天均不影响计划。
+    const msgs = this.conversation();
+    const old = msgs.filter((m) => m.card?.type === "plan" && !m.card.created && !m.card.planId);
+    if (old.length) {
+      store.db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const m of old) m.card!.planId = work.registerPlan(m.card as PlanCard, m.at ?? new Date().toISOString());
+        store.docPut("butler", "conv", { id: "conv", msgs });
+        store.db.exec("COMMIT");
+      } catch (e) { store.db.exec("ROLLBACK"); throw e; }
+    }
   }
   private emit() { this.runtime.events.emit("event", { type: "work", kind: "butler" } as unknown as HubEvent); }
-  conversation(): ButlerMsg[] { return this.store.docGet<{ msgs: ButlerMsg[] }>("butler", "conv")?.msgs ?? []; }
+  conversation(): ButlerMsg[] {
+    const msgs = this.store.docGet<{ msgs: ButlerMsg[] }>("butler", "conv")?.msgs ?? [];
+    for (const m of msgs) if (m.card?.planId && !m.card.created) {
+      const draft = this.work.planDraft(m.card.planId);
+      m.card = draft?.card ?? { ...m.card, ...this.work.planReceipt(m.card.planId) };
+    }
+    return msgs;
+  }
   private saveConv(msgs: ButlerMsg[]) { this.store.docPut("butler", "conv", { id: "conv", msgs: msgs.slice(-80) }); this.emit(); }
   /** 追加消息。at 严格递增（同一毫秒内的多条顺延 1ms）：长驻会话靠它定位「看到哪一条」，不能重复 */
   append(m: ButlerMsg) {
     const conv = this.conversation();
     const last = conv.at(-1)?.at ? Date.parse(conv.at(-1)!.at!) : 0;
     const at = new Date(Math.max(Date.now(), last + 1)).toISOString();
+    if (m.card?.type === "plan") {
+      const card = { ...m.card, goalId: undefined, created: false, items: m.card.items.map((x: Record<string, unknown>) => ({ ...x, createdKey: undefined })) };
+      m = { ...m, card: { ...card, planId: this.work.registerPlan(card as PlanCard, at) } };
+    }
     this.saveConv([...conv, { ...m, at }]);
   }
   post(text: string) { this.append({ role: "ai", text }); }
-  updateCard(index: number, patch: Record<string, unknown>) {
+  updateCard(ref: number | string, patch: Record<string, unknown>) {
     const msgs = this.conversation();
+    const index = typeof ref === "number" ? ref : msgs.findIndex((m) => m.at === ref);
+    if (index < 0) throw new Error("计划已不在对话记录中，请刷新");
+    if (msgs[index]?.card?.planId) { this.work.editPlan(msgs[index].card.planId, patch); return; }
     if (msgs[index]?.card) { msgs[index].card = { ...msgs[index].card, ...patch }; this.saveConv(msgs); }
   }
   clear() { this.saveConv([]); this.closeLive(); }
@@ -403,6 +435,9 @@ export class Assistant {
   }
 
   private async butlerTool(name: string, input: any, cards: Record<string, any>[]): Promise<string> {
+    // 模型偶尔把工具名写成 List_projects、mcp__hub__list_issues：按名字归一后再分派，别让它一路撞「未知工具」（12-02 管家对话）
+    const known = this.butlerTools().map((t) => (t as { name: string }).name);
+    name = known.find((k) => k === String(name).replace(/^mcp__hub__/, "").toLowerCase()) ?? name;
     const label: Record<string, () => string> = {
       list_projects: () => "查看项目",
       list_issues: () => `查看工作项${input?.project ? `（${input.project}${input.status ? ` · ${STATUS[input.status] ?? input.status}` : ""}）` : ""}`,
@@ -469,7 +504,7 @@ export class Assistant {
         cards.push({ type: "action", label: input.label, op: input.op, args: { ...a, projectId: pid ?? a.projectId } });
         return "已展示给用户，等待确认。";
       }
-      return "未知工具";
+      return `未知工具 ${name}。可用的工具：${known.join("、")}`;
     } catch (e) { return `出错：${(e as Error).message}`; }
   }
 
