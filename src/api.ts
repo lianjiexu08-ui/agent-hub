@@ -123,6 +123,8 @@ export function buildApi(s: Services) {
     "qa.rerun": (id) => qa.enqueue(issueOfRun(id), "manual"),
     "work.recheckPage": (key) => work.recheckPage(key),
     "work.healActiveRuns": () => work.healActiveRuns(),
+    "work.scanBacklog": (pid) => work.scanBacklog(String(pid)),
+    "work.backlogScan": (pid) => work.backlogScanResult(String(pid)),
     "qa.cancel": (id) => qa.cancel(id),
     "qa.run": (id) => qa.fullRun(String(id)),
     "qa.setSettings": (p) => settings.patch({ qa: p }),

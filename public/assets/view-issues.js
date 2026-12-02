@@ -170,6 +170,7 @@ async function renderBoard() {
         s.id === "in_progress" && items.some(qaQueued) ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "已合并、排队等合并后页面验收（共用 8100，一个一个来），不算在进行中" }, `排队验收 ${items.filter(qaQueued).length}`) : null,
         s.id === "in_review" && items.length ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "等你：在 Hub 里做最终验收；其余：等测试同学在 Linear 上提测（Done = 完成，打回 = 退回智能体）" }, `等你 ${mine}`) : null,
         (() => { const n = items.reduce((k, i) => k + (i.activeRuns || 0), 0); return n ? h("span", { class: "live", style: "font-size:11.5px;font-weight:500", title: `这一列有 ${n} 个智能体正在运行（开发、评审、验收…）` }, `运行中 ${n}`) : null; })(),
+        s.id === "backlog" && items.length ? h("button", { class: "icon-btn", style: "width:auto;padding:0 6px;font-size:11.5px", title: "让项目负责人逐张判断待规划的单能不能开工", onclick: () => openBacklogScan() }, "扫描") : null,
         h("button", { class: "icon-btn", title: `在「${s.label}」新建`, onclick: () => openCreate({ status: s.id }) }, "+")),
       h("div", { class: "bcol-body" }, items.length ? items.map(issueCard) : h("div", { class: "bcol-empty" }, q || ui.assignee ? "没有匹配的工作项" : s.id === "in_review" ? "交付完、等你验收或等提测的会出现在这里" : "拖拽卡片到这里")));
     col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("over"); });
@@ -607,4 +608,46 @@ function initIssues() {
   renderBoard();
   const m = /issue=([\w-]+)/.exec(location.hash);
   if (m) openIssue(m[1]);
+}
+
+// ---------- 扫描待规划：负责人逐张判断能不能开工，人确认后再动 ----------
+const SCAN_VERDICT = { start: ["可以开工", "var(--completed)"], wait: ["等依赖", "var(--running)"], clarify: ["要澄清", "var(--review)"], cancel: ["建议取消", "var(--failed)"] };
+async function openBacklogScan(rescan = false) {
+  const proj = curProject();
+  if (!proj) return;
+  let scan = rescan ? null : await rpc("work.backlogScan", proj.id).catch(() => null);
+  if (!scan) scan = await rpc("work.scanBacklog", proj.id).catch((e) => { fail(e); return null; });
+  if (!scan) return;
+  const done = new Set();
+  const act = async (it, patch, msg) => { try { await issuesApi.update(it.key, patch); done.add(it.key); toast(`${it.key} ${msg}`, "ok"); render(); } catch (e) { fail(e); } };
+  const start = (it) => { const cur = (S.issues ?? []).find((x) => x.key === it.key); return act(it, { status: "todo", ...(cur?.assignee ? {} : { assignee: "developer" }) }, "已移到待办"); };
+  let timer = null;
+  const render = () => {
+    if (!$("#modal").classList.contains("open") && timer) { clearTimeout(timer); return; }
+    const groups = ["start", "wait", "clarify", "cancel"].map((v) => [v, scan.items.filter((x) => x.verdict === v)]);
+    const starts = scan.items.filter((x) => x.verdict === "start" && !done.has(x.key));
+    const row = (it) => h("div", { style: "display:flex;gap:8px;align-items:flex-start;padding:6px 0;border-top:1px solid var(--border)" },
+      h("div", { style: "flex:1;min-width:0" },
+        h("div", {}, h("a", { href: `#issue=${it.key}`, onclick: () => closeModal() }, it.key), " ", it.title),
+        h("div", { class: "muted", style: "font-size:12px" }, it.reason, it.waitFor?.length ? `（等 ${it.waitFor.join("、")}）` : "")),
+      done.has(it.key) ? h("span", { class: "muted", style: "font-size:12px" }, "已处理")
+        : it.verdict === "start" ? h("button", { onclick: () => start(it) }, "移到待办")
+        : it.verdict === "cancel" ? h("button", { onclick: () => act(it, { status: "canceled" }, "已取消") }, "取消这张")
+        : null);
+    fill($("#modal"), h("div", { class: "modal", style: "max-width:760px", onclick: (e) => e.stopPropagation() },
+      h("div", { class: "dr-head" }, pbadge(proj), h("span", {}, `${proj.name} · 扫描待规划`)),
+      scan.running ? h("p", { class: "muted" }, `${scan.agent} 正在逐张看 ${scan.total} 张待规划的单，通常要一两分钟…`)
+        : scan.error && !scan.items.length ? h("p", { style: "color:var(--failed)" }, `扫描没有结果：${scan.error}`)
+        : h("div", { style: "max-height:60vh;overflow:auto" },
+          h("p", { class: "muted", style: "font-size:12px" }, `${scan.agent} 于 ${ago(scan.doneAt ?? scan.at)} 扫描了 ${scan.total} 张。只是建议，点按钮才会改。`),
+          ...groups.filter(([, l]) => l.length).map(([v, l]) => h("div", { style: "margin-top:10px" },
+            h("div", { style: "font-weight:600" }, h("span", { style: `color:${SCAN_VERDICT[v][1]}` }, SCAN_VERDICT[v][0]), ` ${l.length} 张`), ...l.map(row)))),
+      h("div", { class: "modal-foot" },
+        h("button", { disabled: scan.running, onclick: () => openBacklogScan(true) }, "重新扫描"),
+        h("button", { onclick: () => closeModal() }, "关闭"),
+        h("button", { class: "primary", disabled: scan.running || !starts.length, onclick: async () => { for (const it of starts) await start(it); } }, `把可以开工的 ${starts.length} 张移到待办`))));
+    $("#modal").classList.add("open"); $("#modal").setAttribute("aria-hidden", "false");
+    if (scan.running) timer = setTimeout(async () => { scan = (await rpc("work.backlogScan", proj.id).catch(() => null)) ?? scan; render(); }, 3000);
+  };
+  render();
 }

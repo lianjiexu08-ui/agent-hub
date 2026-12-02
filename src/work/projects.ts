@@ -5,8 +5,8 @@
 import { byPriority} from "../priority.ts";
 import { devArea, pickDevRole } from "../roles.ts";
 import { createHash} from "node:crypto";
-import { STATUS_LABEL, TERMINAL, WorkError, defaultLead, defaultLinear, deliveryOf, flowOf, normalizeAutoRun, now, sinceFor } from "./model.ts";
-import type     { Delivery, Flow, Handoff, Issue, Lead, LinearBinding, Project} from "./model.ts";
+import { PRIORITY_LABEL, STATUS_LABEL, TERMINAL, WorkError, defaultLead, defaultLinear, deliveryOf, flowOf, normalizeAutoRun, now, sinceFor } from "./model.ts";
+import type     { BacklogScan, Delivery, Flow, Handoff, Issue, Lead, LinearBinding, Project} from "./model.ts";
 import { WorkCore } from "./core.ts";
 
 export abstract class WorkProjects extends WorkCore {
@@ -433,6 +433,74 @@ export abstract class WorkProjects extends WorkCore {
     if (p) this.leadLog(p, `✅ ${key} 已由负责人验收完成（PR #${cur.pr!.number}）`);
     this.notify.push("review", `${key} 已由负责人验收完成`, `${cur.title}：PR #${cur.pr!.number} 已合并。可事后抽查。`, key);
     this.emit("issue");
+  }
+  /** 待规划扫描的结果（每个项目一份，界面轮询读取） */
+  protected backlogScans = new Map<string, BacklogScan>();
+  backlogScanResult(projectId: string): BacklogScan | null { return this.backlogScans.get(projectId) ?? null; }
+  /**
+   * 扫描待规划的单：交给项目负责人逐张判断能不能直接开工。
+   * start = 需求和验收标准清楚、不依赖没完成的单，可以进待办；wait = 要等别的单（给出编号）；
+   * clarify = 需求或验收标准不清楚，写明缺什么；cancel = 重复或已经不需要。只给建议，由人在界面上确认后执行
+   */
+  scanBacklog(projectId: string): BacklogScan {
+    const p = this.proj(projectId);
+    if (!p) throw new WorkError("项目不存在");
+    const agent = p.lead?.agent && this.store.getAgent(p.lead.agent) ? p.lead.agent : this.store.getAgent("project-lead") ? "project-lead" : null;
+    if (!agent) throw new WorkError("这个项目没有可用的负责人智能体，无法扫描");
+    const cur = this.backlogScans.get(projectId);
+    if (cur?.running) return cur;
+    const all = this.issues().filter((x) => x.projectId === projectId);
+    const backlog = all.filter((x) => x.status === "backlog").sort((a, b) => (a.priority || 5) - (b.priority || 5));
+    const scan: BacklogScan = { at: now(), running: true, agent, total: backlog.length, items: [] };
+    this.backlogScans.set(projectId, scan);
+    this.emit("project");
+    if (!backlog.length) { scan.running = false; return scan; }
+    const open = all.filter((x) => !["backlog", "done", "canceled"].includes(x.status)).map((x) => `- ${this.key(x)} [${STATUS_LABEL[x.status]}] ${x.title}`);
+    const done = all.filter((x) => x.status === "done").slice(-40).map((x) => `- ${this.key(x)} ${x.title}`);
+    const knowledge = this.settings.knowledge(projectId).filter((k) => k.on).map((k) => `- [${k.kind}] ${k.text}`);
+    const card = (x: Issue) => {
+      const deps = (x.dependsOn ?? []).map((id) => this.getIssue(id)).filter((d): d is Issue => !!d).map((d) => `${this.key(d)}（${STATUS_LABEL[d.status]}）`);
+      return `### ${this.key(x)} ${x.title}
+优先级 ${PRIORITY_LABEL[x.priority]}${x.assignee ? `　指派 ${x.assignee}` : "　未指派"}${deps.length ? `　依赖 ${deps.join("、")}` : ""}
+${(x.description || "（没有描述）").slice(0, 1200)}`;
+    };
+    const prompt = [
+      `你是项目「${p.name}」的负责人。下面是 ${backlog.length} 张「待规划」的工作项，逐张判断现在能不能交给开发智能体开工。`,
+      "判断标准：",
+      "- start：要做什么、做到什么算完都写清楚了（有验收标准，或者从描述能直接推出来），不依赖还没完成的单，一个开发会话能做完。",
+      "- wait：要等别的单先完成（数据、接口、环境），在 waitFor 里写那些单的编号。",
+      "- clarify：需求或验收标准不清楚、要人拍板，reason 写清楚缺什么、要问谁什么。",
+      "- cancel：和别的单重复、已经被别的单做掉了、或者已经不需要。reason 写明和哪张单重复 / 被哪张单做掉。",
+      "拿不准时选 clarify，不要为了凑数选 start。只读，不要修改任何工作项。",
+      knowledge.length ? `## 项目知识
+${knowledge.join("\n")}` : "",
+      `## 进行中 / 待办 / 待审核的单（判断重复和依赖用）
+${open.join("\n") || "（无）"}`,
+      done.length ? `## 最近完成的单
+${done.join("\n")}` : "",
+      `## 待规划的单
+${backlog.map(card).join("\n\n")}`,
+      '只输出一个 JSON 数组，每张单一项，不要别的文字：[{"key":"OPS-1","verdict":"start|wait|clarify|cancel","reason":"一两句话","waitFor":["OPS-2"]}]',
+    ].filter(Boolean).join("\n\n");
+    void this.runtime.callAgent(agent, prompt, { timeoutMs: 15 * 60_000, priority: 2 }).then((r) => {
+      const m = (r.result ?? "").match(/\[[\s\S]*\]/);
+      let out: { key?: string; verdict?: string; reason?: string; waitFor?: string[] }[] = [];
+      try { out = m ? JSON.parse(m[0]) : []; } catch { out = []; }
+      const byKey = new Map(backlog.map((x) => [this.key(x).toUpperCase(), x]));
+      scan.items = out.flatMap((o) => {
+        const x = byKey.get(String(o.key ?? "").toUpperCase());
+        const verdict = (["start", "wait", "clarify", "cancel"] as const).find((v) => v === o.verdict);
+        return x && verdict ? [{ key: this.key(x), title: x.title, verdict, reason: String(o.reason ?? "").slice(0, 400), waitFor: (o.waitFor ?? []).map(String).slice(0, 6) }] : [];
+      });
+      if (!scan.items.length) scan.error = r.status !== "completed" ? `负责人没有跑完（${r.error ?? r.status}）` : "负责人的回复里没有能识别的结果";
+    }).catch((e) => { scan.error = (e as Error).message; }).finally(() => {
+      scan.running = false;
+      scan.doneAt = now();
+      const p2 = this.proj(projectId);
+      if (p2 && scan.items.length) this.leadLog(p2, `扫描待规划 ${backlog.length} 张：可以开工 ${scan.items.filter((x) => x.verdict === "start").length}、等依赖 ${scan.items.filter((x) => x.verdict === "wait").length}、要澄清 ${scan.items.filter((x) => x.verdict === "clarify").length}、建议取消 ${scan.items.filter((x) => x.verdict === "cancel").length}`);
+      this.emit("project");
+    });
+    return scan;
   }
   learn(i: Issue, what: string, detail: string) {
     const L = this.leadOf(i);
