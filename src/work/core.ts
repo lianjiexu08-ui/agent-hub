@@ -1418,6 +1418,7 @@ export abstract class WorkCore {
     const waiting = deps.filter((d) => !d.met);
     if (waiting.length && ["todo", "backlog"].includes(i.status)) return { text: "等依赖", tone: "wait", title: `等 ${waiting.map((d) => d.key).join("、")} 完成` };
     if (this.pauseStarts && i.assignee && i.status === "todo") return { text: "重启后开始", tone: "wait" };
+    if (i.waitingSlot && i.status === "todo" && this.memoryLow()) return { text: "等内存", tone: "wait", title: `本机可用内存不足 ${Math.round(MEM_LOW_MB / 1024)} GB，暂缓开新单，内存回来后自动开始` };
     if (i.waitingSlot && i.status === "todo") return { text: "等名额", tone: "wait", title: `同时进行中的工作项已满（${this.settings.get().concurrency.issues} 个），有单结束就自动开始` };
     const last = runs.at(-1);
     const quota = i.status === "todo" && last?.status === "failed" ? quotaReset(last.error, new Date(last.updatedAt)) : null;

@@ -20,7 +20,7 @@ export abstract class WorkHandoff extends WorkRetro {
     const quota = !run && last?.status === "failed" && i.status === "todo" ? this.quotaOf(last) : null;
     return {
       status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, goalPaused: this.goalPaused(i), waitingFiles: !!i.waitingFiles, filesBlockedBy: i.waitingFiles ? this.fileBlockers(i).map((b) => b.key) : [],
-      budgetHold: !!i.budgetHold, waitingDeps: !!i.waitingDeps, waitingRestart: !!i.waitingRestart, waitingSlot: !!i.waitingSlot && (i.status === "todo" || i.status === "in_review"),
+      budgetHold: !!i.budgetHold, waitingDeps: !!i.waitingDeps, waitingRestart: !!i.waitingRestart, waitingSlot: !!i.waitingSlot && (i.status === "todo" || i.status === "in_review"), memoryLow: this.memoryLow(),
       quotaUntil: quota && quota.getTime() > Date.now() ? quota.toISOString() : null,
       depsPending: i.status === "todo" || i.status === "backlog" ? this.depsPending(i).map((d) => this.key(d)) : [],
       run: run ? { agent: run.agent, pending: run.status === "pending" } : null,

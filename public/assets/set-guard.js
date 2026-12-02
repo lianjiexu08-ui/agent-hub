@@ -1,6 +1,6 @@
 // ======================= 通知 / 预算 / 安全护栏 / 项目知识 =======================
 const usd = (n) => "$" + (Number(n) || 0).toFixed(2);
-const NOTIFY_EVENTS = { confirm: "需求待确认", review: "等你最终验收", guard: "安全护栏拦截，需要你确认", hotfix: "Hotfix 已由 AI 验收上线", budget: "预算熔断" };
+const NOTIFY_EVENTS = { review: "等你最终验收 / 卡住要你处理", guard: "安全护栏拦截，需要你确认", hotfix: "Hotfix 已由 AI 验收上线", budget: "预算熔断" };
 const notify = {
   get db() { return { channels: S.settings.notify.channels, events: S.settings.notify.events, items: S.notifications }; },
   save: () => settings.patch(),
@@ -55,7 +55,7 @@ function listEditor(arr, onSave, placeholder) {
 }
 function notifySection() {
   const N = notify.db;
-  return section("通知", "你只参与需求确认和最终验收，这两类事会主动推送给你，不用一直盯着面板。",
+  return section("通知", "需求疑问由负责人当场答复，你只处理负责人管不了的事（受保护路径、测试或 CI 没过）和最终验收，这些会主动推送给你，不用一直盯着面板。",
     field("推送渠道", h("div", { class: "fields", style: "gap:8px" }, N.channels.map((c) => {
       const on = h("input", { type: "checkbox", disabled: c.builtin ? "" : null, onchange: (e) => { c.on = e.target.checked; notify.save(); renderSettings(); } });
       on.checked = c.on;

@@ -65,6 +65,8 @@ function miniSteps(i) {
       segs.map(([, st]) => h("i", { class: st ?? "pending" }))),
     h("div", { class: "steps-label" }, stage ? h("b", {}, stageText(i)) : h("span", {}, i.status === "in_review" ? "等你验收" : ""), i.cycle > 1 ? h("span", {}, `第 ${i.cycle} 轮`) : null));
 }
+/** 返工记录的类型（后端 ReworkKind） */
+const REWORK_KIND = { ci: "CI 没过，交回修复", conflict: "和主干冲突，交回解决", senior: "独立评审要求修改", "no-pr": "没提交成 PR，退回重交" };
 const CELL_TEXT = { pass: "通过", fail: "未通过", active: "进行中", cancelled: "已停止", blocked: "待确认", pending: "—", inherit: "沿用上一轮" };
 const phaseCell = (c) => h("div", { class: "cell " + c.state, title: c.rec?.note || "" },
   h("span", { class: "st" }, c.state === "paused" ? c.why : CELL_TEXT[c.state]),
@@ -405,10 +407,14 @@ async function renderDrawer(force = false) {
         h("span", { class: "tag" }, r.trigger === "post-merge" ? "合并后页面验收" : r.trigger === "manual" ? "手动重跑" : isCheck(r) ? "合并前检查" : "交付验收"),
         h("span", { class: "muted", style: "font-size:12px" }, r.browser === "local" ? "远程 Chrome" : r.browser ? `浏览器 ${r.browser}` : r.env === "CI" ? "CI" : "排队中"),
         r.wait && r.status === "queued" ? h("span", { class: "muted", style: "font-size:12px" }, r.wait) : null, h("span", { class: "time" }, ago(r.endedAt ?? r.queuedAt))))]; })(),
+    d.reworkLog?.some((x) => !x.reset) ? h("details", { class: "handoffs" }, h("summary", { class: "section-title", style: "cursor:pointer" }, `返工记录 ${d.reworkLog.filter((x) => !x.reset).length}`),
+      h("div", { class: "timeline" }, d.reworkLog.slice().reverse().map((x) => h("div", { class: "ev-sys" },
+        h("span", {}, x.reset ? h("span", { class: "muted" }, `${x.by ?? "人"}重新放行，之前的次数不再算进自动处理上限`) : [h("b", {}, REWORK_KIND[x.kind] ?? x.kind), x.by ? h("span", { class: "muted" }, ` · ${x.by}`) : null]),
+        x.at ? time(x.at) : h("span", { class: "muted", style: "font-size:12px" }, "旧记录"))))) : null,
     d.handoffs?.length ? h("details", { class: "handoffs" }, h("summary", { class: "section-title", style: "cursor:pointer" }, `交接记录 ${d.handoffs.length}`),
       h("div", { class: "timeline" }, d.handoffs.slice().reverse().map((x) => h("div", { class: "ev-sys" },
         h("span", {}, h("b", {}, x.to === "none" ? (x.code.startsWith("orphan") ? "没人负责" : "—") : `${WAIT_TO[x.to]}${x.to === "agent" || x.to === "hub" ? ` ${x.owner}` : ""}`), " · ", x.reason,
-          h("span", { class: "muted" }, ` · ${x.endedAt ? runDur(x.at, x.endedAt) : "进行中"}${x.outcome === "rescued" ? " · 已自动恢复" : ""}`)),
+          h("span", { class: "muted" }, ` · ${x.endedAt ? runDur(x.at, x.endedAt) : "进行中"}${x.outcome === "rescued" ? " · 已自动恢复" : x.outcome === "resumed" ? " · 重启后接着推" : ""}`)),
         time(x.at))))) : null,
     h("div", {}, d.runList.length ? [h("div", { class: "section-title" }, `运行记录 ${d.runList.length}`),
       d.runList.map((r) => h("div", { class: "run-row", title: "查看这次运行的调用树和对话记录", onclick: () => { closeDrawer(); location.hash = "#task=" + r.id; } },
