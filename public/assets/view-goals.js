@@ -2,7 +2,7 @@
 /** 目标页的子选择：null = 列表，否则是正在看的目标 id */
 const gv = { id: null, detail: null, loading: false };
 
-const fmtMins = (m) => (m >= 90 ? `${(m / 60).toFixed(1)} 小时` : `${Math.max(0, Math.round(m))} 分钟`);
+const fmtMins = (m) => (m >= 2880 ? `${(m / 1440).toFixed(1)} 天` : m >= 90 ? `${(m / 60).toFixed(1)} 小时` : `${Math.max(0, Math.round(m))} 分钟`);
 const GOAL_STATUS = { active: ["进行中", "run"], done: ["已完成", "ok"], paused: ["已暂停", "warn"], canceled: ["已取消", "muted"] };
 
 /** 一条进度条：做完几张 / 共几张 */
