@@ -83,7 +83,16 @@ export function guardCode(guard: string): string {
   return "guard-other";
 }
 
+/**
+ * 暂停流转时：本来要自动往下推的（没人负责、交给负责人、定时重试 / 排队）记为「暂停」，不算没人负责；
+ * 真在等你、已经结束的、正在跑的照旧
+ */
 export function classify(f: Facts): Wait {
+  const w = classifyNow(f);
+  if (f.paused && !f.run && (w.orphan || w.to === "agent" || w.to === "timer")) return { to: "timer", owner: "暂停", code: "paused", reason: "Hub 暂停了流转，继续后接着推", dueMin: null };
+  return w;
+}
+function classifyNow(f: Facts): Wait {
   // 能交给负责人的「等人」：实际是负责人在处理（1 分钟后它来决定），不显示成等你。只有负责人管不了的才真的等人
   const human = (code: string, reason: string, takeover = true): Wait => takeover && f.humanWaitMin > 0 && f.lead
     ? { to: "agent", owner: f.lead, code, reason: `交给负责人决定：${reason}`, dueMin: f.humanWaitMin, rescue: "lead" }
@@ -93,7 +102,6 @@ export function classify(f: Facts): Wait {
 
   if (f.status === "done" || f.status === "canceled") return none("closed", f.status === "done" ? "已完成" : "已取消");
   // 从 Linear 导入、没有指派智能体、Hub 也没跑过的：人在 Linear 上处理的单，不是 Hub 流程里的，不算卡住、不等人
-  if (f.paused && !f.run && !f.qa && !f.hubOp && f.status !== "backlog") return { to: "timer", owner: "暂停", code: "paused", reason: "Hub 暂停了流转，继续后接着推", dueMin: null };
   if (!f.assignee && !f.run && !f.lifecycleDone && !f.lastRun && (f.status === "in_review" || f.status === "in_progress"))
     return none("unowned", "没有指派智能体，在 Linear 上由人处理，Hub 不接手");
   // 排队等名额：名额一空就自动开始，不算卡住（以前被当成「已指派没开始」反复恢复、最后记成卡住）
