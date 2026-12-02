@@ -4,7 +4,7 @@
  * - Hub 的工具通过任务级 MCP 桥（src/mcp-task.ts）提供给 CLI
  * - 解析流式 JSON 输出：生成对话记录，每行输出视为一次心跳
  */
-import { deniedWrites, sandboxAvailable, sandboxProfile, wrapInSandbox, writablePaths } from "./sandbox.ts";
+import { deniedWrites, sandboxAvailable, wrapInSandbox, writablePaths } from "./sandbox.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { execFileSync, execFile } from "node:child_process";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -361,11 +361,11 @@ export class CliRunner implements CliExecutor {
     // pi 不信任项目文件时不会读 .pi/mcp.json，Hub 工具就接不上：老模板里没有 -a 的补上
     if (agent.runtime === "pi" && !args.some((a) => a === "-a" || a === "--approve")) args.splice(1, 0, "-a");
     let [cmd, ...rest] = args;
-    // 写入隔离：智能体只能修改这个工作项的目录（只在有 worktree 时，macOS 沙箱）
+    // 写入隔离：智能体只能修改这个工作项的目录（只在有 worktree 时；macOS 用 sandbox-exec，Linux 用 bubblewrap）
     const G = this.settings.guard();
     const wt = this.cwdFor(task);
     const sandboxed = (G.isolation === "sandbox" || G.isolation === "container") && !!wt && sandboxAvailable();
-    if (sandboxed) [cmd, rest] = wrapInSandbox(cmd, rest, sandboxProfile(writablePaths({ cwd: wt!, extra: [join(this.tmp, task.id), ...(G.writeAllow ?? [])] })));
+    if (sandboxed) [cmd, rest] = wrapInSandbox(cmd, rest, writablePaths({ cwd: wt!, extra: [join(this.tmp, task.id), ...(G.writeAllow ?? [])] }));
 
     // 接回来的运行：之前的对话已经存过了，直接拿回来接着往后记，不从输出文件重放
     const saved = adopted ? this.store?.getMessages(task.id) : null;

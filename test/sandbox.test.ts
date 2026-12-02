@@ -30,7 +30,7 @@ test("规则：先禁止全部写入，再放开允许的目录；git 数据目�
   assert.match(prof, /\\\.\(claude\|pi\|codex\|gemini\)/, "工具和插件在 HOME 下的目录（如 ~/.pi-lens）");
 });
 
-test("实际执行：工作项目录能写，另一个项目、Hub 数据目录不能写", { skip: !sandboxAvailable() && "只在 macOS 上有 sandbox-exec" }, () => {
+test("实际执行：工作项目录能写，另一个项目、Hub 数据目录不能写", { skip: !sandboxAvailable() && "本机没有 sandbox-exec / bubblewrap" }, () => {
   // 用 HOME 之外的目录模拟（临时目录本身是放开的，所以另建一个不在放开列表里的位置）
   const base = join(process.cwd(), "data-sbx-test");
   const wt = join(base, "worktrees", "X-1");
@@ -38,7 +38,7 @@ test("实际执行：工作项目录能写，另一个项目、Hub 数据目录�
   const hubData = join(base, "hub-data");
   for (const d of [wt, other, hubData]) mkdirSync(d, { recursive: true });
   try {
-    const [cmd, args] = wrapInSandbox("/bin/sh", ["-c", `echo ok > ${wt}/a.txt; echo no > ${other}/b.txt; echo no > ${hubData}/c.db; true`], sandboxProfile(writablePaths({ cwd: wt })));
+    const [cmd, args] = wrapInSandbox("/bin/sh", ["-c", `echo ok > ${wt}/a.txt; echo no > ${other}/b.txt; echo no > ${hubData}/c.db; true`], writablePaths({ cwd: wt }));
     const r = spawnSync(cmd, args, { encoding: "utf8" });
     assert.ok(existsSync(join(wt, "a.txt")), "工作项目录可写");
     assert.ok(!existsSync(join(other, "b.txt")), "另一个项目不可写");

@@ -5,9 +5,9 @@
 import type { Task } from "../types.ts";
 import { CHECK_LABEL, testRef, type CheckResult } from "../breakdown.ts";
 import { failureExcerpt } from "../github.ts";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { sandboxAvailable, sandboxProfile, writablePaths } from "../sandbox.ts";
+import { sandboxAvailable, sandboxShell, writablePaths } from "../sandbox.ts";
 import { WorkTools } from "./tools.ts";
 
 import { type Issue, MAX_CYCLES, MAX_FIXES, PHASE_LABEL, type Phase, WorkError, baseOf, deliveryOf, now } from "./core.ts";
@@ -284,8 +284,7 @@ export abstract class WorkChecks extends WorkTools {
     if ((G.isolation === "sandbox" || G.isolation === "container") && sandboxAvailable()) {
       const f = join(this.workspace.root, "tmp", `checks-${this.hubKey(i)}.sb`);
       mkdirSync(join(f, ".."), { recursive: true });
-      writeFileSync(f, sandboxProfile(writablePaths({ cwd: dir, extra: G.writeAllow ?? [] })));
-      wrap = (c) => `/usr/bin/sandbox-exec -f ${JSON.stringify(f)} /bin/sh -c ${JSON.stringify(c)}`;
+      wrap = sandboxShell(writablePaths({ cwd: dir, extra: G.writeAllow ?? [] }), f);
     }
     const results: (CheckResult | null)[] = [];
     const lines: string[] = [];

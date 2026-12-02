@@ -2,10 +2,10 @@
  * 新项目自动接入：检查仓库、试跑命令、起草项目知识、逐项采纳
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { inspectDir, type Onboard, type OnboardItem } from "../onboard.ts";
-import { sandboxAvailable, sandboxProfile, writablePaths } from "../sandbox.ts";
+import { sandboxAvailable, sandboxShell, writablePaths } from "../sandbox.ts";
 import { WorkGoals } from "./goals.ts";
 
 import { baseOf, deliveryOf, now, WorkError } from "./core.ts";
@@ -49,8 +49,7 @@ export abstract class WorkOnboard extends WorkGoals {
     if (sandboxAvailable()) {
       const f = join(this.workspace.root, "tmp", `onboard-${projectId}.sb`);
       mkdirSync(join(f, ".."), { recursive: true });
-      writeFileSync(f, sandboxProfile(writablePaths({ cwd: dir, extra: this.settings.guard().writeAllow ?? [] })));
-      wrap = (c) => `/usr/bin/sandbox-exec -f ${JSON.stringify(f)} /bin/sh -c ${JSON.stringify(c)}`;
+      wrap = sandboxShell(writablePaths({ cwd: dir, extra: this.settings.guard().writeAllow ?? [] }), f);
     }
     const budget = opts.budgetMs ?? 15 * 60_000;
     const t0 = Date.now();
