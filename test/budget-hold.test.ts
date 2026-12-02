@@ -42,7 +42,7 @@ test("预算用完：停在当前阶段等恢复，不重来一轮；哨兵不�
 
   assert.equal(await work["startRun"](work.find(v.key), "测试"), null, "开不起来");
   const held = work.find(v.key);
-  assert.equal(held.budgetHold, true);
+  assert.equal(held.hold?.kind, "budget");
   assert.equal(held.resumeFrom, "do", "记下停在哪个阶段");
   assert.equal(held.cycle, 1, "轮次不变");
   assert.match(work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n"), /预算熔断/);
@@ -58,7 +58,7 @@ test("预算用完：停在当前阶段等恢复，不重来一轮；哨兵不�
   const back = work.find(v.key);
   assert.equal(back.cycle, 1, "没有新开一轮");
   assert.equal(back.phases.at(-1)!.phase, "do", "接着做「执行」");
-  assert.equal(back.budgetHold, false);
+  assert.notEqual(back.hold?.kind, "budget");
   work.pauseStarts = true;
   for (const t of store.listTasks({})) work["runtime"].cancel(t.id);
 });

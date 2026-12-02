@@ -27,13 +27,8 @@ export interface Facts {
   assignee: string | null;
   phase: string | null;
   lifecycleDone: boolean;
-  budgetHold: boolean;
-  waitingDeps: boolean;
-  waitingRestart: boolean;
-  /** 同时进行中的工作项已满，排队等名额（有单结束就自动开始）：在排队，不是卡住 */
-  waitingSlot?: boolean;
-  /** 本机可用内存不足，暂缓开新单（和名额满一样是排队，内存回来就开始） */
-  memoryLow?: boolean;
+  /** 开工被拦下、在等什么（Issue.hold）：slot 名额 · memory 内存 · budget 预算 · restart 重启 · deps 依赖 · files 文件被占 */
+  hold: { kind: string; on?: string[] } | null;
   /** 模型额度预计恢复时间（未到） */
   quotaUntil: string | null;
   /** 还没满足的依赖（工作项编号） */
@@ -73,8 +68,7 @@ export interface Facts {
   preparing: boolean;
   /** 所属目标暂停了：不开始新单 */
   goalPaused?: boolean;
-  /** 开工前发现要改的文件正被别的单改着，在排队；filesBlockedBy 是现在还挡着的单 */
-  waitingFiles?: boolean;
+  /** 文件被占时，现在还挡着的单 */
   filesBlockedBy?: string[];
 }
 
@@ -100,9 +94,9 @@ export function classify(f: Facts): Wait {
   if (!f.assignee && !f.run && !f.lifecycleDone && !f.lastRun && (f.status === "in_review" || f.status === "in_progress"))
     return none("unowned", "没有指派智能体，在 Linear 上由人处理，Hub 不接手");
   // 排队等名额：名额一空就自动开始，不算卡住（以前被当成「已指派没开始」反复恢复、最后记成卡住）
-  if (f.waitingSlot && !f.run) return f.memoryLow
-    ? { to: "timer", owner: "内存", code: "memory", reason: "本机可用内存不足，内存回来后自动开始", dueMin: null }
-    : { to: "timer", owner: "名额", code: "slot", reason: "同时进行中的工作项已满，排队等名额", dueMin: null };
+  const okSt = f.status === "todo" || f.status === "in_review";
+  if (f.hold?.kind === "memory" && !f.run && okSt) return { to: "timer", owner: "内存", code: "memory", reason: "本机可用内存不足，内存回来后自动开始", dueMin: null };
+  if (f.hold?.kind === "slot" && !f.run && okSt) return { to: "timer", owner: "名额", code: "slot", reason: "同时进行中的工作项已满，排队等名额", dueMin: null };
   if (f.stuck) return human("stuck", `自动恢复两次仍然卡住：${f.stuck}`);
 
   // —— 有运行在跑：球在智能体、验收、或等人回答问题 ——
@@ -121,13 +115,13 @@ export function classify(f: Facts): Wait {
   if (f.status === "todo") {
     if (!f.assignee) return none("unassigned", "待办，还没有指派");
     if (f.goalPaused) return none("goal-paused", "所属目标已暂停，继续后自动开始");
-    if (f.budgetHold) return { to: "timer", owner: "预算", code: "budget", reason: "预算熔断，等额度重置或调高预算", dueMin: null };
-    if (f.waitingRestart) return { to: "timer", owner: "重启", code: "restart", reason: "服务即将重启，重启后自动开始", dueMin: 30, rescue: "start" };
-    if (f.waitingFiles) return f.filesBlockedBy?.length
+    if (f.hold?.kind === "budget") return { to: "timer", owner: "预算", code: "budget", reason: "预算熔断，等额度重置或调高预算", dueMin: null };
+    if (f.hold?.kind === "restart") return { to: "timer", owner: "重启", code: "restart", reason: "服务即将重启，重启后自动开始", dueMin: 30, rescue: "start" };
+    if (f.hold?.kind === "files") return f.filesBlockedBy?.length
       ? { to: "deps", owner: f.filesBlockedBy.join("、"), code: "files", reason: `要改的文件正被 ${f.filesBlockedBy.join("、")} 改着，等它合并`, dueMin: null }
       : orphan("start", "挡着它的单已经合并，但还没有开始");
     if (f.depsPending.length) return { to: "deps", owner: f.depsPending.join("、"), code: "deps", reason: `等依赖 ${f.depsPending.join("、")} 完成`, dueMin: null };
-    if (f.waitingDeps) return orphan("start", "依赖都已满足，但没有开始");
+    if (f.hold?.kind === "deps") return orphan("start", "依赖都已满足，但没有开始");
     if (f.quotaUntil) return { to: "timer", owner: "模型额度", code: "quota", reason: "模型额度用完，等恢复后自动继续", dueMin: Math.max(1, Math.ceil((Date.parse(f.quotaUntil) - Date.now()) / 60000) + 3), rescue: "retry" };
     if (!f.lastRun) return orphan("start", "已指派但还没有开始运行");
     if (f.lastRun.status === "cancelled") return human("stopped", "运行被停止，决定是否继续");

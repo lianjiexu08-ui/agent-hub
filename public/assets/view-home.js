@@ -464,7 +464,7 @@ async function renderHome() {
   const leadHandling = all.filter((i) => i.wait?.to === "agent" && leadNames.has(i.wait.owner)).length;
   const doneGoals = (S.goals ?? []).filter((g) => g.status === "done");
   const running = all.filter((i) => i.status === "in_progress" && i.activeRuns).length;
-  const queued = all.filter((i) => i.waitingSlot).length;
+  const queued = all.filter((i) => i.hold?.kind === "slot" || i.hold?.kind === "memory").length;
   const today = new Date().toDateString();
   const spent = (S.costs ?? []).filter((c) => new Date(c.startedAt).toDateString() === today).reduce((a, c) => a + (c.cost ?? 0), 0);
   const paused = !!S.settings?.paused;

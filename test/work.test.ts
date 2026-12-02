@@ -59,7 +59,8 @@ test("单会话流程：指派后自动执行，一次汇报、检查通过进�
   const input = work["store"].listTasks({}).find((t: { agent: string }) => t.agent === "developer")!.input;
   assert.match(input, /单会话交付流程/, "五个步骤以技能的形式给到会话里");
   assert.ok(i.cost > 0);
-  assert.ok(notify.list().some((n) => n.kind === "review" && n.key === v.key));
+  // 「等你验收」先看交接记录是不是在等人，稍后才发
+  await until(() => notify.list().some((n) => n.kind === "review" && n.key === v.key));
   assert.ok(work.detail(v.key).activity.some((c) => c.kind === "agent"));
 });
 
@@ -112,7 +113,7 @@ test("预算熔断：超过每日预算时不再发起运行", async () => {
   const b = await work.create({ projectId: p.id, title: "第二个工作项", description: GOOD, assignee: "developer" });
   const i = work.list().find((x) => x.key === b.key)!;
   assert.equal(i.status, "todo");
-  assert.ok(i.budgetHold);
+  assert.equal(i.hold?.kind, "budget");
   assert.ok(notify.list().some((n) => n.kind === "budget"));
 });
 

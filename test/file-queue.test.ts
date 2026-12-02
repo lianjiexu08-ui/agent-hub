@@ -49,7 +49,7 @@ test("要改的文件正被别的单改着：排队，交接显示在等它；�
   await new Promise((r) => setTimeout(r, 30));
   const held = s.work.find(b.key);
   assert.equal(held.status, "todo", "没有开始");
-  assert.deepEqual(held.waitingFiles, { on: [a], files: ["src/api/tickets.py"] });
+  assert.deepEqual({ on: held.hold?.on, files: held.hold?.files }, { on: [a], files: ["src/api/tickets.py"] });
   const w = s.work.view(held).wait!;
   assert.equal(w.code, "files");
   assert.match(w.reason, new RegExp(`正被 ${a} 改着`));

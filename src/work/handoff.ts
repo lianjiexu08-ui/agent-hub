@@ -19,8 +19,8 @@ export abstract class WorkHandoff extends WorkRetro {
     const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "queued" || r.status === "running");
     const quota = !run && last?.status === "failed" && i.status === "todo" ? this.quotaOf(last) : null;
     return {
-      status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, goalPaused: this.goalPaused(i), waitingFiles: !!i.waitingFiles, filesBlockedBy: i.waitingFiles ? this.fileBlockers(i).map((b) => b.key) : [],
-      budgetHold: !!i.budgetHold, waitingDeps: !!i.waitingDeps, waitingRestart: !!i.waitingRestart, waitingSlot: !!i.waitingSlot && (i.status === "todo" || i.status === "in_review"), memoryLow: this.memoryLow(),
+      status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, goalPaused: this.goalPaused(i), filesBlockedBy: i.hold?.kind === "files" ? this.fileBlockers(i).map((b) => b.key) : [],
+      hold: i.hold ? { kind: i.hold.kind, on: i.hold.on } : null,
       quotaUntil: quota && quota.getTime() > Date.now() ? quota.toISOString() : null,
       depsPending: i.status === "todo" || i.status === "backlog" ? this.depsPending(i).map((d) => this.key(d)) : [],
       run: run ? { agent: run.agent, pending: run.status === "pending" } : null,
@@ -132,7 +132,7 @@ export abstract class WorkHandoff extends WorkRetro {
       this.addComment(i.id, "system", "system", afterRestart ? `🧭 Hub 重启，「${PHASE_LABEL[i.phase ?? "do"] ?? "当前阶段"}」接着做（保留之前的对话，不重做）` : `🧭 ${h.reason}，接着推进`);
       const act = i.phases.findLast((r) => r.result === "active");
       if (act?.phase === "test") { act.result = "cancelled"; act.endedAt = now(); act.note = "验收中断，重新提交后重跑"; this.enterPhase(i, "do"); i.retest = true; }
-      i.waitingRestart = false;
+      if (i.hold?.kind === "restart") i.hold = null;
       // 显示待审核但生命周期没走完：回到待办接着做（名额满时排队，startQueued 只放行待办）
       if (i.status === "in_review" && !i.lifecycleDone) { i.status = "todo"; i.resumeFrom ??= act?.phase ?? "do"; }
       this.save(i);

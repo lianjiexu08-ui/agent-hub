@@ -18,7 +18,7 @@ import { classify, guardCode, type Facts } from "../src/handoff.ts";
 import { tmpWs } from "./helpers.ts";
 
 const base: Facts = {
-  status: "todo", assignee: "developer", phase: null, lifecycleDone: false, budgetHold: false, waitingDeps: false, waitingRestart: false,
+  status: "todo", assignee: "developer", phase: null, lifecycleDone: false, hold: null,
   quotaUntil: null, depsPending: [], run: null, qa: null, hubOp: null, lastRun: null, failStreak: 0, retryLimit: 1, canBoost: false, stuck: null, pr: null,
   seniorSkipped: false, hasRepo: true, lead: "project-lead", autoMerge: true, leadAccepts: false, leadAccepted: false, needPageQa: false, sla: { do: 45 }, humanWaitMin: 30, preparing: false,
 };
@@ -30,7 +30,7 @@ test("判定：六种去向", () => {
   assert.equal(classify(f({ status: "in_progress", run: { agent: "developer", pending: false }, qa: { id: "qr_1", status: "running" } })).to, "qa");
   assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ reviewed: false }), hubOp: "ci" })).to, "hub");
   assert.equal(classify(f({ depsPending: ["S-1"] })).to, "deps");
-  assert.equal(classify(f({ budgetHold: true })).to, "timer");
+  assert.equal(classify(f({ hold: { kind: "budget" } })).to, "timer");
   assert.equal(classify(f({ status: "in_review", lifecycleDone: true, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }) })).to, "agent", "能交给负责人的：在等负责人，不是等你");
   assert.equal(classify(f({ status: "in_review", lifecycleDone: true, lead: null, humanWaitMin: 0, pr: pr({ guard: "改动 900 行，超过自动合并上限 800 行" }) })).to, "human", "没有负责人：等人");
   assert.equal(classify(f({ status: "done" })).code, "closed");
@@ -217,7 +217,7 @@ test("负责人代为决定：同一张单一小时内最多问 3 次，防止�
 });
 
 test("排队等名额不算卡住：名额一空自动开始，不走恢复、不交给负责人", () => {
-  const w = classify({ ...base, status: "todo", lastRun: null, waitingSlot: true, stuck: "已指派但还没有开始运行" } as Facts);
+  const w = classify({ ...base, status: "todo", lastRun: null, hold: { kind: "slot" }, stuck: "已指派但还没有开始运行" } as Facts);
   assert.equal(w.code, "slot");
   assert.equal(w.to, "timer");
   assert.equal(w.rescue ?? null, null);

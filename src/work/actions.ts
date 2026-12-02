@@ -82,7 +82,7 @@ export abstract class WorkActions extends WorkDeliver {
     i.status = "in_review";
     i.lifecycleDone = true;
     i.resumeFrom = undefined;
-    i.budgetHold = false;
+    if (i.hold?.kind === "budget") i.hold = null;
     this.save(i);
     this.addComment(i.id, "system", "system", "↺ 上次页面验收是误判（截图没认上），撤销退回，代码仍在本地 dev 上；重新做页面验收");
     this.postMergeQa(i.id);

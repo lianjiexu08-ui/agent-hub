@@ -89,7 +89,7 @@ async function renderCenter() {
   const failed = all.filter((i) => i.status === "todo" && i.lastRun?.status === "failed");
   const waitMe = review.filter(myReview);
   const inFlight = all.filter((i) => centerStage(i));
-  const waitSlot = all.filter((i) => i.waitingSlot && i.status === "todo");
+  const waitSlot = all.filter((i) => (i.hold?.kind === "slot" || i.hold?.kind === "memory") && i.status === "todo");
   const stuck = inFlight.filter((i) => typeof auto !== "undefined" && auto.stuck(i.key));
   const today = new Date().toDateString();
   const doneToday = all.filter((i) => i.status === "done" && new Date(i.updatedAt).toDateString() === today).length;

@@ -4,7 +4,7 @@
  */
 import { WorkHandoff } from "./handoff.ts";
 
-import { type Issue, PHASE_LABEL, type Phase, migrateReworks, modelLabel } from "./core.ts";
+import { type Issue, PHASE_LABEL, type Phase, migrateHold, migrateReworks, modelLabel } from "./core.ts";
 export abstract class WorkSentinel extends WorkHandoff {
   // ======================= 哨兵用 =======================
   // testing：智能体在等 Hub 干活（验收、视觉评审、交付收尾、等 CI…），不是卡住——它的运行在这期间没有心跳。
@@ -128,8 +128,8 @@ export abstract class WorkSentinel extends WorkHandoff {
     if (reopened.length) console.log(`[系统] ${reopened.length} 条等人的记录重新交给负责人决定`);
     // 旧数据：四个返工计数器折成返工记录
     let migrated = 0;
-    for (const i of this.issues()) if (migrateReworks(i as unknown as Record<string, unknown>)) { this.save(i); migrated++; }
-    if (migrated) console.log(`[系统] ${migrated} 张工作项的返工次数改为返工记录`);
+    for (const i of this.issues()) if ([migrateReworks(i as unknown as Record<string, unknown>), migrateHold(i as unknown as Record<string, unknown>)].some(Boolean)) { this.save(i); migrated++; }
+    if (migrated) console.log(`[系统] ${migrated} 张工作项的旧字段（返工次数、开工等待标记）改为新结构`);
     const healed = this.healActiveRuns();
     if (healed) console.warn(`修正了 ${healed} 个「在跑却显示待办」的工作项`);
   }

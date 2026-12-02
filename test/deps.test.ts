@@ -44,14 +44,14 @@ test("等依赖：依赖完成前不开始，完成后自动开始", async () =>
   const b = await work.create({ projectId: p.id, title: "B 功能", description: DESC, assignee: "developer", dependsOn: [a.key] });
   const vb = () => work.list(p.id).find((i) => i.key === b.key)!;
   assert.equal(vb().status, "todo", "有指派、但等依赖：停在待办");
-  assert.equal(vb().waitingDeps, true);
+  assert.equal(vb().hold?.kind, "deps");
   assert.deepEqual(vb().deps.map((d) => [d.key, d.met]), [[a.key, false]]);
   assert.match(work.detail(b.key).activity.map((c) => c.body).join("\n"), /⏸ 等待依赖 DEP-1「A 骨架」/);
   await assert.rejects(work.run(b.key), /还在等依赖：DEP-1/);
 
   await work.update(a.key, { status: "done" });
   await until(() => vb().status !== "todo");
-  assert.equal(vb().waitingDeps, false);
+  assert.notEqual(vb().hold?.kind, "deps");
   assert.match(work.detail(b.key).activity.map((c) => c.body).join("\n"), /▶ 依赖已全部完成（最后一个：DEP-1）/);
 });
 
@@ -179,12 +179,12 @@ test("预算熔断后：调高预算（或额度重置）时，被暂停的工�
   await until(() => work.find(warm.key).status === "in_review");
   settings.patch({ budget: { daily: 0.000001, perIssue: 0, perProject: {} } });
   const a = await work.create({ projectId: p.id, title: "A", description: DESC, assignee: "developer" });
-  assert.equal(work.find(a.key).budgetHold, true, "被预算拦下");
+  assert.equal(work.find(a.key).hold?.kind, "budget", "被预算拦下");
   assert.equal(await work.resumeBudgetHeld(), 0, "预算没变：继续等，不重复评论");
   assert.equal(work.detail(a.key).activity.filter((c) => /预算熔断/.test(c.body)).length, 1);
   settings.patch({ budget: { daily: 1000, perIssue: 0, perProject: {} } });
   assert.equal(await work.resumeBudgetHeld(), 1);
-  assert.equal(work.find(a.key).budgetHold, false);
+  assert.notEqual(work.find(a.key).hold?.kind, "budget");
   await until(() => work.find(a.key).status !== "todo");
   void runtime;
 });

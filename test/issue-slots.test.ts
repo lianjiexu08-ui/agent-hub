@@ -38,13 +38,13 @@ test("超过上限的排队等名额；有单结束就自动放行", async () =>
   const { store, work, runtime, keys } = await setup(2);
   for (const k of keys) await work["startRun"](work.find(k), "测试");
   assert.equal(work.activeIssues().length, 2, "同时只开 2 个");
-  const queued = keys.filter((k) => work.find(k).waitingSlot);
+  const queued = keys.filter((k) => work.find(k).hold?.kind === "slot");
   assert.equal(queued.length, 2, "其余排队");
   assert.equal(work.list().find((x: { key: string }) => x.key === queued[0])!.live?.text, "等名额");
   assert.match(work.detail(queued[0]).activity.map((a: { body: string }) => a.body).join("\n"), /排队等名额/);
 
   // 一个跑完，放行一个
-  const running = keys.find((k) => !work.find(k).waitingSlot)!;
+  const running = keys.find((k) => work.find(k).hold?.kind !== "slot")!;
   runtime.cancel(store.listTasks({ issueId: work.find(running).id, limit: 10 })[0].id);
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(await work.startQueued(), 1, "空出一个名额就放行一个");
@@ -63,7 +63,7 @@ test("续跑不占新名额：做到一半的单不会被卡在外面", async ()
   Object.assign(i, { status: "in_progress", phase: "do", cycle: 1, phases: [{ phase: "do", result: "active", cycle: 1, startedAt: "", endedAt: null }] });
   store.docPut("issues", i.id, i);
   assert.ok(await work["startRun"](work.find(keys[1]), "网络重试", { resume: true }), "续跑放行");
-  assert.equal(work.find(keys[1]).waitingSlot ?? false, false);
+  assert.notEqual(work.find(keys[1]).hold?.kind, "slot");
 
   work.pauseStarts = true;
   for (const t of store.listTasks({})) runtime.cancel(t.id);
@@ -74,7 +74,7 @@ test("名额空出时先放行快做完的（代码已交付过、阶段走得�
   // 都在排队；keys[3] 优先级最低但代码已经交付过、只差验收
   for (const [n, k] of keys.entries()) {
     const i = work.find(k);
-    Object.assign(i, { waitingSlot: true, priority: n === 3 ? 4 : 1 });
+    Object.assign(i, { hold: { kind: "slot", since: "" }, priority: n === 3 ? 4 : 1 });
     if (n === 3) Object.assign(i, { cycle: 4, pr: { number: 0, branch: "agent/sl-4", state: "open", local: "local" }, phases: [{ phase: "do", cycle: 4, result: "pass", startedAt: "", endedAt: "", note: "" }], resumeFrom: "do" });
     store.docPut("issues", i.id, i);
   }
@@ -91,7 +91,7 @@ test("本机内存不足：不开新单、排队等；内存回来后放行；�
   work.memAvailable = () => mem;
   await work["startRun"](work.find(keys[0]), "测试");
   assert.equal(work.activeIssues().length, 0, "内存不足不开新单");
-  assert.ok(work.find(keys[0]).waitingSlot);
+  assert.equal(work.find(keys[0]).hold?.kind, "memory");
   assert.match(work.detail(keys[0]).activity.map((a: { body: string }) => a.body).join("\n"), /可用内存不足/);
   assert.equal(await work.startQueued(), 0, "内存还没回来，不放行");
   await work["startRun"](work.find(keys[1]), "测试", { resume: true });

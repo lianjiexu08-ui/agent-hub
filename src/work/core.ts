@@ -32,6 +32,19 @@ import { createHash, randomUUID } from "node:crypto";
 
 export const PHASES = ["understand", "plan", "do", "test", "review"] as const;
 export type Phase = (typeof PHASES)[number];
+export type HoldKind = "slot" | "memory" | "budget" | "restart" | "deps" | "files";
+/** 开工被拦下：since 是开始等的时间；deps / files 的 on 是挡着它的单，files 还带被占的文件 */
+export interface Hold { kind: HoldKind; since: string; on?: string[]; files?: string[] }
+/** 旧数据：5 个标记折成 hold（只在启动时做一次） */
+export function migrateHold(i: Record<string, unknown> & { hold?: Hold | null }): boolean {
+  const old = ["budgetHold", "waitingSlot", "waitingRestart", "waitingDeps", "waitingFiles"];
+  if (!old.some((k) => k in i)) return false;
+  const wf = i.waitingFiles as { on: string[]; files: string[] } | null | undefined;
+  i.hold ??= i.budgetHold ? { kind: "budget", since: "" } : i.waitingRestart ? { kind: "restart", since: "" } : wf ? { kind: "files", since: "", on: wf.on, files: wf.files }
+    : i.waitingDeps ? { kind: "deps", since: "" } : i.waitingSlot ? { kind: "slot", since: "" } : null;
+  for (const k of old) delete i[k];
+  return true;
+}
 export type ReworkKind = "ci" | "conflict" | "senior" | "no-pr";
 export interface ReworkEntry { kind: ReworkKind; at: string; by?: string; /** 人重新放行：这之前的不再算进自动处理上限 */ reset?: boolean }
 /** 这类返工自动处理了几次（最近一次 reset 之后） */
@@ -93,9 +106,13 @@ export interface Issue {
    * 而不是把这个阶段从头再做一遍。started = 会话里已经有内容；prevTask = 被中断的那次运行（内置底座从它恢复对话）
    */
   session?: { id: string; agent: string; cycle: number; started: boolean; prevTask?: string | null; /** 会话所在的底座与模型：智能体换了底座 / 模型后旧会话接不上，要开新会话 */ rt?: string; /** 这次运行的输入是「接着做」的续跑提示（而不是完整的任务背景） */ continuing?: boolean } | null;
-  budgetHold?: boolean; lifecycleDone?: boolean;
-  /** 同时进行中的工作项已达上限，在等名额 */
-  waitingSlot?: boolean;
+  lifecycleDone?: boolean;
+  /**
+   * 开工被拦下、在等什么：名额满、内存不足、预算熔断、即将重启、依赖没完成、要改的文件正被别的单改着。
+   * 原来是 5 个各自写各自清的标记（budgetHold / waitingSlot / waitingRestart / waitingDeps / waitingFiles），
+   * 现在只在 startRun 的闸门里写（hold），开始运行时清掉；交接判定只看它（docs/handoff-design.md 第 6 节）
+   */
+  hold?: Hold | null;
   /** 合并后的页面验收因「没验完」补验了几次（没发现缺陷时不退回开发） */
   pageQaRetries?: number;
   /** 交付前的测试因「没验完」补验了几次 */
@@ -135,10 +152,6 @@ export interface Issue {
   reworkLog?: ReworkEntry[];
   /** 人已经批准合并（点了合并，只是因为冲突没合进去）：解决冲突后测试与 CI 通过就直接合并，不再要人二次审核 */
   mergeApproved?: { by: string; at: string } | null;
-  /** 正在等依赖（已提示过），依赖满足后自动开始 */
-  waitingDeps?: boolean;
-  /** 因「空闲时重启」被挂起，重启后自动开始 */
-  waitingRestart?: boolean;
   /** 最近一次验收前的本地验证：在哪个提交上、是否通过（同一提交上合并门禁不再重跑） */
   precheck?: { sha: string; ok: boolean; at: string } | null;
   /** 自动恢复两次仍然卡住，已交给人（下次开始运行或有人处理时清掉） */
@@ -162,8 +175,6 @@ export interface Issue {
   changedFiles?: string[];
   /** 已经提醒过的范围外文件（每个文件只提醒一次） */
   outsideNoted?: string[];
-  /** 开工前发现要改的文件正被别的单改着：排队等它们合并（见 docs/goal-breakdown-design.md 第 7 节） */
-  waitingFiles?: { on: string[]; files: string[] } | null;
   /** 已按质量信号升级：这张单之后的运行改用设置里的升级模型 */
   boost?: { at: string; reason: string; to: string } | null;
 }
@@ -1401,7 +1412,7 @@ export abstract class WorkCore {
     // 先收尾、再开新：越接近做完的越先放行（已过的阶段越多、代码已经交付过的优先），同一档再按优先级。
     // 只按优先级排时，代码早就做完、只差一次验收的单会被一串还没开工的新单挡在后面（12-01 OPS-386）
     const progress = (x: Issue) => (x.pr ? 100 : 0) + (x.phases ?? []).filter((r) => r.cycle === x.cycle && r.result === "pass").length * 10 + (x.cycle ?? 0);
-    for (const i of this.issues().filter((x) => x.waitingSlot && x.status === "todo" && x.assignee).sort((a, b) => progress(b) - progress(a) || priorityRank(a.priority) - priorityRank(b.priority))) {
+    for (const i of this.issues().filter((x) => (x.hold?.kind === "slot" || x.hold?.kind === "memory") && x.status === "todo" && x.assignee).sort((a, b) => progress(b) - progress(a) || priorityRank(a.priority) - priorityRank(b.priority))) {
       if (free <= 0) break;
       if (await this.startRun(i, "名额空出")) { n++; free--; }
     }
@@ -1411,9 +1422,9 @@ export abstract class WorkCore {
   protected finishing = 0;
   /** 重启后（或取消重启时）放行被挂起的工作项 */
   resumeParked(): number {
-    const list = this.issues().filter((i) => i.waitingRestart);
+    const list = this.issues().filter((i) => i.hold?.kind === "restart");
     for (const i of list) {
-      i.waitingRestart = false;
+      i.hold = null;
       this.save(i);
       void this.maybeAutoRun(i, "重启恢复");
     }
@@ -1428,8 +1439,8 @@ export abstract class WorkCore {
   async resumeBudgetHeld(): Promise<number> {
     let n = 0;
     // 已经不在等开工了（比如已交付、在评审）：标记留着只会让界面一直显示熔断
-    for (const i of this.issues().filter((x) => x.budgetHold && x.status !== "todo")) { i.budgetHold = false; this.save(i); }
-    for (const i of this.issues().filter((x) => x.budgetHold && x.status === "todo" && x.assignee && !this.activeRun(x.id))) {
+    for (const i of this.issues().filter((x) => x.hold?.kind === "budget" && x.status !== "todo")) { i.hold = null; this.save(i); }
+    for (const i of this.issues().filter((x) => x.hold?.kind === "budget" && x.status === "todo" && x.assignee && !this.activeRun(x.id))) {
       if (await this.startRun(i, "预算恢复")) n++;
     }
     return n;
@@ -1466,14 +1477,14 @@ export abstract class WorkCore {
       return { text: i.phase ? `${PHASE_LABEL[i.phase]}中` : "执行中", tone: "run" };
     }
     if (qa) return qa.status === "running" ? { text: "验收中", tone: "run" } : { text: "验收排队", tone: "wait", title: "共用测试环境，一次只跑一个" };
-    if (i.budgetHold && i.status === "todo") return { text: "预算熔断", tone: "need", title: "预算已用完，暂不执行；在「设置 → 预算与安全」调整后自动继续" };
+    if (i.hold?.kind === "budget" && i.status === "todo") return { text: "预算熔断", tone: "need", title: "预算已用完，暂不执行；在「设置 → 预算与安全」调整后自动继续" };
     if ((i.netRetries ?? 0) > 0 && i.status === "in_progress") return { text: "网络重试中", tone: "wait", title: "网络异常，稍后从中断的阶段继续" };
     const waiting = deps.filter((d) => !d.met);
     if (waiting.length && ["todo", "backlog"].includes(i.status)) return { text: "等依赖", tone: "wait", title: `等 ${waiting.map((d) => d.key).join("、")} 完成` };
     if (this.settings.get().paused && !this.activeRun(i.id) && i.status !== "done" && i.status !== "canceled" && i.status !== "backlog") return { text: "已暂停", tone: "wait", title: "Hub 暂停了流转，继续后接着推" };
     if (this.pauseStarts && i.assignee && i.status === "todo") return { text: "重启后开始", tone: "wait" };
-    if (i.waitingSlot && i.status === "todo" && this.memoryLow()) return { text: "等内存", tone: "wait", title: `本机可用内存不足 ${Math.round(MEM_LOW_MB / 1024)} GB，暂缓开新单，内存回来后自动开始` };
-    if (i.waitingSlot && i.status === "todo") return { text: "等名额", tone: "wait", title: `同时进行中的工作项已满（${this.settings.get().concurrency.issues} 个），有单结束就自动开始` };
+    if (i.hold?.kind === "memory" && i.status === "todo") return { text: "等内存", tone: "wait", title: `本机可用内存不足 ${Math.round(MEM_LOW_MB / 1024)} GB，暂缓开新单，内存回来后自动开始` };
+    if (i.hold?.kind === "slot" && i.status === "todo") return { text: "等名额", tone: "wait", title: `同时进行中的工作项已满（${this.settings.get().concurrency.issues} 个），有单结束就自动开始` };
     const last = runs.at(-1);
     const quota = i.status === "todo" && last?.status === "failed" ? quotaReset(last.error, new Date(last.updatedAt)) : null;
     if (quota && +quota > Date.now()) return { text: `等额度 ${quota.toTimeString().slice(0, 5)}`, tone: "wait", title: `模型额度用完，预计 ${quota.toLocaleString()} 恢复后自动继续` };
@@ -1593,7 +1604,7 @@ export abstract class WorkCore {
     setImmediate(() => {
       // 在等它把文件空出来的单：没有别的单挡着了就开始
       const depKey = d ? this.key(d) : "";
-      for (const x of this.issues().filter((x) => x.waitingFiles?.on.includes(depKey))) {
+      for (const x of this.issues().filter((x) => x.hold?.kind === "files" && x.hold.on?.includes(depKey))) {
         if (x.status !== "todo" || !x.assignee || this.activeRun(x.id) || this.depsPending(x).length || this.fileBlockers(x).length) continue;
         this.addComment(x.id, "system", "system", `▶ ${depKey} 已合并，要改的文件空出来了，自动开始执行`);
         void this.startRun(x, "文件空出");
@@ -1613,82 +1624,45 @@ export abstract class WorkCore {
   async startRun(i: Issue, by: string, opts: { resume?: boolean; hops?: number } = {}): Promise<Task | null> {
     // 暂停流转：什么都不开始（续跑也不），继续时由交接记录接着推
     if (this.settings.get().paused) return null;
-    // 即将空闲重启：新的运行先挂起，重启后自动开始（继续中的生命周期不受影响）
-    if (this.pauseStarts && !opts.resume) {
-      if (!i.waitingRestart) {
-        i.waitingRestart = true;
-        this.save(i);
-        this.addComment(i.id, "system", "system", "⏸ 服务即将重启（等运行中的工作项结束），重启后自动开始");
-        this.emit("issue");
-      }
+    // 开工闸门：被拦下就记 hold（在等什么），同一件事只留言一次；都放行了才清掉
+    const held = (h: Omit<Hold, "since">, say: string | null) => {
+      const same = i.hold?.kind === h.kind && JSON.stringify(i.hold.on ?? []) === JSON.stringify(h.on ?? []);
+      i.hold = { ...h, since: same ? i.hold!.since : now() };
+      this.save(i);
+      if (!same && say) { this.addComment(i.id, "system", "system", say); this.emit("issue"); }
       return null;
-    }
+    };
+    // 即将空闲重启：新的运行先挂起，重启后自动开始（继续中的生命周期不受影响）
+    if (this.pauseStarts && !opts.resume) return held({ kind: "restart" }, "⏸ 服务即将重启（等运行中的工作项结束），重启后自动开始");
     // 所属目标暂停了：不开始新单（继续中的不受影响）；目标继续时再开始
     if (!opts.resume && this.goalPaused(i)) return null;
     // 依赖没满足就不开始（指派、负责人分诊、Linear 自动执行都走这里）；继续中的生命周期不受影响
     const pending = opts.resume ? [] : this.depsPending(i);
-    if (pending.length) {
-      if (!i.waitingDeps) {
-        i.waitingDeps = true;
-        this.save(i);
-        this.addComment(i.id, "system", "system", `⏸ 等待依赖 ${pending.map((d) => `${this.key(d)}「${d.title}」`).join("、")} 完成（或 PR 合并）后自动开始`);
-        this.emit("issue");
-      }
-      return null;
-    }
-    if (i.waitingDeps) { i.waitingDeps = false; this.save(i); }
+    if (pending.length) return held({ kind: "deps", on: pending.map((d) => this.key(d)) }, `⏸ 等待依赖 ${pending.map((d) => `${this.key(d)}「${d.title}」`).join("、")} 完成（或 PR 合并）后自动开始`);
     // 要改的文件正被别的单改着：排队，等那张单合并后再开始，免得两边同时改、合并时撞车
     const blockers = opts.resume ? [] : this.fileBlockers(i);
     if (blockers.length) {
       const files = [...new Set(blockers.flatMap((b) => b.files))];
-      const on = blockers.map((b) => b.key);
-      const changed = JSON.stringify(i.waitingFiles?.on ?? []) !== JSON.stringify(on);
-      i.waitingFiles = { on, files };
-      this.save(i);
-      if (changed) {
-        this.addComment(i.id, "system", "system", `⏸ 要改的 ${files.slice(0, 4).map((f) => `\`${f}\``).join("、")}${files.length > 4 ? ` 等 ${files.length} 个文件` : ""} 正被 ${on.join("、")} 改着，等它合并后自动开始`);
-        this.emit("issue");
-      }
-      return null;
+      return held({ kind: "files", on: blockers.map((b) => b.key), files }, `⏸ 要改的 ${files.slice(0, 4).map((f) => `\`${f}\``).join("、")}${files.length > 4 ? ` 等 ${files.length} 个文件` : ""} 正被 ${blockers.map((b) => b.key).join("、")} 改着，等它合并后自动开始`);
     }
-    if (i.waitingFiles) { i.waitingFiles = null; this.save(i); }
     // 同时进行中的工作项上限：每张单都要起开发服务、跑测试，开太多会把机器拖到换页、全都变慢。
     // 续跑（重启恢复、网络重试、哨兵）不占新名额，否则做到一半的单会被卡在外面
     const limit = this.settings.get().concurrency.issues;
-    if (!opts.resume && limit > 0 && this.activeIssues().length >= limit && !this.activeRun(i.id)) {
-      if (!i.waitingSlot) {
-        i.waitingSlot = true;
-        this.save(i);
-        this.addComment(i.id, "system", "system", `⏸ 同时进行中的工作项已满（${limit} 个），排队等名额，有单结束就自动开始`);
-        this.emit("issue");
-      }
-      return null;
-    }
-    // 内存不够：不再开新单，排队等名额（续跑照常，做到一半的单不能卡在外面）
-    if (!opts.resume && !this.activeRun(i.id) && this.memoryLow()) {
-      if (!i.waitingSlot) {
-        i.waitingSlot = true;
-        this.save(i);
-        this.addComment(i.id, "system", "system", `⏸ 本机可用内存不足 ${Math.round(MEM_LOW_MB / 1024)} GB（现在 ${this.memAvailable()} MB），先不开新单，内存回来后自动开始`);
-        this.emit("issue");
-      }
-      return null;
-    }
-    if (i.waitingSlot) { i.waitingSlot = false; this.save(i); }
+    if (!opts.resume && limit > 0 && this.activeIssues().length >= limit && !this.activeRun(i.id))
+      return held({ kind: "slot" }, `⏸ 同时进行中的工作项已满（${limit} 个），排队等名额，有单结束就自动开始`);
+    // 内存不够：不再开新单，排队（续跑照常，做到一半的单不能卡在外面）
+    if (!opts.resume && !this.activeRun(i.id) && this.memoryLow())
+      return held({ kind: "memory" }, `⏸ 本机可用内存不足 ${Math.round(MEM_LOW_MB / 1024)} GB（现在 ${this.memAvailable()} MB），先不开新单，内存回来后自动开始`);
     const why = this.budgetBlockedFor(i);
     if (why) {
-      if (!i.budgetHold) {
-        i.budgetHold = true;
+      if (i.hold?.kind !== "budget") {
         // 停在哪就等在哪：记下当前阶段，预算恢复后从这里接着做，不从「需求理解」重来
         i.resumeFrom ??= (opts.resume ? i.phase : null) ?? i.phases.findLast((r) => r.result === "active")?.phase ?? i.phase ?? null;
-        this.save(i);
-        this.addComment(i.id, "system", "system", `⛔ 预算熔断：${why}，暂不执行`);
         this.notify.push("budget", `${this.key(i)} 因预算熔断暂停`, `${i.title}：${why}。调整预算后可继续。`, this.key(i));
-        this.emit("issue");
       }
-      return null;
+      return held({ kind: "budget" }, `⛔ 预算熔断：${why}，暂不执行`);
     }
-    i.budgetHold = false;
+    i.hold = null;
     i.stuck = null;
     // 上次因基础设施原因中断：从中断的阶段继续，不新开一轮（轮次只留给「评审不通过、重来」）
     let resume = !!opts.resume;
