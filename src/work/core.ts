@@ -249,7 +249,14 @@ export abstract class WorkCore {
     if (!this.pin.projs.has(id)) this.pin.projs.set(id, this.store.docGet<Project>("projects", id));
     return this.pin.projs.get(id);
   }
-  protected saveProj(p: Project) { this.store.docPut("projects", p.id, p); if (this.pin) this.pin.projs.delete(p.id); }
+  protected saveProj(p: Project) {
+    // 编号只增不减：很多地方先读出项目、await 一阵再整对象写回，期间别处新建的单已经把计数器往前推了，
+    // 直接写回会把它退回去，后面的单拿到重复编号、共用工作树和分支（OPS-503：一个编号上挂了 20 张单）
+    const cur = this.store.docGet<Project>("projects", p.id);
+    if (cur && cur.nextNumber > p.nextNumber) p.nextNumber = cur.nextNumber;
+    this.store.docPut("projects", p.id, p);
+    if (this.pin) this.pin.projs.delete(p.id);
+  }
   /**
    * 一次读取（组装 /api/state、首页数据）期间固定住快照：不受 250ms 的过期时间影响，项目和运行记录也只查一次。
    * 机器忙的时候算几百张单的视图要好几秒，快照中途过期就会把一万多条评论重新解析好几遍（12-02 首页要等 25 秒）。

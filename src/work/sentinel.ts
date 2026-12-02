@@ -150,6 +150,37 @@ export abstract class WorkSentinel extends WorkHandoff {
     } else if (this.failStreak(i) >= 2) this.boost(i, `连续 ${this.failStreak(i)} 次运行没有跑完`);
   }
   /**
+   * 编号重复（计数器曾被旧对象写回退回去）：同一个编号的单共用工作树和分支。
+   * 每组里已经开过工的（有会话、有阶段记录或 PR）保留原编号——它们的工作目录和分支已经按这个编号建了；
+   * 还没开工的换一个新编号，以后各用各的目录。都开过工的只能保留，交给人看（返回值里不含）。
+   */
+  protected fixDuplicateNumbers(): string[] {
+    const out: string[] = [];
+    for (const p of this.projectsRaw()) {
+      const groups = new Map<number, Issue[]>();
+      for (const i of this.issues().filter((x) => x.projectId === p.id)) groups.set(i.number, [...(groups.get(i.number) ?? []), i]);
+      const max = Math.max(0, ...[...groups.keys()]);
+      const fresh = this.proj(p.id)!;
+      if (fresh.nextNumber <= max) fresh.nextNumber = max + 1;
+      for (const list of groups.values()) {
+        if (list.length < 2) continue;
+        const started = (i: Issue) => !!(i.session || i.pr || i.phases.length);
+        // 留一张用原编号：优先开过工的里最早建的，都没开工就留最早建的
+        const keep = [...list].sort((a, b) => Number(started(b)) - Number(started(a)) || a.createdAt.localeCompare(b.createdAt))[0];
+        for (const i of list) {
+          if (i === keep || started(i)) continue;
+          const old = this.hubKey(i);
+          i.number = fresh.nextNumber++;
+          this.save(i);
+          this.addComment(i.id, "system", "system", `🔢 Hub 编号 ${old} 和别的单重复了（会共用工作目录和分支），这张单还没开工，改用 ${this.hubKey(i)}`);
+          out.push(`${this.key(i)}（${old} → ${this.hubKey(i)}）`);
+        }
+      }
+      this.saveProj(fresh);
+    }
+    return out;
+  }
+  /**
    * 哨兵每轮调用：智能体还在跑、它拉起的某个进程超过 HOG_MB 的，在工作项里提醒一次（智能体下次读评论能看到），
    * 不结束它——可能是确实需要的大任务。整机内存紧张时靠「不开新单」兜底（memoryLow）
    */
@@ -249,6 +280,8 @@ export abstract class WorkSentinel extends WorkHandoff {
     let stale = 0;
     for (const i of this.issues()) if ((i.hold?.kind === "slot" || i.hold?.kind === "memory") && i.status !== "todo") { i.hold = null; this.save(i); stale++; }
     if (stale) console.log(`[系统] 清掉 ${stale} 张非待办工作项上残留的「等空位」标记`);
+    const renum = this.fixDuplicateNumbers();
+    if (renum.length) console.log(`[系统] ${renum.length} 张还没开工的工作项和别的单共用编号，已换新编号：${renum.join("、")}`);
     const healed = this.healActiveRuns();
     if (healed) console.warn(`修正了 ${healed} 个「在跑却显示待办」的工作项`);
   }
