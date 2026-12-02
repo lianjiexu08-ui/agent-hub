@@ -310,7 +310,10 @@ async function renderDrawer(force = false) {
     };
     fb.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) sendBack(); });
     bar = h("div", { class: "actionbar review" },
-      h("span", { class: "hint" }, d.pr?.state === "merged" ? `已通过测试与 AI 审核，${prName(d.pr)} 已合并，等待你最终验收` : `${d.assignee ?? "智能体"} 已交付，等待你最终验收`),
+      // 说法以交接记录为准：负责人已验收、负责人在处理、排队中的，不说「等你」（按钮照留，人随时可以直接验收）
+      h("span", { class: "hint" }, d.leadAccepted ? `负责人已验收完成${d.pr?.state === "merged" ? `，${prName(d.pr)} 已合并` : ""}，等测试同学提测；你也可以直接验收`
+        : d.wait && d.wait.to !== "human" ? `${reviewText(d)}：${d.wait.reason}。不需要你操作，也可以直接验收`
+        : d.pr?.state === "merged" ? `已通过测试与 AI 审核，${prName(d.pr)} 已合并，等待你最终验收` : `${d.assignee ?? "智能体"} 已交付，等待你最终验收`),
       d.pr?.state === "open"
         ? h("button", { class: "primary", disabled: d.pr.checks === "passing" ? null : "", onclick: () => issuesApi.mergePR(d.key).then(() => toast(`已合并 ${prName(d.pr)}，${d.key} 完成`, "ok")).catch(fail) }, d.pr.local === "local" ? "✓ 验收并合并到本地" : `✓ 验收并合并 ${prName(d.pr)}`)
         : h("button", { class: "primary", onclick: () => set({ status: "done" }) }, "✓ 最终验收通过"),
