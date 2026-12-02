@@ -244,3 +244,28 @@ test("3 轮用完：负责人可以「再给一轮」（最多追加 2 轮），
   assert.equal(s.work.find(v.key).extraCycles, 1);
   assert.equal(started, 1);
 });
+
+test("没 PR 且分支相对主干零改动：负责人能选「关闭」按无代码交付完成，不再给「重试」（OPS-490 连选 15 次重试）", async () => {
+  const s = setup();
+  s.store.docPut("projects", s.p.id, { ...s.store.docGet("projects", s.p.id)!, repo: { fullName: "o/r", defaultBranch: "dev" } });
+  const v = await s.work.create({ projectId: s.p.id, title: "注入口径", status: "backlog" });
+  const i = s.work.find(v.key);
+  Object.assign(i, { status: "in_review", assignee: "developer", lifecycleDone: true, reworkLog: [{ kind: "no-pr", at: new Date().toISOString() }] });
+  s.store.docPut("issues", i.id, i);
+  const ws = s.work["workspace"] as unknown as Record<string, unknown>;
+  Object.assign(ws, { enabledFor: () => true, dir: () => "/tmp/ho-1", noDiff: async () => ({ clean: true, ahead: 0, base: "dev", status: "" }) });
+  (s.work as unknown as { recycle: () => void }).recycle = () => {};
+  // 模拟模式下 facts 一律当没有仓库：这里要的是真实项目里「有仓库、没 PR」的判定
+  const facts0 = (s.work as unknown as { facts: (i: unknown) => Facts }).facts.bind(s.work);
+  (s.work as unknown as { facts: (i: unknown) => Facts }).facts = (x) => ({ ...facts0(x), hasRepo: true });
+  const asked: string[] = [];
+  s.runtime.callAgent = (async (_a: string, q: string) => { asked.push(q); return { taskId: "t", status: "completed", result: "需求已由 HO-9 交付并合并。\n决定：关闭", error: null, timedOut: false }; }) as never;
+  const h = { id: 1, issueId: i.id, seq: 1, to: "human", owner: "project-lead", code: "no-pr", reason: "代码没有提交成 PR，需要你检查分支", at: new Date().toISOString(), due: null, rescue: "lead", handled: 0, endedAt: null, outcome: null };
+  const ok = await (s.work as unknown as { leadDecide: (i: unknown, h: unknown) => Promise<boolean> }).leadDecide(s.work.find(v.key), h);
+  assert.equal(ok, true);
+  assert.ok(asked[0].includes("「关闭」"));
+  assert.ok(!asked[0].includes("「重试」"), "零改动时重试只会再开不出 PR");
+  const cur = s.work.find(v.key);
+  assert.equal(cur.status, "done");
+  assert.match(s.work.detail(v.key).activity.map((c) => c.body).join("\n"), /按无代码交付完成[\s\S]*HO-9/);
+});

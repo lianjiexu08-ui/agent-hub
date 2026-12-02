@@ -163,9 +163,15 @@ export abstract class WorkDeliver extends WorkChecks {
     if (!p?.repo || !this.workspace.enabledFor(p, this.store.getAgent(i.assignee))) return false;
     const diff = await this.workspace.noDiff(p, this.hubKey(i)).catch(() => null);
     if (!diff || !diff.clean || diff.ahead !== 0) return false;
+    await this.closeNoCode(i, diff, "无代码改动，按无代码交付完成。");
+    return true;
+  }
+  /** 按无代码交付关单：评论里附上「相对基线没有新提交、工作区干净」的证据 */
+  protected async closeNoCode(i: Issue, diff: { ahead: number; base: string; status: string }, head: string) {
+    const p = this.proj(i.projectId)!;
     const key = this.key(i);
     const dir = this.workspace.dir(p, this.hubKey(i));
-    this.addComment(i.id, "system", "system", `无代码改动，按无代码交付完成。\n\n工作目录 ${dir} 相对基线 origin/${diff.base} 没有新提交（\`git rev-list --count origin/${diff.base}..HEAD\` = ${diff.ahead}），工作区也干净。\n\ngit 状态证据（\`git status --porcelain\`）：\n\`\`\`\n${diff.status || "（空）"}\n\`\`\``);
+    this.addComment(i.id, "system", "system", `${head}\n\n工作目录 ${dir} 相对基线 origin/${diff.base} 没有新提交（\`git rev-list --count origin/${diff.base}..HEAD\` = ${diff.ahead}），工作区也干净。\n\ngit 状态证据（\`git status --porcelain\`）：\n\`\`\`\n${diff.status || "（空）"}\n\`\`\``);
     i.status = "done";
     i.phase = null;
     i.lifecycleDone = true;
@@ -177,7 +183,6 @@ export abstract class WorkDeliver extends WorkChecks {
     this.leadLog(p, `✅ ${key} 无代码改动，按无代码交付完成`);
     this.notify.push("review", `${key} 无代码交付完成`, `${i.title}：工作区无 diff，无需合并代码。`, key);
     this.emit("issue");
-    return true;
   }
 
   /**

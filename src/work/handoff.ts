@@ -161,9 +161,15 @@ export abstract class WorkHandoff extends WorkRetro {
     // 3 轮用完：重试会立刻再失败，能选的是「再给一轮」（最多追加 2 轮）
     const roundsOut = h.code === "run-failed" && /轮仍未通过/.test(h.reason);
     const canMore = roundsOut && !!i.assignee && (i.extraCycles ?? 0) < 2;
-    const canRetry = ["stuck", "run-failed", "no-pr", "stopped"].includes(h.code) && !!i.assignee && !roundsOut;
+    // 没 PR：分支相对主干一点改动都没有（需求已在别处交付、是重复单），重试只会再开不出 PR，给「关闭」不给「重试」；
+    // 有改动但负责人已经让重试过 2 次还是没 PR，也不再重试，交给人（12-02 OPS-490 负责人连选了 15 次重试）
+    const empty = h.code === "no-pr" && i.assignee && this.workspace.enabledFor(p, this.store.getAgent(i.assignee) ?? undefined)
+      ? await this.workspace.noDiff(p, this.hubKey(i)).then((d) => (d && d.clean && d.ahead === 0 ? d : null)).catch(() => null) : null;
+    const leadRetries = (i.reworkLog ?? []).filter((e) => e.kind === "no-pr" && e.reset && e.by === L.agent).length;
+    const canClose = !!empty;
+    const canRetry = ["stuck", "run-failed", "no-pr", "stopped"].includes(h.code) && !!i.assignee && !roundsOut && !(h.code === "no-pr" && (empty || leadRetries >= 2));
     // 全流程无人值守：有可执行的选项就不给「等人」（负责人拿不准时会一律选它，最后还是落到人身上）
-    const actionable = [canMerge ? "合并" : "", canReturn ? "退回" : "", canRetry ? "重试" : "", canMore ? "再给一轮" : ""].filter(Boolean);
+    const actionable = [canMerge ? "合并" : "", canReturn ? "退回" : "", canRetry ? "重试" : "", canMore ? "再给一轮" : "", canClose ? "关闭" : ""].filter(Boolean);
     if (!actionable.length) return false;
     const choices = actionable;
     this.addComment(i.id, "system", "system", `🧭 ${h.reason.replace(/^交给负责人决定：/, "")}。交给 ${L.agent} 决定`);
@@ -176,12 +182,12 @@ export abstract class WorkHandoff extends WorkRetro {
       `需求与验收标准：\n${i.description.slice(0, 3000)}`,
       (() => { const dv = deliveryOf(p); const ci = i.pr?.ci; return `这个项目的合并门禁：${dv.ci === "local" ? `只用本地验证（\`${dv.testCmd ?? ""}\`），GitHub CI 不作为门禁` : "GitHub CI（跑不起来时有本地验证命令就改用本地验证）"}。${ci ? `当前结果：${ci.source === "local" ? "本地验证" : "GitHub CI"} ${ci.state === "passing" ? "通过" : ci.state}${ci.sha ? `（提交 ${ci.sha.slice(0, 7)}）` : ""}。` : ""}判断能否合并时以门禁为准；验收标准里另有对 CI 的要求时，单独说明。`; })(),
       `最近的记录：\n${recent}`,
-      `可选的决定：${choices.map((c) => `「${c}」`).join("、")}。${choices.includes("再给一轮") ? "\n- 再给一轮：3 轮已用完；离通过已经很近（只差一两条、方向是对的）时追加一轮，从现在的代码接着改，不从头来。写清这一轮只需要解决什么。" : ""}\n- 合并：你确认这次改动符合需求、风险可接受，代替人放行（测试和 CI 仍然必须通过）。\n- 退回：有必须修改的问题，写清楚要改什么，交回开发。\n- 重试：问题是偶发的或已经解除，让智能体从中断处接着做。`,
+      `可选的决定：${choices.map((c) => `「${c}」`).join("、")}。${choices.includes("再给一轮") ? "\n- 再给一轮：3 轮已用完；离通过已经很近（只差一两条、方向是对的）时追加一轮，从现在的代码接着改，不从头来。写清这一轮只需要解决什么。" : ""}\n- 合并：你确认这次改动符合需求、风险可接受，代替人放行（测试和 CI 仍然必须通过）。\n- 退回：有必须修改的问题，写清楚要改什么，交回开发。\n- 重试：问题是偶发的或已经解除，让智能体从中断处接着做。${canClose ? `\n- 关闭：分支相对主干没有任何改动（${empty!.base} 之后 0 个提交、工作区干净），开不出 PR。需求已经由别的单交付、这是重复单、或本来就不用改代码时选它，写清楚由哪张单 / 哪个提交交付，按无代码交付完成。还需要改代码的选「退回」并写清要改什么。` : ""}`,
       `没有人会接手，必须在这几个选项里选一个；拿不准时选风险最小的那个（能重试先重试，其次退回，最后才合并）。最后一行必须是「决定：${choices.join(" / ")}」之一，例如「决定：${choices[0]}」。`,
     ].filter(Boolean).join("\n\n");
     const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 20 * 60_000, priority: 1 }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
     const text = (r.result ?? "").trim();
-    const said = /决定[:：]\s*(合并|退回|重试|再给一轮|等人)/.exec(text.split("\n").filter((l) => l.trim()).at(-1) ?? "")?.[1];
+    const said = /决定[:：]\s*(合并|退回|重试|再给一轮|关闭|等人)/.exec(text.split("\n").filter((l) => l.trim()).at(-1) ?? "")?.[1];
     // 没给出能执行的决定：按保守默认（重试 → 退回），不交给人；只有「合并」可选时不替它合并，下次巡检再问
     const fallback = choices.includes("重试") ? "重试" : choices.includes("再给一轮") ? "再给一轮" : choices.includes("退回") ? "退回" : undefined;
     const pick = said && choices.includes(said) ? said : fallback;
@@ -191,8 +197,8 @@ export abstract class WorkHandoff extends WorkRetro {
     if (now0.code !== h.code || now0.rescue !== "lead") { this.addComment(cur.id, "system", "system", "🧭 负责人给出决定前这张单已经有了新进展，决定作废"); return false; }
     if (!pick) {
       // 只剩「合并」可选、负责人又没放行：不替它合并，也不交给人；下次巡检再问一次
-      this.addComment(cur.id, L.agent, "lead", `🧭 负责人没有放行合并（${(r as { error?: string }).error ?? "最后一行不是「决定：合并」"}），下次巡检再看\n\n${text.slice(-2000)}`);
-      this.leadLog(p, `${key} 负责人没有放行合并，下次巡检再看`);
+      this.addComment(cur.id, L.agent, "lead", `🧭 负责人没有给出「${choices.join(" / ")}」的决定（${(r as { error?: string }).error ?? "最后一行不是「决定：…」"}），下次巡检再看\n\n${text.slice(-2000)}`);
+      this.leadLog(p, `${key} 负责人没有给出可执行的决定，下次巡检再看`);
       return true;
     }
     const byDefault = pick !== said;
@@ -211,6 +217,9 @@ export abstract class WorkHandoff extends WorkRetro {
       this.save(cur);
       await this.syncStatusRemote(cur).catch(() => []);
       await this.startRun(this.getIssue(cur.id)!, L.agent);
+    } else if (pick === "关闭" && empty) {
+      this.save(cur);
+      await this.closeNoCode(cur, empty, `🧭 负责人判定这张单不需要再提交代码，按无代码交付完成：\n\n${text.split("\n").filter((l) => l.trim() && !/^决定[:：]/.test(l.trim())).slice(-6).join("\n").slice(0, 1500)}`);
     } else if (pick === "再给一轮") {
       cur.extraCycles = (cur.extraCycles ?? 0) + 1;
       cur.status = "todo"; cur.lifecycleDone = false; cur.resumeFrom = null; cur.phase = null;

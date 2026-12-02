@@ -25,11 +25,11 @@ import { type Linear, type LinearState } from "../linear.ts";
 import type { Workspace } from "../workspace.ts";
 import { backoffMs, isTransientError, quotaReset, balanceExhausted } from "../transient.ts";
 import { existsSync } from "node:fs";
-import { memAvailableMb} from "../reaper.ts";
+import { machineMemory, memoryState } from "../host-health.ts";
 import { type Onboard } from "../onboard.ts";
 import { randomUUID } from "node:crypto";
 export * from "./model.ts";
-import { ME, MEM_LOW_MB, PHASE_LABEL, PRIORITY_LABEL, STATUS_LABEL, TERMINAL, WorkError, deliveryOf, flowOf, modelLabel, now, resumePoint, reworkTotal } from "./model.ts";
+import { ME, PHASE_LABEL, PRIORITY_LABEL, STATUS_LABEL, TERMINAL, WorkError, deliveryOf, flowOf, modelLabel, now, resumePoint, reworkTotal } from "./model.ts";
 import type      { Comment, Hold, Issue, Phase, Project, QAPort} from "./model.ts";
 
 /**
@@ -37,6 +37,7 @@ import type      { Comment, Hold, Issue, Phase, Project, QAPort} from "./model.t
  * 其余按领域拆在 src/work/ 下的子类里，一层继承一层，最外层的 Work 在 src/work.ts（对外接口不变）。
  * 成员用 protected 而不是 private：子类在别的文件里，private 跨不过去。
  */
+export interface IssueInput { projectId: string; title: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; github?: boolean; linear?: boolean; hotfix?: boolean; dependsOn?: (string | number)[]; scope?: PlanScope; checks?: PlanCriterion[]; size?: number; goal?: { id: string; index: number } }
 export abstract class WorkCore {
   // —— 由上层子类实现、core 里要调用的方法（见 src/work.ts 的继承链） ——
   /** input.ts */
@@ -48,7 +49,7 @@ export abstract class WorkCore {
   protected abstract newNotes(task: Task): string;
   /** sentinel.ts */
   protected abstract boostTarget(agent: string | null | undefined): { runtime: string; model: string } | null;
-  protected abstract agentFor(task: Task, agent: Agent): Agent | null;
+  protected abstract agentFor(task: Task, agent: Agent, explain?: (reason: string) => void): Agent | null;
   abstract canBoost(i: Issue): boolean;
   protected abstract maybeBoost(i: Issue): void;
   protected abstract testFailures(i: Issue): { cycle: number; run: string; report: string }[];
@@ -83,6 +84,7 @@ export abstract class WorkCore {
   /** deliver.ts */
   protected abstract afterDeliver(i: Issue): Promise<void>;
   protected abstract missingPr(i: Issue): Promise<boolean>;
+  protected abstract closeNoCode(i: Issue, diff: { ahead: number; base: string; status: string }, head: string): Promise<void>;
   protected abstract fixMergeConflict(i: Issue, by: string): Promise<boolean>;
   protected abstract fixCiFailure(i: Issue, by: string): Promise<boolean>;
   protected abstract merge(i: Issue, by: string): Promise<void>;
@@ -120,7 +122,7 @@ export abstract class WorkCore {
     this.linear = deps.linear;
     this.workspace = deps.workspace;
     this.simulate = deps.simulate;
-    this.memAvailable = deps.simulate ? () => null : memAvailableMb;
+    this.memAvailable = deps.simulate ? () => null : () => machineMemory().availableMb;
     runtime.events.on("event", (e: HubEvent) => {
       if (e.type === "task" && e.task.issueId != null && e.task.parentId === null && TERMINAL.has(e.task.status)) {
         // 收尾（交付评论、负责人审核、等 CI、合并）是异步的：计数，空闲重启要等它处理完
@@ -147,7 +149,7 @@ export abstract class WorkCore {
         const i = root.issueId != null ? this.getIssue(root.issueId) : null;
         if (i) this.addComment(i.id, "system", "system", `↻ ${model} 网络不通（${reason.slice(0, 120)}），${Math.round(waitMs / 1000)} 秒后用同一个模型重试（第 ${n} 次）`, root.id);
       },
-      agentFor: (task, agent) => this.agentFor(task, agent),
+      agentFor: (task, agent, explain) => this.agentFor(task, agent, explain),
       fallback: (task, from, to, reason) => {
         const root = task.parentId ? this.store.getTask(task.rootId) ?? task : task;
         const i = root.issueId != null ? this.getIssue(root.issueId) : null;
@@ -395,7 +397,7 @@ export abstract class WorkCore {
   }
 
   /** projects.ts（项目、项目负责人）：core 里要调用的 */
-  protected abstract sourceOf(p?: Project): "github" | "linear" | "manual";
+  protected abstract sourceOf(p?: Project): "github" | "linear" | "multica" | "manual";
   protected abstract pushNew(i: Issue): Promise<number | null>;
   protected abstract syncStatusRemote(i: Issue): Promise<string[]>;
   protected abstract waitsForTesting(i: Issue): boolean;
@@ -437,7 +439,7 @@ export abstract class WorkCore {
       childList: this.issues().filter((x) => x.parentId === i.id).map((x) => this.view(x, true)),
       activity: this.comments(i.id),
       handoffs: this.store.handoffList(i.id, 60),
-      runList: this.runsOf(i.id).reverse().map((r) => ({ id: r.id, agent: r.agent, status: r.status === "pending" ? "running" : r.status, startedAt: r.createdAt, error: r.error, cost: this.runCost(r) })),
+      runList: this.runsOf(i.id).reverse().map((r) => ({ id: r.id, agent: r.agent, runtime: r.runtime, model: r.model, route: r.route, resourceWait: this.runtime.resourceWait.get(r.id), status: r.status, startedAt: r.createdAt, error: r.error, cost: this.runCost(r) })),
     };
   }
   activity(limit = 20, projectId?: string) {
@@ -452,7 +454,12 @@ export abstract class WorkCore {
     return name;
   }
 
-  async create(input: { projectId: string; title: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; github?: boolean; linear?: boolean; hotfix?: boolean; dependsOn?: (string | number)[]; scope?: PlanScope; checks?: PlanCriterion[]; size?: number; goal?: { id: string; index: number } }, actor = ME): Promise<ReturnType<WorkCore["view"]>> {
+  async create(input: IssueInput, actor = ME): Promise<ReturnType<WorkCore["view"]>> {
+    const i = this.insertIssue(input, actor);
+    return this.finishCreate(i, input, actor);
+  }
+  /** 本地建单和目标关联同步完成；外部同步、调度只在提交后做。 */
+  protected insertIssue(input: IssueInput, actor = ME) {
     const p = this.proj(input.projectId);
     if (!p) throw new WorkError("请先选择项目");
     if (!input.title?.trim()) throw new WorkError("标题不能为空");
@@ -481,6 +488,9 @@ export abstract class WorkCore {
       goal.issueIds = [...goal.issueIds, i.id];
       this.store.docPut("goals", goal.id, goal);
     }
+    return i;
+  }
+  protected async finishCreate(i: Issue, input: IssueInput, actor = ME) {
     const n = (input.github ?? (actor !== ME && flowOf(this.proj(i.projectId)!).agentPush.github)) ? await this.pushNew(i).catch(() => null) : null;
     // 界面建单会明确传勾选结果，按勾选决定；没传的（智能体、本机 Claude Code 等拿令牌调接口建的）
     // 一律按项目「新建工作项时同时创建 Linear issue」的设置——不能因为接口默认记成「我」就漏推
@@ -776,8 +786,8 @@ export abstract class WorkCore {
     if (!opts.resume && limit > 0 && this.activeIssues().length >= limit && !this.activeRun(i.id))
       return held({ kind: "slot" }, `⏸ 同时进行中的工作项已满（${limit} 个），排队等名额，有单结束就自动开始`);
     // 内存不够：不再开新单，排队（续跑照常，做到一半的单不能卡在外面）
-    if (!opts.resume && !this.activeRun(i.id) && this.memoryLow())
-      return held({ kind: "memory" }, `⏸ 本机可用内存不足 ${Math.round(MEM_LOW_MB / 1024)} GB（现在 ${this.memAvailable()} MB），先不开新单，内存回来后自动开始`);
+    const memoryReason = !opts.resume && !this.activeRun(i.id) && this.memoryReason();
+    if (memoryReason) return held({ kind: "memory" }, `⏸ ${memoryReason}，先不开新单，内存回来后自动开始`);
     const why = this.budgetBlockedFor(i);
     if (why) {
       if (i.hold?.kind !== "budget") {
@@ -961,8 +971,11 @@ export abstract class WorkCore {
 
   /** 本机可用内存（MB）；演示模式和非 Linux 返回 null = 不看内存。测试里可以替换 */
   memAvailable: () => number | null;
-  /** 可用内存低于 MEM_LOW_MB：不开新运行 */
-  memoryLow(): boolean { const a = this.memAvailable(); return a != null && a < MEM_LOW_MB; }
+  memoryReason() {
+    const a = this.memAvailable();
+    return a == null ? null : memoryState(machineMemory().totalMb, a, this.settings.get().memoryPolicy).reason;
+  }
+  memoryLow(): boolean { return !!this.memoryReason(); }
   /** 已经提醒过的大进程：每个进程只提醒一次 */
   protected hogsNoted = new Set<number>();
   /** 已经发过 SIGTERM 的遗留进程（pid → 时间），下一轮还活着就 SIGKILL */
