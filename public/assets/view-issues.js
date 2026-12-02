@@ -189,7 +189,9 @@ const WAIT_TO = { agent: "智能体", qa: "验收", hub: "Hub", deps: "依赖", 
 function waitLine(w, opts = {}) {
   if (!w || w.to === "none" && !w.code.startsWith("orphan")) return null;
   const orphan = w.code.startsWith("orphan");
-  const who = orphan ? "没人负责" : w.to === "agent" || w.to === "hub" ? `在等 ${w.owner === "你" ? "你" : w.to === "hub" ? "Hub" : w.owner}` : `在等${WAIT_TO[w.to]}`;
+  // 定时类按原因说：排队、等内存、预算、重启、暂停（「在等定时」读不懂）
+  const TIMER = { paused: "已暂停", slot: "排队", memory: "等内存", budget: "预算熔断", restart: "等重启", quota: "等额度", retry: "等重试" };
+  const who = orphan ? "没人负责" : w.to === "timer" && TIMER[w.code] ? TIMER[w.code] : w.to === "agent" || w.to === "hub" ? `在等 ${w.owner === "你" ? "你" : w.to === "hub" ? "Hub" : w.owner}` : `在等${WAIT_TO[w.to]}`;
   const left = w.due ? Math.round((Date.parse(w.due) - Date.now()) / 60000) : null;
   const dueText = w.to === "human" && left != null ? (left > 0 ? ` · ${left} 分钟后交给负责人` : " · 已交给负责人") : "";
   return h("div", { class: "iwait" + (w.to === "human" ? " human" : orphan ? " orphan" : ""), title: `${who}：${w.reason}${dueText}`, style: opts.style ?? "" },
