@@ -138,8 +138,10 @@ test("等 CI 期间：进度实时写进 PR，工作项不出现在「需要你�
     await work.connectRepo(p.id, "x/y");
     const v = await work.create({ projectId: p.id, title: "网关", status: "backlog" });
     const i = work.find(v.key);
-    Object.assign(i, { status: "in_review", pr: { number: 24, branch: "agent/wc-1", state: "open", checks: "passing", tests: "5/5", additions: 1, deletions: 0, files: 1 } });
+    // 生命周期走完、PR 开着等人合并（交接记录：等人）
+    Object.assign(i, { status: "in_review", lifecycleDone: true, pr: { number: 24, branch: "agent/wc-1", state: "open", checks: "passing", tests: "5/5", additions: 1, deletions: 0, files: 1 } });
     store.docPut("issues", i.id, i);
+    work.setLead(p.id, { mode: "off" }); // 没有负责人：CI 过了之后等人合并
     assert.equal(work.attention().length, 1, "等 CI 之前：待验收");
     // 轮询间隔放宽到 300ms，留出足够的「等待中」窗口；不靠固定的 sleep，等到第一次结果写进 PR 再检查
     const waiting = work["waitCi"](work.find(v.key), 10_000, 300) as Promise<{ state: string }>;
@@ -147,6 +149,7 @@ test("等 CI 期间：进度实时写进 PR，工作项不出现在「需要你�
     assert.equal(work.attention().length, 0, "等 CI 期间不打扰人");
     assert.equal(work.find(v.key).pr!.ci!.state, "pending", "进度写进 PR");
     assert.equal((await waiting).state, "passing");
+    await new Promise((r) => setTimeout(r, 30)); // Hub 的操作结束后，交接记录在下一轮重新判定
     assert.equal(work.attention().length, 1, "等完恢复");
   } finally { srv.close(); }
 });

@@ -163,11 +163,12 @@ test("重启时交付收尾被打断：已走完生命周期的工作项进入�
   const i = work.find(a.key);
   Object.assign(i, { status: "in_progress", lifecycleDone: true, assignee: "developer", phase: null });
   work["save"](i);
-  // 新进程：同一个库上重新构造 Work，构造时对账
+  // 新进程：同一个库上重新构造 Work，接好之后按交接记录把重启打断的单接着推
   const store = work["store"];
   const again = new Work(store, work["runtime"], { notify: work["notify"], settings: work["settings"], github: work["github"], linear: work["linear"], workspace: work["workspace"], simulate: true });
-  assert.equal(again.find(a.key).status, "in_review");
+  assert.equal(again.resumeAfterRestart(), 1);
   await until(() => again.detail(a.key).activity.some((c) => /重新进行审核/.test(c.body)));
+  assert.notEqual(again.find(a.key).status, "todo", "不打回待办");
   assert.ok(!again.detail(a.key).activity.some((c) => /进行中的运行已中断/.test(c.body)));
 });
 

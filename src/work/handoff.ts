@@ -119,8 +119,12 @@ export abstract class WorkHandoff extends WorkRetro {
     if (h.rescue === "deliver") { this.addComment(i.id, "system", "system", `🧭 ${what}，重新进行`); await this.afterDeliver(i); return true; }
     if (h.rescue === "start") {
       if (!i.assignee || this.activeRun(i.id)) return false;
+      // 生命周期已经走完，只是交付收尾（审核、合并）被打断：补做收尾，而不是打回待办
+      if (i.lifecycleDone && i.status !== "todo") {
+        this.addComment(i.id, "system", "system", `🧭 ${afterRestart ? "Hub 重启时" : ""}交付收尾还没处理完，重新进行审核`);
+        i.status = "in_review"; i.phase = null; this.save(i); await this.afterDeliver(i); return true;
+      }
       this.addComment(i.id, "system", "system", afterRestart ? `🧭 Hub 重启，「${PHASE_LABEL[i.phase ?? "do"] ?? "当前阶段"}」接着做（保留之前的对话，不重做）` : `🧭 ${h.reason}，接着推进`);
-      if (i.lifecycleDone && i.status !== "todo") { i.status = "in_review"; i.phase = null; this.save(i); await this.afterDeliver(i); return true; }
       const act = i.phases.findLast((r) => r.result === "active");
       if (act?.phase === "test") { act.result = "cancelled"; act.endedAt = now(); act.note = "验收中断，重新提交后重跑"; this.enterPhase(i, "do"); i.retest = true; }
       i.waitingRestart = false;
