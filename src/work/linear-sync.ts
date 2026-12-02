@@ -3,11 +3,12 @@
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
 import { byPriority } from "../priority.ts";
+import { WorkProjects } from "./projects.ts";
 import { pickDevRole } from "../roles.ts";
 import { pickState, type LinearState } from "../linear.ts";
-import { WorkCore, type Issue, type LinearAutoRun, ME, PRIORITY_LABEL, type Project, STATUS_LABEL, defaultLinear, flowOf, normalizeAutoRun, now, remoteStatusOf, sinceFor, WorkError } from "./core.ts";
+import { type Issue, type LinearAutoRun, ME, PRIORITY_LABEL, type Project, STATUS_LABEL, defaultLinear, flowOf, normalizeAutoRun, now, remoteStatusOf, sinceFor, WorkError } from "./core.ts";
 
-export abstract class WorkLinear extends WorkCore {
+export abstract class WorkLinear extends WorkProjects {
   // ======================= Linear 同步 =======================
   protected canPushLinear(p?: Project): boolean { return !!p?.linear && (p.linear.mode === "two_way" || p.linear.mode === "push"); }
   protected canImportLinear(p?: Project): boolean { return !!p?.linear && (p.linear.mode === "two_way" || p.linear.mode === "import"); }

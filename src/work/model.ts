@@ -4,8 +4,8 @@
  */
 import type { WorkCore } from "./core.ts";
 import { type CheckResult, type PlanCriterion, type PlanScope } from "../breakdown.ts";
-import { type CiStatus} from "../github.ts";
-import { quotaReset} from "../transient.ts";
+import { type CiStatus } from "../github.ts";
+import { quotaReset } from "../transient.ts";
 export { quotaReset };
 
 export const PHASES = ["understand", "plan", "do", "test", "review"] as const;
