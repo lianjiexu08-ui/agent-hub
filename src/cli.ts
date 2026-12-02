@@ -130,11 +130,14 @@ export class CliRunner implements CliExecutor {
     this.cwdFor = opts.cwdFor;
   }
 
-  private slotsFor(rt: string, provider?: string) {
-    const key = provider ? `${rt}:${provider}` : rt;
+  private slotsFor(rt: string, provider?: string, model?: string) {
+    const key = model ? `${rt}:model:${model}` : provider ? `${rt}:${provider}` : rt;
     let s = this.slots.get(key);
     if (!s) {
-      s = new PrioritySlots(() => (provider ? this.settings.get().runtimes[rt]?.providers?.[provider] : this.settings.get().runtimes[rt]?.max) || 1);
+      s = new PrioritySlots(() => {
+        const cfg = this.settings.get().runtimes[rt];
+        return model ? cfg?.modelLimits?.[model] || Infinity : provider ? cfg?.providers?.[provider] || Infinity : cfg?.max || 1;
+      });
       this.slots.set(key, s);
     }
     return s;
@@ -144,14 +147,22 @@ export class CliRunner implements CliExecutor {
    * 同一个底座下不同厂商的并发上限可以单独设（如 pi 下 Kimi 订阅只允许少量并发请求）：
    * 先排厂商的队，拿到后再占底座的槽位，避免等 Kimi 的任务占着 pi 的槽位、把 GLM 的任务也堵住。
    */
-  async acquire(rt: string, priority: number, signal: AbortSignal, model?: string) {
+  async acquire(rt: string, priority: number, signal: AbortSignal, model?: string, onWait?: (reason: string | null) => void) {
     const provider = model?.includes("/") ? model.split("/")[0] : "";
-    const capped = provider && this.settings.get().runtimes[rt]?.providers?.[provider];
-    const releaseProvider = capped ? await this.slotsFor(rt, provider).acquire(priority, signal) : null;
+    // 即使暂未设置限额也记占用，运行中新增限额时能计入已持有的槽位。
+    const releases: (() => void)[] = [];
+    const release = () => { while (releases.length) releases.pop()!(); };
+    const take = async (slots: PrioritySlots, label: string) => {
+      const next = slots.acquire(priority, signal);
+      if (slots.waiting) onWait?.(label);
+      releases.push(await next);
+    };
     try {
-      const release = await this.slotsFor(rt).acquire(priority, signal);
-      return () => { release(); releaseProvider?.(); };
-    } catch (e) { releaseProvider?.(); throw e; }
+      if (model) await take(this.slotsFor(rt, undefined, model), `模型 ${model}`);
+      if (provider) await take(this.slotsFor(rt, provider), `供应商 ${provider}`);
+      await take(this.slotsFor(rt), `底座 ${rt}`);
+      return release;
+    } catch (e) { release(); throw e; } finally { onWait?.(null); }
   }
   /** 并发上限在设置里调大后，唤醒排队的任务 */
   pump() { for (const s of this.slots.values()) s.pump(); }
@@ -243,14 +254,14 @@ export class CliRunner implements CliExecutor {
 
   queued(rt: string, model: string) {
     const provider = model.includes("/") ? model.split("/")[0] : "";
-    return Math.max(this.slots.get(rt)?.waiting ?? 0, provider ? this.slots.get(`${rt}:${provider}`)?.waiting ?? 0 : 0);
+    return Math.max(this.slots.get(`${rt}:model:${model}`)?.waiting ?? 0, this.slots.get(rt)?.waiting ?? 0, provider ? this.slots.get(`${rt}:${provider}`)?.waiting ?? 0 : 0);
   }
   overflow() { const s = this.settings.get().fallback; return s?.on ? s.overflow ?? 2 : 0; }
   busy(rt: string, model: string) {
     const s = this.settings.get().runtimes[rt];
     const provider = model.includes("/") ? model.split("/")[0] : "";
     const full = (key: string, limit: number) => { const x = this.slots.get(key); return !!x && (x.running >= Math.max(1, limit) || x.waiting > 0); };
-    return full(rt, s?.max || 1) || (!!provider && !!s?.providers?.[provider] && full(`${rt}:${provider}`, s.providers[provider]));
+    return full(rt, s?.max || 1) || (!!s?.modelLimits?.[model] && full(`${rt}:model:${model}`, s.modelLimits[model])) || (!!provider && !!s?.providers?.[provider] && full(`${rt}:${provider}`, s.providers[provider]));
   }
   /**
    * 这个底座在本机能不能用这个模型：底座检测过模型清单、而这个模型不在里面 = 不能用（比如别的机器上配的供应商）。

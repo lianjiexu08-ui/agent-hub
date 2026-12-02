@@ -7,6 +7,29 @@ import { CliRunner } from "../src/cli.ts";
 import { Store } from "../src/db.ts";
 import { Settings } from "../src/settings.ts";
 
+test("给运行中的模型增加上限只约束该模型；取消排队和取消限额不会漏槽位", async () => {
+  const settings = new Settings(new Store(":memory:"));
+  const cfg = { template: "pi", max: 4, providers: { a: 3 } };
+  settings.patch({ runtimes: { pi: cfg } });
+  const cli = new CliRunner(settings, { tmpDir: "/tmp", hubUrl: () => "", cwdFor: () => null });
+  const sig = new AbortController().signal;
+  const release = await cli.acquire("pi", 1, sig, "a/x");
+  settings.patch({ runtimes: { pi: { ...cfg, modelLimits: { "a/x": 1 } } } });
+  assert.equal(cli.busy("pi", "a/x"), true);
+  const ac = new AbortController();
+  const waits: (string | null)[] = [];
+  const blocked = cli.acquire("pi", 1, ac.signal, "a/x", (reason) => waits.push(reason));
+  assert.deepEqual(waits, ["模型 a/x"]);
+  assert.equal(cli.queued("pi", "a/x"), 1);
+  (await cli.acquire("pi", 1, sig, "a/y"))();
+  ac.abort(); await assert.rejects(blocked);
+  assert.deepEqual(waits, ["模型 a/x", null]);
+  const next = cli.acquire("pi", 1, sig, "a/x");
+  settings.patch({ runtimes: { pi: cfg } }); cli.pump();
+  (await next)(); release();
+  assert.equal(cli.stats().pi.running, 0);
+});
+
 test("按厂商限并发：Kimi 满了不堵 GLM，释放后排队的 Kimi 任务拿到槽位", async () => {
   const settings = new Settings(new Store(":memory:"));
   settings.patch({ runtimes: { pi: { template: "pi", max: 4, providers: { "kimi-coding": 1 } } } });

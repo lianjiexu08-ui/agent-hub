@@ -100,12 +100,10 @@ function runtimesSection(customService) {
       : info?.installed ? h("span", { style: "font-size:12.5px" }, h("span", { class: "ok-text" }, `✓ 已安装 ${info.version ?? ""}`), loginTag)
         : h("span", { class: "err-text", style: "font-size:12.5px" }, "未安装");
     const tpl = cfg ? h("textarea", { class: "prompt-area", style: "min-height:54px", onchange: (e) => { cfg.template = e.target.value; settings.patch({}); toast("命令模板已保存", "ok"); } }, cfg.template) : null;
-    const max = cfg ? (() => { const el = h("input", { type: "number", min: 1, max: 20, style: "width:70px", onchange: (e) => { cfg.max = Math.max(1, Number(e.target.value) || 1); settings.patch({}); } }); el.value = cfg.max; return el; })() : null;
     const used = studio.agents().filter((a) => (a.runtime ?? "builtin") === r.id).map((a) => a.name);
     const C = S.concurrency ?? {};
     const live = r.id === "builtin" ? C.model : C.cli?.[r.id];
     const liveTag = live && (live.running || live.waiting) ? h("span", { class: "tag", title: "当前运行中 / 排队中" }, `运行 ${live.running} · 排队 ${live.waiting}`) : null;
-    const modelMax = r.id === "builtin" ? (() => { const el = h("input", { type: "number", min: 1, max: 64, style: "width:70px", "aria-label": "模型并发", onchange: (e) => { settings.get().concurrency = { ...(settings.get().concurrency ?? {}), model: Math.max(1, Number(e.target.value) || 1) }; settings.patch({}).then(() => toast("模型并发已更新，立即生效", "ok")); } }); el.value = settings.get().concurrency?.model ?? 8; return el; })() : null;
     const detected = r.id === "builtin" ? null : rtModels.cache[r.id]?.models?.length;
     return h("details", { class: "case", open: null },
       h("summary", {}, h("span", { class: "ai-mark", style: "width:22px;height:22px;font-size:11px" }, r.short[0]), h("span", { class: "ctitle" }, r.name), status,
@@ -120,7 +118,6 @@ function runtimesSection(customService) {
           info?.home?.exists ? "直接用这台机器上已有的登录状态，Hub 不需要再存 Key；提示词与技能会按该 CLI 的方式注入" : "在这台机器上运行并登录该 CLI 后，这里会显示配置目录与默认模型"),
         field("认证", h("span", { style: "font-size:12.5px" }, r.auth)),
         tpl ? field("启动命令模板", tpl, `在项目仓库的独立工作目录中执行。占位符：{prompt} {system} {model} {mcp_config}（Hub 的调度工具通过 MCP 提供）${r.verified ? "" : "；该模板未在当前服务器上验证"}`) : null,
-        max ? field("并发上限", h("div", { class: "row" }, max, h("span", { class: "muted", style: "font-size:12.5px" }, "同时运行的进程数（所有使用它的智能体共享，同一个智能体也可以同时跑多个任务）；超出的任务按优先级排队，调大后立即生效"))) : null,
         r.id !== "builtin" ? field("可用模型", (() => {
           const data = rtModels.cache[r.id];
           if (!data) {
@@ -160,8 +157,7 @@ function runtimesSection(customService) {
                 catch (err) { e.target.disabled = false; fail(err); }
               } }, `全部改用 ${target.name}`));
           })()),
-          "也可以在「智能体与工具」里逐个修改") : null,
-        modelMax ? field("模型并发", h("div", { class: "row" }, modelMax, h("span", { class: "muted", style: "font-size:12.5px" }, "同时在途的模型请求数，所有内置智能体共享；超出时按优先级排队，修改后立即生效")), "受 Anthropic 账号的速率限制约束，调太大会遇到 429") : null));
+          "也可以在「智能体与工具」里逐个修改") : null));
   };
   return section("模型接入", "模型有两个来源：本机已安装并登录的 CLI 底座，或自定义模型服务。有可用的底座就直接用它的模型，没有底座再接自定义服务。检测的是 Hub 所在的机器（部署后即服务器）。",
     h("div", { class: "callout" }, h("span", { class: "busy-dot on" }), h("b", {}, "执行节点"), h("span", {}, d ? `本节点 ${d.host}（${d.platform}）` : "本节点"),
@@ -207,15 +203,7 @@ function runtimesSection(customService) {
         h("span", { class: ready.length ? "ok-text" : "err-text", style: "font-size:12.5px" },
           ready.length ? `当前可用的模型来源：${ready.join("、")}` : "当前没有可用的模型来源：先在本机登录一个底座，或在下面配置自定义模型服务"));
     })(),
-    // 同时进行中的工作项上限：每张单都会拉起开发服务与测试，开太多会把机器拖垮；超出的排队，有单结束就自动开始
-    h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:2px 0 14px" },
-      h("b", { style: "font-size:13px" }, "同时进行中的工作项"),
-      (() => { const el = h("input", { type: "number", min: 1, max: 50, style: "width:70px", "aria-label": "同时进行中的工作项", onchange: (e) => {
-        const n = Math.max(1, Math.min(50, Number(e.target.value) || 1));
-        settings.get().concurrency = { ...(settings.get().concurrency ?? {}), issues: n };
-        settings.patch({}).then(() => toast(`同时进行中的工作项上限改为 ${n}`, "ok")).catch(fail);
-      } }); el.value = settings.get().concurrency?.issues ?? 10; return el; })(),
-      h("span", { class: "muted", style: "font-size:12.5px" }, "数的是有智能体运行在跑的工作项；超出的排队，有单结束就自动开始")),
+    h("a", { class: "link", href: "#view=settings&tab=capacity" }, "配置工作项、底座和供应商并发 →"),
     h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin:2px 0 6px" },
       h("b", { style: "font-size:13px" }, "运行底座"),
       h("span", { class: "muted", style: "font-size:12.5px" }, "已安装的直接可用；智能体选用哪个底座，就用哪个底座的模型")),
@@ -289,18 +277,6 @@ function fallbackBlock() {
     F.chain = chain.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => { const [runtime, ...m] = l.split(/\s+/); return { runtime, model: m.join(" ") }; });
     settings.patch(); toast("兜底顺序已保存", "ok");
   };
-  const caps = Object.entries(S.runtimes ?? {}).flatMap(([rt, c]) => Object.entries(c.providers ?? {}).map(([p, n]) => `${rt} ${p} ${n}`));
-  const capEl = h("textarea", { rows: 2, style: "max-width:420px;font-family:var(--mono, monospace);font-size:12.5px", placeholder: "每行：底座 厂商 并发数，如\npi kimi-coding 2" });
-  capEl.value = caps.join("\n");
-  capEl.onchange = () => {
-    for (const c of Object.values(S.runtimes ?? {})) delete c.providers;
-    for (const l of capEl.value.split("\n").map((x) => x.trim()).filter(Boolean)) {
-      const [rt, p, n] = l.split(/\s+/);
-      if (!rt || !p || !(Number(n) > 0)) return toast(`格式不对：${l}`, "err");
-      const c = rtCfg(rt); (c.providers ??= {})[p] = Number(n);
-    }
-    settings.patch(); toast("厂商并发上限已保存", "ok");
-  };
   const downRaw = S_STATE_DOWN() ?? [];
   return h("div", { style: "margin:16px 0 6px" },
     h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px" },
@@ -309,7 +285,6 @@ function fallbackBlock() {
     h("div", { class: "checks" }, checkboxP(F.on, (on) => { F.on = on; settings.patch(); }, "开启兜底", "关闭后模型用不了就直接失败，等额度恢复后再续跑")),
     field("兜底顺序", chain, "从上到下依次尝试，跳过智能体自己正在用的那个和本机没有的模型。用不了的模型会被记下，所有智能体兜底时都会避开：额度用完按恢复时间；网络 / 服务端故障先避开 3 分钟，一小时内反复出现则避开 1 小时；未配置、未登录、模型不存在、Key 无效避开 24 小时"),
     field("排队溢出", h("div", { class: "row" }, (() => { const el = h("input", { type: "number", min: 0, max: 50, style: "width:70px", onchange: (e) => { F.overflow = Math.max(0, Number(e.target.value) || 0); settings.patch(); } }); el.value = F.overflow ?? 2; return el; })(), h("span", { class: "muted", style: "font-size:12.5px" }, "个任务在排队时，新任务改用有空位的兜底模型（0 = 不溢出，一直排队等自己的模型）")), "并发很小的订阅（如 Kimi）排起长队时，别让任务干等"),
-    field("按厂商限并发", capEl, "同一底座下不同厂商的并发上限可以单独设（模型名「/」前的部分）。例如 Kimi 订阅只允许少量并发请求"),
     downRaw.length ? field("正在避开的模型", h("table", { class: "map-table" },
       h("tr", {}, h("th", {}, "底座 · 模型"), h("th", {}, "原因"), h("th", {}, "避开到"), h("th", {}, "")),
       downRaw.map((d) => { const [rt, m] = d.key.split("|"); return h("tr", { title: d.reason ?? "" },

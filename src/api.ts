@@ -13,18 +13,44 @@ import type { Automation } from "./automation.ts";
 import type { Assistant } from "./assistant.ts";
 import { AgentSchema, BUILTIN_TOOL_META, McpServerSchema, ToolSchema } from "./types.ts";
 import { detectRuntimes, knownRuntimeModels } from "./runtimes.ts";
+import { hostResources } from "./host-resources.ts";
+import { agentLanes, hostHealth, runPurpose } from "./host-health.ts";
+import { findHogs } from "./reaper.ts";
 import { PRESETS } from "./providers.ts";
 
 import type { Uploads } from "./uploads.ts";
 import { listDirs } from "./fsbrowse.ts";
 export interface Services {
   uploads?: Uploads;
+  dataDir?: string;
   store: Store; runtime: Runtime; settings: Settings; notifier: Notifier; work: Work; qa: QA; automation: Automation; assistant: Assistant; simulate: boolean; /** 热重载：重新读配置并重新检测运行底座 */ reload?: () => Promise<unknown>; /** 进程级重启：拉起新进程后退出；idle = 等运行中的工作项结束再重启 */ restart?: (mode?: "now" | "idle") => unknown; cancelRestart?: () => unknown; restartState?: () => unknown }
 
 /** 掩码占位：保存时遇到它表示"沿用原值" */
 const MASK = "••••";
 
 export function buildApi(s: Services) {
+  /** 服务器状态页：各并发通道的占用、智能体拉起的大进程（≥ 300 MB，附所属工作项） */
+  const agentLoad = () => {
+    const S = s.settings.get();
+    const rows = s.store.db.prepare("SELECT id, agent, runtime, model, issue_id, source, substr(input, 1, 600) AS input, created_at FROM tasks WHERE status = 'running' AND parent_id IS NULL").all() as { id: string; agent: string; runtime: string | null; model: string | null; issue_id: number | null; source: string; input: string; created_at: string }[];
+    const runs = rows.map((r) => {
+      // 没挂工作项的（评审、负责人决定、验收）从输入里认出它为哪张单
+      const ref = r.issue_id ?? /\b([A-Z][A-Z0-9]*-\d+)\b/.exec(r.input)?.[1] ?? null;
+      let issue: string | null = null, title: string | null = null;
+      if (ref != null) try { const d = s.work.detail(ref); issue = d.key; title = d.title; } catch { /* 不是工作项编号 */ }
+      return { id: r.id, agent: r.agent, runtime: r.runtime, model: r.model, issue_id: r.issue_id, what: runPurpose(r.source, r.input), issue, title, since: r.created_at };
+    });
+    const used = [...s.store.listAgents().map((a) => ({ runtime: a.runtime ?? "builtin", model: a.cliModel })), ...S.fallback.chain, S.smallTickets, S.escalation].filter((u) => !!u && (u as { on?: boolean }).on !== false);
+    const keyOf = (id: number | null) => { if (id == null) return null; try { return s.work.detail(id).key; } catch { return null; } };
+    const procs = findHogs((tid) => { const t = s.store.getTask(tid); return !!t && !["completed", "failed", "cancelled"].includes(t.status); }, 300)
+      .sort((a, b) => b.rssMb - a.rssMb).slice(0, 12)
+      .map((x) => { const t = s.store.getTask(x.taskId); const root = t && t.rootId !== t.id ? s.store.getTask(t.rootId) : t; return { pid: x.pid, rssMb: x.rssMb, cmd: x.cmd.slice(0, 160), agent: t?.agent ?? null, issue: keyOf(root?.issueId ?? null) }; });
+    // 想开工、在排队的单（等名额 / 等内存），以及等槽位的运行
+    const queued = s.work.list().filter((i) => i.status === "todo" && (i.hold?.kind === "slot" || i.hold?.kind === "memory")).map((i) => ({ issue: i.key, title: i.title, why: i.hold!.kind === "slot" ? "等工作项名额" : "等内存" }));
+    const pending = (s.store.db.prepare("SELECT agent, source, substr(input, 1, 400) AS input FROM tasks WHERE status = 'pending' AND parent_id IS NULL").all() as { agent: string; source: string; input: string }[])
+      .map((r) => ({ agent: r.agent, what: runPurpose(r.source, r.input), issue: /\b([A-Z][A-Z0-9]*-\d+)\b/.exec(r.input)?.[1] ?? null }));
+    return { lanes: agentLanes(S.runtimes, runs, used), procs, queued, pending, issueLimit: S.concurrency.issues, activeIssues: (s.work as unknown as { activeIssues: () => unknown[] }).activeIssues().length };
+  };
   const { store, settings, notifier, work, qa, automation, assistant } = s;
   // 工作项相关的部分一次读完：固定快照，几百张单的视图不重复解析评论（见 WorkCore.reading）
   const state = async () => ({ ...work.reading(() => ({
@@ -33,7 +59,7 @@ export function buildApi(s: Services) {
     issues: work.list(),
     agents: store.listAgents(),
     skills: settings.skills(),
-    settings: settings.get(),
+    settings: { ...settings.get(), multicaOrigin: settings.multicaConnection()?.origin ?? null },
     qa: qa.state(),
     auto: automation.snapshot(),
     notifications: notifier.list(),
@@ -48,10 +74,14 @@ export function buildApi(s: Services) {
     /** 等你处理（交接记录里在等人的）与最近 7 天时间花在等谁上 */
     waiting: work.waiting(),
     goals: work.goals(),
+    pendingPlans: work.pendingPlans(),
+    /** 待规划扫描的进度（看板列头、首页项目行显示；明细走 work.backlogScan） */
+    backlogScans: work.backlogScanProgress(),
     waitStats: work.waitStats(),
     health: work.health(),
     butler: assistant.conversation(),
     butlerProgress: assistant.progress,
+    breakdownProgress: assistant.breakdownProgress(),
     tools: store.listTools(),
     // MCP 的 env / headers 里常有令牌：只回传键名，值一律掩码
     mcpServers: store.listMcpServers().map((m) => ({
@@ -65,7 +95,7 @@ export function buildApi(s: Services) {
     builtinTools: BUILTIN_TOOL_META,
     providerPresets: PRESETS,
     restartPending: s.restartState?.() ?? null,
-    concurrency: { ...s.runtime.concurrency(), cli: (s.runtime.cli as { stats?: () => unknown } | null)?.stats?.() ?? {} },
+    concurrency: { ...s.runtime.concurrency(), supportsModelLimits: true, cli: (s.runtime.cli as { stats?: () => unknown } | null)?.stats?.() ?? {} },
     /** 暂时用不了、兜底时会避开的底座 + 模型 */
     modelsDown: s.runtime.downList(),
   });
@@ -94,6 +124,7 @@ export function buildApi(s: Services) {
     "work.setGoalState": (id, state) => work.setGoalState(String(id), state),
     "work.comment": (ref, body) => work.comment(ref, body),
     "work.run": (ref) => work.run(ref),
+    "work.unblock": (ref, note) => work.unblock(ref, note),
     "work.stop": (ref) => work.stop(ref),
     "work.remove": (ref) => work.remove(ref),
     "work.mergePR": (ref, force) => work.mergePR(ref, !!force),
@@ -110,6 +141,12 @@ export function buildApi(s: Services) {
     "work.sync": (id) => work.sync(id),
     "work.connectLinear": (id, teamId) => work.connectLinear(id, teamId),
     "work.disconnectLinear": (id) => work.disconnectLinear(id),
+    "work.multicaWorkspaces": () => work.multicaClient.directory(),
+    "work.multicaProjects": (workspace) => {
+      if (!workspace) throw new Error("请选择 Multica 工作区");
+      return work.multicaClient.directory(workspace);
+    },
+    "work.syncMultica": (id) => work.syncMultica(id),
     "work.syncLinear": (id) => work.syncLinear(id),
     "work.linearMembers": (id) => work.linearMembers(id),
     "work.linearMe": () => work.linearMe(),
@@ -164,6 +201,8 @@ export function buildApi(s: Services) {
     "settings.connectGithub": (token) => settings.connectGithub(token),
     "settings.refreshGithubRepos": () => settings.refreshGithubRepos(),
     "settings.disconnectGithub": () => settings.disconnectGithub(),
+    "settings.connectMultica": (url, token) => settings.connectMultica(url, token),
+    "settings.disconnectMultica": () => settings.disconnectMultica(),
     "settings.connectLinear": (token) => settings.connectLinear(token),
     "settings.refreshLinearTeams": () => settings.refreshLinearTeams(),
     "settings.disconnectLinear": () => settings.disconnectLinear(),
@@ -171,6 +210,7 @@ export function buildApi(s: Services) {
     "settings.removeSecret": (name) => settings.removeSecret(name),
     "settings.testChannel": async (id) => { const c = settings.get().notify.channels.find((x) => x.id === id); if (!c?.url) throw new Error("先填写地址"); await notifier.send(c, "【Agent Hub】测试消息：通知渠道配置成功"); },
     "runtimes.detect": () => detectRuntimes(true),
+    "system.hostHealth": () => ({ ...hostHealth(settings.get().memoryPolicy), ...agentLoad(), resources: hostResources(s.dataDir ?? "./data"), memoryWaiting: s.runtime.memoryWaiting.size, counts: Object.fromEntries((store.db.prepare("SELECT status, COUNT(*) AS n FROM tasks WHERE status IN ('running','pending') GROUP BY status").all() as {status:string;n:number}[]).map((r) => [r.status,r.n])) }),
     "system.reload": () => s.reload?.(),
     "system.restart": (mode) => s.restart?.(mode === "idle" ? "idle" : "now"),
     "system.cancelRestart": () => s.cancelRestart?.(),
@@ -217,6 +257,8 @@ export function buildApi(s: Services) {
     "assistant.append": (m) => assistant.append(m),
     "assistant.breakdown": (project, goal) => assistant.breakdownGoal(String(project ?? ""), String(goal ?? "")),
     "assistant.updateCard": (i, p) => assistant.updateCard(i, p),
+    "work.editPlan": (id, patch) => work.editPlan(id, patch),
+    "work.confirmPlan": (id, patch) => work.confirmPlan(id, patch),
     "assistant.clear": () => assistant.clear(),
     "assistant.warm": () => assistant.warm(),
     "assistant.builder": (input) => assistant.builder(input),

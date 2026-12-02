@@ -73,6 +73,18 @@ const tick = () => new Promise((r) => setTimeout(r, 5));
 /** 把当前交接记录的期限改到过去（模拟时间流逝） */
 const expire = (s: ReturnType<typeof setup>, id: number) => s.store["db"].prepare(`UPDATE handoffs SET due = ? WHERE issue_id = ? AND ended_at IS NULL`).run(new Date(Date.now() - 1000).toISOString(), id);
 
+test("人工阻塞进入首页并停止自动恢复；解除须记录结果且不绕过全局暂停", async () => {
+  const s = setup(); const v = await s.work.create({ projectId: s.p.id, title: "受限运维", status: "backlog" });
+  const i = s.work.find(v.key); Object.assign(i, { status: "in_progress", phase: "do", assignee: "developer" }); s.store.docPut("issues", i.id, i);
+  const t = s.runtime.submit("developer", "x", { source: "issue", issueId: i.id });
+  await s.work["reportPhase"](t, { phase: "do", result: "blocked", note: "备份目录只读，请挂载授权卷" }, new AbortController().signal);
+  assert.equal(s.work.attention()[0].kind, "human-block"); assert.equal(s.store.handoffOpen(i.id)?.to, "human");
+  assert.equal(s.work.resumeAfterRestart(), 0); assert.equal(await s.work.startRun(s.work.find(v.key), "巡检"), null);
+  await s.runtime.waitFor(t.id); await assert.rejects(s.work.unblock(v.key, " "), /处理结果/);
+  s.work["settings"].patch({ paused: true }); await s.work.unblock(v.key, "授权卷已挂载");
+  assert.equal(s.work.find(v.key).humanBlock, null); assert.ok(!s.work.attention().some(a => a.kind === "human-block"));
+});
+
 test("记录：状态变化时自动写一条交接记录，界面能读到当前在等谁", async () => {
   const s = setup();
   const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });
@@ -145,7 +157,7 @@ test("等人超时：交给负责人代为决定；不再给「等人」选项�
   assert.match(asked[0], /停住了：被安全护栏拦下/);
   assert.match(asked[0], /「合并」、「退回」/);
   assert.doesNotMatch(asked[0], /「等人」/);
-  assert.match(asked[0], /没有人会接手/);
+  assert.match(asked[0], /仅当已有证据表明需要授权或必须由人执行的外部操作/);
   const log = s.work.detail(v.key).activity.map((a: { body: string }) => a.body).join("\n");
   assert.match(log, /交给 project-lead 决定/);
   assert.match(log, /代为决定：退回（负责人没给出可执行的决定，按默认处理）/);
@@ -221,6 +233,17 @@ test("排队等名额不算卡住：名额一空自动开始，不走恢复、�
   assert.equal(w.code, "slot");
   assert.equal(w.to, "timer");
   assert.equal(w.rescue ?? null, null);
+});
+
+test("在途评审只在超期时请已配置的负责人跟进一次，不打断评审或重复派工", async () => {
+  const s = setup(); const v = await s.work.create({projectId: s.p.id, title: "慢评审", status: "backlog"});
+  const i = s.work.find(v.key); Object.assign(i, {status:"in_review",assignee:"developer",lifecycleDone:true}); s.store.docPut("issues",i.id,i);
+  s.work["hubOps"].set(i.id,["senior-review"]);
+  const called:string[] = []; s.runtime.callAgent = (async (agent:string) => { called.push(agent); return {status:"completed",result:"等待已有评审返回"}; }) as never;
+  await s.work.watch(); assert.equal(called.length,0); expire(s,i.id);
+  await s.work.watch(false); assert.equal(called.length,0); await s.work.watch(); await s.work.watch();
+  assert.deepEqual(called,["project-lead"]); assert.equal(s.store.handoffOpen(i.id)?.code,"hub-senior-review");
+  assert.equal(s.work.attention().length,0);
 });
 
 test("3 轮用完：负责人可以「再给一轮」（最多追加 2 轮），不再只能选会立刻失败的重试", async () => {

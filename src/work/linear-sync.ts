@@ -5,7 +5,7 @@
 import { byPriority } from "../priority.ts";
 import { WorkProjects } from "./projects.ts";
 import { pickDevRole } from "../roles.ts";
-import { pickState, type LinearState } from "../linear.ts";
+import { pickState, type LinearIssue, type LinearState } from "../linear.ts";
 import { type Issue, type LinearAutoRun, ME, PRIORITY_LABEL, type Project, STATUS_LABEL, defaultLinear, flowOf, normalizeAutoRun, now, remoteStatusOf, sinceFor, WorkError } from "./core.ts";
 
 export abstract class WorkLinear extends WorkProjects {
@@ -165,7 +165,11 @@ export abstract class WorkLinear extends WorkProjects {
       this.addComment(i.id, "system", "system", `↗ 补建了 Linear ${ln}（创建时没推成）`);
       pushed++;
     }
-    const mine = this.issues().filter((i) => i.projectId === id);
+    // Include hidden mirrors so a restored or reassigned issue keeps its local history.
+    const mine = this.snapshot().issues.filter((i) => i.projectId === id);
+    const matchesScope = (r: LinearIssue) => cfg.importScope === "assignee"
+      ? (cfg.importAssignees ?? []).some((a) => a.id === r.assignee?.id)
+      : cfg.importScope !== "label" || r.labels.includes(cfg.importLabel);
     const touched = new Set<number>();
     if (this.canImportLinear(p)) {
       const incremental = !!opts.incremental && !!cfg.lastSyncAt;
@@ -186,11 +190,21 @@ export abstract class WorkLinear extends WorkProjects {
         const sameWho = (a: { id: string; name: string } | null | undefined, b: { id: string; name: string } | null) =>
           (a?.id ?? null) === (b?.id ?? null) && (a?.name ?? null) === (b?.name ?? null);
         const whoChanged = !sameWho(i.linear.creator, remoteCreator) || !sameWho(i.linear.assignee, remoteAssignee);
-        if (!stateChanged && !prioChanged && !whoChanged) continue;
+        // 「不在导入范围」只对从 Linear 导入的单成立：Hub 自己建、推到 Linear 的单（负责人分诊、拆单）在 Linear 上没有指派人，
+        // 按「只导入指派给我的」判会被误藏（12-02 OPS-529 进行中被藏、运行被拒）
+        const imported = i.createdBy === "Linear 导入";
+        const hidden = r.trashed ? "deleted" : r.archivedAt ? "archived" : imported && !matchesScope(r) ? "out_of_scope" : undefined;
+        const visibilityChanged = i.linear.hidden !== hidden;
+        if (!stateChanged && !prioChanged && !whoChanged && !visibilityChanged) continue;
         const notes: string[] = [];
         if (prioChanged && r.priority !== i.priority) { notes.push(`优先级 ${PRIORITY_LABEL[i.priority]} → ${PRIORITY_LABEL[r.priority ?? 0]}`); i.priority = r.priority ?? 0; }
         const closed = r.state?.type === "completed" || r.state?.type === "canceled";
-        i.linear = { ...i.linear, stateId: r.state?.id, priority: r.priority ?? 0, state: closed ? "closed" : "open", localStatus: i.status, syncedAt: now(), creator: remoteCreator, assignee: remoteAssignee };
+        i.linear = { ...i.linear, hidden, stateId: r.state?.id, priority: r.priority ?? 0, state: closed ? "closed" : "open", localStatus: i.status, syncedAt: now(), creator: remoteCreator, assignee: remoteAssignee };
+        if (hidden) {
+          if (visibilityChanged || whoChanged || prioChanged) { this.save(i); pulled++; }
+          touched.add(i.id);
+          continue;
+        }
         let to = stateChanged ? remoteStatus : null;
         // 提测打回：Hub 交付过（有智能体、走完了生命周期）的单在待审核，Linear 上被改回 Todo / In Progress
         // → 按提测反馈退回给原智能体修，而不是只改个状态
@@ -212,10 +226,9 @@ export abstract class WorkLinear extends WorkProjects {
         pulled++;
       }
       for (const r of remote) {
-        if (r.state?.type === "completed" || r.state?.type === "canceled") continue;
+        if (r.trashed || r.archivedAt || r.state?.type === "completed" || r.state?.type === "canceled") continue;
         if (mine.some((i) => i.linear?.id === r.id)) continue;
-        if (cfg.importScope === "label" && !r.labels.includes(cfg.importLabel)) { skipped++; continue; }
-        if (cfg.importScope === "assignee" && !(cfg.importAssignees ?? []).some((a) => a.id === r.assignee?.id)) { skipped++; continue; }
+        if (!matchesScope(r)) { skipped++; continue; }
         // 导入时必须按远端状态映射本地状态：否则本地默认「待规划」，
         // 紧接着的回推会把 Linear 上原本 Todo / In Progress 的 issue 覆盖成 Backlog。
         const mapped = remoteStatusOf(r.state) ?? "backlog";
@@ -278,7 +291,7 @@ export abstract class WorkLinear extends WorkProjects {
   protected async pushLinearState(i: Issue): Promise<string | null> {
     const p = this.proj(i.projectId);
     const cfg = p?.linear;
-    if (!cfg || !i.linear || !this.canPushLinear(p)) return null;
+    if (!cfg || !i.linear || i.linear.hidden || !this.canPushLinear(p)) return null;
     const states = await this.linearStatesFor(cfg.teamId);
     // 流转规则里指定了「开始做 / 做完」时用的状态，就用它；否则按工作项状态自动对应
     const fl = flowOf(p!);

@@ -5,6 +5,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { createHash } from "node:crypto";
 import type { Store } from "./db.ts";
+import { DEFAULT_MEMORY, validateMemory, type MemoryPolicy } from "./host-health.ts";
 import { DEFAULT_NOTIFY, type NotifyConfig } from "./notify.ts";
 import { GitHub } from "./github.ts";
 import { Linear } from "./linear.ts";
@@ -67,8 +68,9 @@ export interface GlobalSettings {
   defaultModel: string;
   assistantModel: string;
   defaultEffort: string;
+  memoryPolicy: MemoryPolicy;
   /** max：这个底座同时运行的进程数；providers：按模型厂商（模型名「/」前的部分，如 kimi-coding）单独限制并发 */
-  runtimes: Record<string, { template: string; max: number; providers?: Record<string, number> }>;
+  runtimes: Record<string, { template: string; max: number; providers?: Record<string, number>; modelLimits?: Record<string, number> }>;
   /** 内置运行底座同时在途的模型请求数 */
   concurrency: { model: number; /** 同时进行中的工作项上限：每张单都会拉起开发服务与测试，开太多会把机器拖垮 */ issues: number };
   /**
@@ -99,6 +101,7 @@ export interface Skill { id: string; name: string; description: string; instruct
 export interface Knowledge { id: number; projectId: string; kind: string; text: string; source: string; at: string; on: boolean; /** 由哪些工作项的经历归纳出来（证据） */ evidence?: string[]; /** 被多少次经历印证 */ hits?: number; updatedAt?: string }
 
 const defaults = (): GlobalSettings => ({
+  memoryPolicy: { ...DEFAULT_MEMORY },
   providers: [{ id: "anthropic", type: "anthropic", name: "Anthropic（官方）", baseUrl: "https://api.anthropic.com", method: "none", keyHint: null, verifiedAt: null }],
   models: MODELS.map((m) => ({ id: m.id, label: m.label, modelId: m.id, providerId: "anthropic", enabled: true, builtin: true, desc: m.desc, price: m.price, tag: m.tag })),
   defaultModel: "claude-opus-5-5",
@@ -167,8 +170,9 @@ export class Settings {
   }
   private put(s: GlobalSettings) { this.store.docPut("settings", "global", { id: "global", ...s }); }
   /** 允许前端修改的部分（不含密钥） */
-  patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "cliPrices" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback" | "escalation" | "smallTickets" | "paused">>) {
+  patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "cliPrices" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback" | "escalation" | "smallTickets" | "paused" | "memoryPolicy">>) {
     const s = this.get();
+    if (p.memoryPolicy !== undefined) s.memoryPolicy = validateMemory(p.memoryPolicy);
     for (const k of ["defaultModel", "defaultEffort", "models", "assistantModel", "paused"] as const) if (p[k] !== undefined) (s as any)[k] = p[k];
     for (const k of ["runtimes", "budget", "guard", "notify", "qa", "concurrency", "fallback", "escalation", "smallTickets", "cliPrices"] as const) if (p[k]) (s as any)[k] = { ...(s as any)[k], ...p[k] };
     this.put(s);
@@ -179,6 +183,19 @@ export class Settings {
     if (v) s[k] = v; else delete s[k];
     this.store.docPut("secrets", "global", s);
   }
+  multicaConnection = (): import("./multica.ts").MulticaConnection | null => {
+    const stored = this.secrets().multicaConnection;
+    return stored ? JSON.parse(stored) : null;
+  };
+  async connectMultica(input: string, token: string) {
+    const { Multica, multicaOrigin } = await import("./multica.ts");
+    if (!token?.trim()) throw new Error("请填写 Multica Token");
+    const connection = { origin: multicaOrigin(input), token: token.trim() };
+    const spaces = await new Multica(() => connection).directory();
+    this.setSecret("multicaConnection", JSON.stringify(connection));
+    return spaces.length;
+  }
+  disconnectMultica() { this.setSecret("multicaConnection", null); }
   githubToken = (): string | null => this.secrets().githubToken ?? process.env.GITHUB_TOKEN ?? null;
   linearToken = (): string | null => this.secrets().linearToken ?? process.env.LINEAR_API_KEY ?? null;
   providerKey(providerId: string): string | null {

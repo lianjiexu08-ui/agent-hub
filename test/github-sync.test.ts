@@ -10,11 +10,10 @@ import { Settings } from "../src/settings.ts";
 import { Notifier } from "../src/notify.ts";
 import { GitHub } from "../src/github.ts";
 import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
-import { tmpWs } from "./helpers.ts";
+import { OfflineWorkspace as Workspace, tmpWs } from "./helpers.ts";
 
 type GhI = { number: number; title: string; body: string; state: "open" | "closed"; state_reason: string | null; labels: { name: string }[]; updated_at: string };
 const sinceSeen: string[] = [];

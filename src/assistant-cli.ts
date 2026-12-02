@@ -23,6 +23,7 @@ export interface VirtualSession { tools: VirtualTool[]; invoke(name: string, inp
 export const virtualSessions = new Map<string, VirtualSession>();
 
 export interface CliChatConfig {
+  checkLaunch?: () => void;
   /** claude 可执行文件路径；null 表示本机没有 */
   bin: () => Promise<string | null>;
   hubUrl: () => string;
@@ -194,6 +195,7 @@ export class CliChat {
   async live(o: { system: string; tools: VirtualTool[]; idleMs?: number; onExit?: () => void }): Promise<LiveSession> {
     const bin = await this.cfg.bin();
     if (!bin) throw new Error("本机没有安装 Claude Code");
+    this.cfg.checkLaunch?.();
     return new LiveSession(bin, this.cfg, { ...o, spawner: this.procSpawner });
   }
 
@@ -204,6 +206,7 @@ export class CliChat {
   async run(o: { system: string; prompt: string; tools?: VirtualTool[]; invoke?: (name: string, input: unknown) => Promise<string>; timeoutMs?: number }): Promise<{ text: string; cost?: number }> {
     const bin = await this.cfg.bin();
     if (!bin) throw new Error("本机没有安装 Claude Code");
+    this.cfg.checkLaunch?.();
     const id = `butler-${randomUUID()}`;
     const dir = join(resolve(this.cfg.tmpDir), id);
     mkdirSync(dir, { recursive: true });

@@ -5,7 +5,7 @@ function renderProjectPage() {
   const p = curProject();
   if (!p) return fill($("#projectPage"), h("div", { class: "empty" }, "还没有项目"), h("div", { style: "text-align:center" }, h("button", { class: "primary", onclick: openNewProject }, "新建项目")));
   if (pg.pid !== p.id) pg.newRepo = null;
-  if (pg.pid !== p.id || !pg.draft) { pg.pid = p.id; pg.draft = { name: p.name, key: p.key, description: p.description, sync: { ...p.sync }, delivery: { baseBranch: "", mode: "pr", localPath: "", afterMerge: "", ...(p.delivery ?? {}) } }; pg.orig = JSON.stringify(pg.draft); }
+  if (pg.pid !== p.id || !pg.draft) { pg.pid = p.id; pg.draft = { name: p.name, key: p.key, description: p.description, multica: p.multica ? { ...p.multica } : undefined, sync: { ...p.sync }, delivery: { baseBranch: "", mode: "pr", localPath: "", afterMerge: "", ...(p.delivery ?? {}) } }; pg.orig = JSON.stringify(pg.draft); }
   const d = pg.draft;
   const dirty = () => JSON.stringify(d) !== pg.orig;
   const bar = h("div", { class: "savebar" + (dirty() ? "" : " clean"), id: "pgSave" }, h("span", { class: "hint" }, "有未保存的修改"),
@@ -123,11 +123,12 @@ function renderProjectPage() {
           "被拦下的合并、反复失败等停在你这里的事，超时后负责人看过再决定合并、退回、重试或再给一轮。需求上的疑问由智能体在会话里调用 ask_lead 当场问负责人。涉及受保护路径、测试或 CI 没过的，永远等你"),
         mainWarn);
     })()),
-    section("工作项来源", "工作项只能有一个权威来源，二选一：从 Linear 导入，或从 GitHub 的 issue 导入。两者互斥——同一件活在两边各有一份，改哪边算数就说不清了。绑定 GitHub 仓库只影响代码与 PR，不改变这里的选择。", (() => {
+    section("工作项来源", "每个项目只从一个来源导入工作项：Linear、Multica 或 GitHub。绑定 GitHub 仓库只影响代码与 PR，不改变这里的选择。", (() => {
         const cur = d.sync.source ?? (p.linear ? "linear" : p.repo ? "github" : "manual");
         const opts = [
           ["linear", p.linear ? `Linear 团队 · ${p.linear.teamName}` : "Linear 团队（还没绑定）"],
           ["github", p.repo ? `GitHub 仓库 · ${p.repo.fullName} 的 issue` : "GitHub 仓库（还没绑定）"],
+          ["multica", "Multica 项目"],
           ["manual", "只手动创建，不导入"],
         ];
         const el = select(opts, cur, (v) => {
@@ -136,6 +137,8 @@ function renderProjectPage() {
           // 换来源只影响往后的导入；已经导入的工作项不会自动删，提示一下免得以为是 bug
           const imported = issuesApi.projects().find((x) => x.id === p.id)?.counts?.total ?? 0;
           d.sync.source = v;
+          if (v === "multica") d.multica ??= { project: "", workspace: "", writeBack: false };
+          else if (!p.multica) delete d.multica;
           if (v === "github") d.sync.mode = d.sync.mode === "off" ? "two_way" : d.sync.mode;
           if (v === "linear" && d.linear) d.linear.mode = d.linear.mode === "off" ? "two_way" : d.linear.mode;
           touchP(); renderProjectPage();
@@ -147,7 +150,8 @@ function renderProjectPage() {
             if (src === "manual") return toast("当前来源是「仅手动创建」，没有可导入的", "err");
             e.target.disabled = true; e.target.textContent = "导入中…";
             try {
-              toast(await (src === "github" ? issuesApi.sync(p.id) : issuesApi.syncLinear(p.id)), "ok");
+              if (dirty()) return toast("请先保存项目设置，再导入", "err");
+              toast(await (src === "multica" ? act("work.syncMultica", p.id) : src === "github" ? issuesApi.sync(p.id) : issuesApi.syncLinear(p.id)), "ok");
               renderProjectPage(); renderBoard();
             } catch (err) { fail(err); }
             finally { e.target.disabled = false; e.target.textContent = "立即导入"; }
@@ -159,7 +163,7 @@ function renderProjectPage() {
         const src = d.sync.source ?? (p.linear ? "linear" : p.repo ? "github" : "manual");
         if (src === "github") return null;
         return h("div", { class: "callout" },
-          h("div", {}, h("b", {}, "当前来源是「" + (src === "linear" ? "Linear 团队" : "仅手动创建") + "」，不会从 GitHub 导入 issue。"),
+          h("div", {}, h("b", {}, "当前来源是「" + (src === "linear" ? "Linear 团队" : src === "multica" ? "Multica 项目" : "仅手动创建") + "」，不会从 GitHub 导入 issue。"),
             h("div", { class: "muted", style: "font-size:12.5px;margin-top:4px" }, "但下面的推送设置仍然有效：本地新建或改动的、已关联 GitHub 的工作项，照样会把状态写回 GitHub；智能体也在这里改代码、提 PR。要让 issue 也来自 GitHub，把上面的来源改过来（Linear 那边会停止导入）。")));
       })(),
       field("同步方向", select(SYNC_MODES, d.sync.mode, (v) => { d.sync.mode = v; touchP(); renderProjectPage(); }, { style: "max-width:320px", disabled: p.repo ? null : "" }),
@@ -178,6 +182,7 @@ function renderProjectPage() {
         h("tr", {}, h("td", {}, "待审核"), h("td", {}, h("code", {}, "open"), " + ", h("code", {}, S.github?.reviewLabel || "in-review"), " 标签")),
         h("tr", {}, h("td", {}, "完成"), h("td", {}, "closed（completed）")),
         h("tr", {}, h("td", {}, "已取消"), h("td", {}, "closed（not planned）"))), "GitHub 只有 open / closed，所以「待审核」用标签表示：进入待审核时打上、离开时摘掉。GitHub 上关闭或重新打开 issue 时，工作项状态也会对应变化")),
+    d.sync.source === "multica" && d.multica ? section("Multica", "优先使用平台设置中的 Multica HTTP 连接，未配置时使用服务账号的 CLI。读取目录不会导入任务；选择后保存，再点立即导入。", multicaDirectory(d.multica, touchP), checkboxP(d.multica.writeBack, (on) => { d.multica.writeBack = on; touchP(); }, "允许写回已关联工作项的状态", "默认只读。双方都修改时优先远端；blocked 和自定义状态跳过并记录，不自动指派。")) : null,
     linearSection(p),
     leadSection(p),
     section("同步记录", p.lastSyncAt ? `上次同步：${new Date(p.lastSyncAt).toLocaleString()}` : "还没有同步过",
@@ -227,6 +232,30 @@ function linearAutoField(p, cfg, save) {
   return field("自动执行", h("div", {}, ...parts),
     "命中范围的 issue 会按内容选研发角色并开始执行，bug 自动分诊也遵守这个范围。改派给范围外的人或拖出所选状态：还没开跑的取消自动指派，正在跑的不打断。你在 Hub 里手动指派、手动运行不受限制");
 }
+const multicaDirectories = new WeakMap();
+function multicaDirectory(binding, touch) {
+  let state = multicaDirectories.get(binding);
+  if (!state) { state = { spaces: [], projects: [], serial: 0, message: "先读取工作区，或手动填写 UUID。" }; multicaDirectories.set(binding, state); }
+  const rerender = () => { if (pg.draft?.multica === binding && viewActive("project")) renderProjectPage(); };
+  const list = async (type) => {
+    const serial = ++state.serial;
+    state.loading = true; state.message = "正在读取…"; rerender();
+    try {
+      const rows = await (type === "spaces" ? rpc("work.multicaWorkspaces") : rpc("work.multicaProjects", binding.workspace));
+      if (serial !== state.serial) return;
+      state[type] = rows;
+      if (type === "spaces" && rows.length === 1 && !binding.workspace) { changeSpace(rows[0].id); await list("projects"); return; }
+      state.message = rows.length ? `读取到 ${rows.length} 个${type === "spaces" ? "工作区" : "项目"}` : `没有可见的${type === "spaces" ? "工作区" : "项目"}，请检查服务账号权限。`;
+    } catch (e) { if (serial === state.serial) state.message = `读取失败：${e.message}`; }
+    finally { if (serial === state.serial) { state.loading = false; rerender(); } }
+  };
+  const options = (rows, value, prompt) => [["", prompt], ...(value && !rows.some((x) => x.id === value) ? [[value, `当前选择：${value}`]] : []), ...rows.map((x) => [x.id, x.name])];
+  const changeSpace = (v) => { ++state.serial; state.loading = false; if (binding.workspace !== v) { binding.project = ""; binding.writeBack = false; state.projects = []; } binding.workspace = v; touch(); };
+  const manual = (key) => h("input", { value: binding[key], "aria-label": `Multica ${key} UUID`, onchange: (e) => { const v = e.target.value.trim(); if (key === "workspace") changeSpace(v); else { binding.project = v; binding.writeBack = false; touch(); } rerender(); } });
+  return h("div", { class: "fields" }, field("工作区", h("div", { class: "row" }, select(options(state.spaces, binding.workspace, "请选择工作区"), binding.workspace, (v) => { changeSpace(v); if (v) list("projects"); else rerender(); }, { "aria-label": "Multica 工作区" }), h("button", { disabled: state.loading, onclick: () => list("spaces") }, "读取工作区"))),
+    field("空间下的项目", h("div", { class: "row" }, select(options(state.projects, binding.project, "请选择项目"), binding.project, (v) => { binding.project = v; binding.writeBack = false; touch(); rerender(); }, { "aria-label": "Multica 项目", disabled: !binding.workspace }), h("button", { disabled: state.loading || !binding.workspace, onclick: () => list("projects") }, "刷新项目"))),
+    h("small", { role: "status" }, state.message), h("details", {}, h("summary", {}, "手动填写 UUID"), field("工作区 UUID", manual("workspace")), field("项目 UUID", manual("project"))));
+}
 function linearSection(p) {
   const L = settings.get().linear ?? { connected: false };
   if (!L.connected) return section("Linear", "项目绑定一个 Linear 团队后，工作项与 Linear issue 双向同步。",
@@ -259,7 +288,7 @@ function linearSection(p) {
       const src = p.sync.source ?? (p.linear ? "linear" : p.repo ? "github" : "manual");
       if (src === "linear") return null;
       return h("div", { class: "callout" },
-        h("div", {}, h("b", {}, "当前来源是「" + (src === "github" ? "GitHub 仓库" : "仅手动创建") + "」，不会从 Linear 导入 issue。"),
+        h("div", {}, h("b", {}, "当前来源是「" + (src === "github" ? "GitHub 仓库" : src === "multica" ? "Multica 项目" : "仅手动创建") + "」，不会从 Linear 导入 issue。"),
           h("div", { class: "muted", style: "font-size:12.5px;margin-top:4px" }, "但下面的推送设置仍然有效：本地新建或改动的、已关联 Linear 的工作项，会把状态写回 Linear。要让 issue 来自 Linear，把上面的来源改过来。")));
     })(),
     field("同步方向", select(LINEAR_MODES, cfg.mode, (v) => save({ mode: v }), { style: "max-width:320px" })),

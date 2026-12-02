@@ -42,7 +42,7 @@ const ACTIONS = [["create", "创建工作项"], ["regression", "回归验收（�
 const CRON_PRESETS = [["*/5 * * * *", "每 5 分钟"], ["0 * * * *", "每小时"], ["0 9 * * *", "每天 09:00"], ["0 18 * * 1-5".replace("1-5", "1,2,3,4,5"), "工作日 18:00"], ["0 10 * * 1", "每周一 10:00"]];
 function renderAutomation() {
   if (holdWhileEditing("#automationPage", renderAutomation)) return;
-  if (!viewActive("automation")) return;
+  if (!viewActive("settings") || sg.tab !== "automation" || !$("#automationPage")) return;
   const A = auto.get();
   const health = issuesApi.health();
   const stuck = health.filter((x) => auto.stuck(x.key));
@@ -130,4 +130,4 @@ function logView(A) {
     h("span", { class: "tag" }, K[l.kind] ?? l.kind), h("span", { class: "b", title: l.text }, l.text), h("span", { class: "time" }, ago(l.at))))
     : h("div", { class: "empty" }, "还没有记录"));
 }
-auto.onChange(() => { if (viewActive("automation")) debounce("automation", renderAutomation, 150); });
+auto.onChange(() => { if (viewActive("settings") && sg.tab === "automation") debounce("automation", renderAutomation, 150); });

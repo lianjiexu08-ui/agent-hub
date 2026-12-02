@@ -32,6 +32,14 @@ export function tmpWs(prefix = "hub-test-ws-"): string {
   return d;
 }
 
+/** REST 假服务不会接管 git：绑定仓库后 ONBOARD 仍会后台 clone。
+ * 默认测试工作区禁止回落到 GitHub；要测 git 的用例可显式指定本地 remoteUrl。 */
+export class OfflineWorkspace extends Workspace {
+  override remoteUrl = (_p: Parameters<NonNullable<Workspace["remoteUrl"]>>[0]): string => {
+    throw new Error("测试没有配置本地 Git 远端");
+  };
+}
+
 /** 智能体：只给名字（description 跟名字一样），或给一份完整配置 */
 export type AgentSpec = string | (Partial<Agent> & { name: string });
 
@@ -79,16 +87,6 @@ export interface SetupResult {
   qa: QA | null;
 }
 
-const qas: QA[] = [];
-let hooked = false;
-/** 建出来的验收队列在本文件的测试跑完后统一 stop（不 stop 会让进程退不出） */
-function autoStop(q: QA) {
-  qas.push(q);
-  if (hooked) return;
-  hooked = true;
-  after(() => { for (const x of qas) x.stop(); });
-}
-
 /** 搭一套服务端。只传需要跟默认值不一样的那几项 */
 export function setupWork(opts: SetupOpts = {}): SetupResult {
   const store = new Store(":memory:", opts.issuePrefix);
@@ -106,7 +104,7 @@ export function setupWork(opts: SetupOpts = {}): SetupResult {
   const notify = new Notifier(store, () => settings.get().notify);
   const github = opts.github ?? new GitHub(() => opts.githubToken ?? null, opts.githubBase);
   const linear = opts.linear ?? new Linear(() => opts.linearToken ?? null, opts.linearEndpoint);
-  const workspace = opts.workspace ?? new Workspace(opts.wsRoot ?? tmpWs(), () => null);
+  const workspace = opts.workspace ?? new OfflineWorkspace(opts.wsRoot ?? tmpWs(), () => null);
   const work = new Work(store, runtime, { notify, settings, github, linear, workspace, simulate: opts.simulate ?? false });
   let qa: QA | null = null;
   if (opts.qa) {
@@ -114,7 +112,8 @@ export function setupWork(opts: SetupOpts = {}): SetupResult {
     qa = new QA(store, runtime, settings, (id) => work.proj(id), true, { stepMs: o.stepMs ?? 2 });
     qa.forceFail = o.forceFail ?? false;
     work.qa = qa;
-    autoStop(qa);
+    // after 属于当前测试作用域，每个队列都要注册自己的清理。
+    after(qa.stop.bind(qa));
   }
   return { store, settings, runtime, notify, github, linear, workspace, work, qa };
 }

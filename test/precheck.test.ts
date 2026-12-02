@@ -7,17 +7,8 @@ import { mkdtempSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { Store } from "../src/db.ts";
-import { Runtime } from "../src/runtime.ts";
-import { Settings } from "../src/settings.ts";
-import { Notifier } from "../src/notify.ts";
-import { GitHub } from "../src/github.ts";
-import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
-import { Work } from "../src/work.ts";
 import { QA } from "../src/qa.ts";
-import { simulatedLLM } from "../src/simulate.ts";
-import { AgentSchema } from "../src/types.ts";
+import { setupWork } from "./helpers.ts";
 
 const qas: QA[] = [];
 after(() => qas.forEach((q) => q.stop()));
@@ -25,11 +16,7 @@ const DESC = "批量导入。\n\n验收标准：\n- 支持四列\n- 格式错误
 
 function setup(opt: { simulate?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "hub-precheck-"));
-  const store = new Store(":memory:");
-  for (const name of ["developer", "tester"]) store.upsertAgent(AgentSchema.parse({ name, description: name }));
-  const settings = new Settings(store);
-  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5, 15], reviewFailRate: 0 }), { maxConcurrency: 8, maxDepth: 3, maxHops: 3 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(root, () => null), simulate: opt.simulate ?? false });
+  const { store, settings, runtime, work } = setupWork({ agents: ["developer", "tester"], wsRoot: root, simulate: opt.simulate ?? false });
   const p = work.saveProject({ name: "演示", key: "PC" });
   const pp = work.proj(p.id)!;
   pp.repo = { fullName: "x/y", defaultBranch: "main" };

@@ -6,10 +6,10 @@ import { readFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { inspectDir, type Onboard, type OnboardItem } from "../onboard.ts";
 import { sandboxAvailable, sandboxShell, writablePaths } from "../sandbox.ts";
-import { WorkGoals } from "./goals.ts";
+import { WorkPlans } from "./plans.ts";
 
 import { baseOf, deliveryOf, now, WorkError } from "./core.ts";
-export abstract class WorkOnboard extends WorkGoals {
+export abstract class WorkOnboard extends WorkPlans {
   // ======================= 新项目自动接入：检查仓库，给出配置初稿 =======================
   onboardOf(projectId: string) { return this.store.docGet<Onboard>("onboard", projectId) ?? null; }
   protected putOnboard(o: Onboard) { this.store.docPut("onboard", o.projectId, o); this.emit("project"); }

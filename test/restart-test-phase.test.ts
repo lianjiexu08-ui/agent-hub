@@ -31,7 +31,9 @@ test("重启时正在验收：退回执行阶段，续跑提示要求重新 repo
     { phase: "test", cycle: 1, result: "active", startedAt: t0, endedAt: null, note: "" },
   ] });
   store.docPut("issues", i.id, i);
-  assert.equal(work.resumeAfterRestart(), 1, "重启后接着推");
+  await work.watch(false);
+  const open = store.handoffOpen(i.id)!; store.handoffPatch(open.id, { handled: 1 }); // 前一进程已认领，延迟回调还没运行就退出
+  assert.equal(work.resumeAfterRestart(), 1, "旧进程认领过但没执行的孤儿也必须接上");
   await new Promise((r) => setTimeout(r, 3200));
   const cur = work.find(v.key);
   assert.equal(cur.phase, "do");

@@ -4,7 +4,7 @@ const butler = { get msgs() { return S.butler; } };
 let butlerSaveT = null;
 function saveButler() {
   clearTimeout(butlerSaveT);
-  butlerSaveT = setTimeout(() => S.butler.forEach((m, i) => { if (m.card) rpc("assistant.updateCard", i, m.card).catch(() => {}); }), 300);
+  butlerSaveT = setTimeout(() => S.butler.forEach((m, i) => { if (m.card?.type === "action") rpc("assistant.updateCard", m.at ?? i, m.card).catch(() => {}); }), 300);
 }
 let butlerBusy = false;
 const BUTLER_SUGGESTS = ["汇总一下各项目进展", "官网要加一个博客模块，支持 Markdown 和标签", "把 WEB-3 优先级调成紧急", "开启官网改版的持续迭代"];
@@ -27,7 +27,7 @@ async function butlerReply(text) {
   // 1. 确认上一份计划
   if (lastPlan && !lastPlan.card.created && /^(确认|可以|好的?|没问题|创建|就这样|ok)/i.test(text.trim())) {
     const keys = await createPlan(lastPlan.card);
-    return { text: `已创建 ${keys.join("、")}。${lastPlan.card.startNow ? "有负责人的已进入待办并开始执行，" : "都放在「待规划」，"}可以在任务中心看执行进度。` };
+    return { text: `已创建 ${keys.join("、")}。${lastPlan.card.startNow ? "有负责人的已进入待办并开始执行，" : "都放在「待规划」，"}可以在目标页跟踪交付。` };
   }
 
   // 2. 进展汇总
@@ -80,6 +80,7 @@ async function butlerReply(text) {
   if (lastPlan && !lastPlan.card.created && !/另外|新需求|再加一个|另一个需求|还有一个需求/.test(text)) {
     lastPlan.card.items.forEach((x) => (x.description += `\n补充：${text}`));
     lastPlan.card.note = (lastPlan.card.note ? lastPlan.card.note + "；" : "") + text;
+    await rpc("work.editPlan", lastPlan.card.planId, lastPlan.card);
     return { text: "已把这条补充写进上面计划里每个工作项的描述。还有要调整的吗？确认的话说「确认」或点卡片上的创建按钮。" };
   }
 
@@ -112,36 +113,26 @@ async function butlerReply(text) {
   return { text: "可以多说一点吗？比如要做什么、属于哪个项目、希望什么时候完成。\n也可以让我：汇总各项目进展、调整某个工作项（如「把 WEB-3 优先级调成紧急」）、开启或关闭某个项目的持续迭代。" };
 }
 
-/** 按依赖分批（计划内序号从 1 开始）：同一批的单会同时开始 */
-function planLayersOf(items) {
-  const depth = [];
-  items.forEach((x, k) => { depth[k] = Math.max(0, ...(x.dependsOn ?? []).filter((d) => d >= 1 && d <= k).map((d) => depth[d - 1] + 1)); });
-  const out = [];
-  depth.forEach((d, k) => (out[d] ??= []).push(k + 1));
-  return out.filter(Boolean);
+const confirmingPlans = new Set();
+const planEdits = new Map();
+function savePlanEdit(m) {
+  clearTimeout(planEdits.get(m.at));
+  planEdits.set(m.at, setTimeout(() => {
+    planEdits.delete(m.at);
+    rpc("work.editPlan", m.card.planId, m.card).catch(fail);
+  }, 250));
 }
-async function createPlan(card) {
-  const keys = [];
-  // 一次计划建一个目标：首页和目标页按它汇总进度、花费、用时
-  const on = card.items.filter((x) => x.on && x.title.trim());
-  const goal = on.length ? await rpc("work.createGoal", {
-    projectId: card.projectId, text: card.breakdown?.goal ?? "",
-    title: card.breakdown ? "" : on.length > 1 ? `${on[0].title} 等 ${on.length} 项` : on[0].title,
-    planLayers: card.layers?.length ? card.layers : planLayersOf(card.items), planCost: card.breakdown?.cost ?? 0,
-  }) : null;
-  // 计划内序号（从 1 开始）→ 已创建的工作项编号；没勾选的项不创建，依赖它的项也就不再依赖它
-  const byIndex = new Map();
-  for (const [n, x] of card.items.entries()) {
-    if (!x.on || !x.title.trim()) continue;
-    const dependsOn = (x.dependsOn ?? []).map((d) => byIndex.get(d)).filter(Boolean);
-    const i = await issuesApi.create({ projectId: card.projectId, title: x.title.trim(), description: x.description, priority: Number(x.priority), assignee: x.assignee || null, labels: x.labels, dependsOn, ...(x.scope ? { scope: x.scope } : {}), ...(x.checks?.length ? { checks: x.checks } : {}), ...(x.size ? { size: x.size } : {}), ...(goal ? { goal: { id: goal.id, index: n + 1 } } : {}), status: card.startNow ? undefined : "backlog", github: !!issuesApi.project(card.projectId)?.repo && issuesApi.project(card.projectId).sync.pushNew, linear: linearPushable(issuesApi.project(card.projectId)) && issuesApi.project(card.projectId).linear.pushNew });
-    keys.push(i.key);
-    byIndex.set(n + 1, i.key);
-  }
-  card.created = keys;
-  if (goal) card.goalId = goal.id;
-  saveButler();
-  return keys;
+async function createPlan(card, at) {
+  at ??= butler.msgs.find((x) => x.card === card)?.at;
+  if (confirmingPlans.has(at)) throw new Error("计划正在创建");
+  confirmingPlans.add(at);
+  clearTimeout(planEdits.get(at));
+  planEdits.delete(at);
+  try {
+    const receipt = await rpc("work.confirmPlan", card.planId, card);
+    Object.assign(card, receipt);
+    return receipt.created;
+  } finally { confirmingPlans.delete(at); }
 }
 /** 执行一张卡片，不负责提示与重绘，供单张和批量共用 */
 async function execCard(card) {
@@ -199,22 +190,24 @@ function planItemDetail(x, id) {
 function planCard(m) {
   const c = m.card;
   if (c.created) return h("div", { class: "pcard done" }, h("div", { class: "pc-head" }, "✓ 已创建 ", c.created.map((k, n) => [n ? "、" : "", h("a", { class: "link", href: "#issue=" + k }, k)])));
-  const projSel = select(issuesApi.projects().map((p) => [p.id, `${p.key} · ${p.name}`]), c.projectId, (v) => { c.projectId = v; saveButler(); }, { style: "width:auto" });
-  const start = h("input", { type: "checkbox", onchange: (e) => { c.startNow = e.target.checked; saveButler(); } });
+  if (confirmingPlans.has(m.at)) return h("div", { class: "pcard", role: "status" }, "正在创建工作项…");
+  const projSel = select(issuesApi.projects().map((p) => [p.id, `${p.key} · ${p.name}`]), c.projectId, (v) => { c.projectId = v; savePlanEdit(m); }, { style: "width:auto" });
+  const start = h("input", { type: "checkbox", onchange: (e) => { c.startNow = e.target.checked; savePlanEdit(m); } });
   start.checked = c.startNow;
   const rowOf = (x) => {
-    const on = h("input", { type: "checkbox", onchange: (e) => { x.on = e.target.checked; saveButler(); } });
+    const on = h("input", { type: "checkbox", onchange: (e) => { x.on = e.target.checked; savePlanEdit(m); } });
     on.checked = x.on;
-    const t = h("input", { class: "pc-title", oninput: (e) => { x.title = e.target.value; saveButler(); } });
+    const t = h("input", { class: "pc-title", oninput: (e) => { x.title = e.target.value; savePlanEdit(m); } });
     t.value = x.title;
     const n = c.items.indexOf(x) + 1;
     return h("div", { class: "pc-item" + (x.warnings?.length ? " warn" : "") },
       h("div", { class: "pc-row" }, on, h("span", { class: "muted", style: "font-size:12px;min-width:22px" }, `#${n}`), t),
       h("div", { class: "pc-meta" },
+        x.createdKey ? h("span", { class: "tag" }, `已创建 ${x.createdKey}`) : null,
         x.size ? h("span", { class: "tag", title: "预计改动行数（不含测试和生成文件）" }, `约 ${x.size} 行`) : null,
         x.dependsOn?.length ? h("span", { class: "tag", title: "依赖这些项完成后才开始" }, `依赖 ${x.dependsOn.map((d) => "#" + d).join(" ")}`) : null,
-        select(assigneeOptions(), x.assignee ?? "", (v) => { x.assignee = v; saveButler(); }, { style: "width:auto" }),
-        select(prioOptions(), x.priority, (v) => { x.priority = Number(v); saveButler(); }, { style: "width:auto" })),
+        select(assigneeOptions(), x.assignee ?? "", (v) => { x.assignee = v; savePlanEdit(m); }, { style: "width:auto" }),
+        select(prioOptions(), x.priority, (v) => { x.priority = Number(v); savePlanEdit(m); }, { style: "width:auto" })),
       x.checks?.length || x.scope ? planItemDetail(x, `${m.at ?? ""}#${n}`) : null,
       x.warnings?.length ? h("div", { class: "pc-warn" }, x.warnings.map((w) => h("div", {}, "⚠ " + w))) : null);
   };
@@ -232,11 +225,12 @@ function planCard(m) {
     c.note ? h("div", { class: "muted", style: "font-size:12.5px" }, `已补充：${c.note}`) : null,
     h("div", { class: "pc-foot" }, h("label", { class: "chk" }, start, c.items.some((x) => x.dependsOn?.length) ? "创建后立即开始（有依赖的项等依赖完成后自动开始）" : "创建后立即开始执行"), h("span", { style: "margin-left:auto" }),
       h("button", { class: "primary", onclick: async () => {
-        const keys = await createPlan(c);
-        await rpc("assistant.append", { role: "ai", text: `已创建 ${keys.join("、")}。` });
-        await refreshState();
-        renderHome();
-        toast(`已创建 ${keys.length} 个工作项`, "ok");
+        try {
+          const keys = await createPlan(c, m.at);
+          await refreshState();
+          if (viewActive("goals")) openGoal(c.goalId); else renderHome();
+          toast(`已创建 ${keys.length} 个工作项`, "ok");
+        } catch (e) { fail(e); await refreshState(); }
       } }, `创建 ${c.items.filter((x) => x.on).length} 个工作项`)));
 }
 function actionCard(m) {
@@ -472,8 +466,9 @@ async function renderHome() {
     : rpc("settings.patch", { paused: on }).then(() => { S.settings.paused = on; toast(on ? "已暂停流转" : "已继续，卡住的单会按交接记录接着推", "ok"); renderHome(); }).catch(fail));
   fill($("#homeSide"),
     paused ? h("div", { class: "pause-banner" }, h("b", {}, "⏸ 已暂停流转"), h("span", { class: "muted" }, "不开始新运行，也不自动推进"), h("button", { class: "primary", onclick: () => setPaused(false) }, "继续")) : null,
+    h("h2", {}, "交付概览"),
     h("div", { class: "home-strip" },
-      h("span", { onclick: () => showView("center"), title: "看正在跑的单" }, h("b", {}, running), " 张在跑"), queued ? h("span", {}, h("b", {}, queued), " 张排队") : null, h("span", {}, "今日花费 ", h("b", {}, usd(spent))),
+      h("span", { onclick: () => showView("center"), title: "看正在跑的单" }, h("b", {}, running), " 张执行中 · 查看运行诊断"), queued ? h("span", {}, h("b", {}, queued), " 张排队") : null, h("span", {}, "今日花费 ", h("b", {}, usd(spent))),
       paused ? null : h("a", { class: "link", style: "margin-left:auto;font-size:12.5px", onclick: () => setPaused(true) }, "暂停流转")),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "要你处理", h("span", { class: "muted" }, inbox.length ? `${inbox.length} 件，等得最久的在前` : "")),
       h("div", { class: "panel-box" }, inbox.length ? [(homeInboxAll ? inbox : inbox.slice(0, 8)).map((x) => h("div", { class: "feed-row", onclick: () => { location.hash = "#issue=" + x.key; } },
@@ -486,7 +481,7 @@ async function renderHome() {
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "进行中的目标", h("span", { class: "muted" }, goals.length ? `${goals.length} 个` : ""),
         h("a", { class: "link", style: "margin-left:auto;font-weight:400;font-size:12.5px", onclick: () => { gv.id = null; showView("goals"); } }, "全部目标 →")),
       goals.length ? h("div", { class: "goal-list" }, goals.slice(0, 4).map(goalCard), goals.length > 4 ? h("a", { class: "link", style: "font-size:12.5px", onclick: () => { gv.id = null; showView("goals"); } }, `还有 ${goals.length - 4} 个，去目标页看`) : null)
-        : h("div", { class: "panel-box" }, h("div", { class: "empty", style: "padding:20px" }, doneGoals.length ? `没有进行中的目标（最近完成 ${doneGoals.length} 个）` : "和左边的管家说一个目标，或在目标页直接写，它会读代码拆成能并行的单"))),
+        : h("div", { class: "panel-box" }, h("div", { class: "empty", style: "padding:20px" }, doneGoals.length ? `没有进行中的目标（最近完成 ${doneGoals.length} 个）` : "去目标页写下想达成的结果，在那里确认计划、跟踪交付。"))),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "项目", h("span", { class: "muted" }, `${projects.length} 个`),
         h("a", { class: "link", style: "margin-left:auto;font-weight:400;font-size:12.5px", onclick: openNewProject }, "+ 新建")),
       h("div", { class: "panel-box" }, projects.map((p) => {
@@ -498,8 +493,11 @@ async function renderHome() {
           h("div", { class: "meta" },
             h("div", { class: "t" }, p.name, p.repo ? h("span", { class: "gh" }, ghIcon(), p.repo.fullName) : h("span", { class: "muted", style: "font-size:12px" }, "未绑定仓库")),
             (() => { const flow = its.filter((i) => centerStage(i)); const mine = its.filter(myReview).length; const qa = its.filter((i) => i.status === "in_review" && !workStage(i)).length - mine;
+              const sc = issuesApi.backlogScan(p.id);
               return [h("div", { class: "s" }, `流水线上 ${flow.filter((i) => !qaQueued(i)).length}${flow.some(qaQueued) ? ` · 排队验收 ${flow.filter(qaQueued).length}` : ""} · 等你验收 ${mine}${qa ? ` · 等提测 ${qa}` : ""}${prs ? ` · 待合并 PR ${prs}` : ""} · 未完成 ${p.counts.open}`),
-                flow.length ? h("div", { class: "phase-dots" }, CENTER_PHASES.map((ph) => { const n = flow.filter((i) => centerStage(i) === ph.id).length; return n ? h("span", { class: "tag" }, `${ph.label} ${n}`) : null; })) : null]; })()),
+                flow.length ? h("div", { class: "phase-dots" }, CENTER_PHASES.map((ph) => { const n = flow.filter((i) => centerStage(i) === ph.id).length; return n ? h("span", { class: "tag" }, `${ph.label} ${n}`) : null; })) : null,
+                // 待规划扫描在后台跑：首页也能看到判断到第几张
+                sc?.running ? h("div", { class: "s" }, h("span", { class: "live" }, `扫描待规划 ${sc.judged}/${sc.total}`)) : null]; })()),
           h("span", { class: "badge " + m[1], title: "项目负责人" }, `负责人 · ${m[0]}`));
       }))),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "项目负责人动态"),

@@ -36,10 +36,15 @@ test("Kimi 并发超限：自动改用 GLM 跑完；随后的任务直接走 GLM
   const a = await runtime.waitFor(runtime.submit("backend-dev", "A").id);
   assert.equal(a.status, "completed", a.error ?? "");
   assert.equal(a.result, "pi:zai/glm-5.4");
+  assert.ok(a.route?.host);
+  assert.equal(a.route.configured.model, "kimi-coding/k3.1-pro");
+  assert.deepEqual(a.route.steps.map((s) => s.model), ["kimi-coding/k3.1-pro", "zai/glm-5.4"]);
+  assert.match(a.route.steps[1].reason, /运行中兜底/);
   assert.deepEqual(notes, ["pi kimi-coding/k3.1-pro → pi zai/glm-5.4"]);
   assert.equal(calls[1].fresh, false, "同一个底座（pi）换模型可以续原来的会话");
   const b = await runtime.waitFor(runtime.submit("backend-dev", "B").id);
   assert.equal(b.result, "pi:zai/glm-5.4");
+  assert.match(b.route!.steps.at(-1)!.reason, /避让期/);
   assert.deepEqual(calls.filter((c) => c.input === "B").map((c) => c.model), ["zai/glm-5.4"], "Kimi 在冷却期内，不再先失败一次");
 });
 
@@ -113,6 +118,7 @@ test("自己的模型排队太长：溢出到有空位的兜底模型", async ()
   s.cli.overflow = () => 2;
   const a = await s.runtime.waitFor(s.runtime.submit("backend-dev", "A").id);
   assert.equal(a.result, "pi:zai/glm-5.4");
+  assert.match(a.route!.steps.at(-1)!.reason, /排队溢出/);
   s.cli.queued = () => 1;
   const b = await s.runtime.waitFor(s.runtime.submit("backend-dev", "B").id);
   assert.equal(b.result, "pi:kimi-coding/k3.1-pro", "排队不长时仍然用自己的模型");

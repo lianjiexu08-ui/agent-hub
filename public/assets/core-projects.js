@@ -30,7 +30,7 @@ const PROJECT_VIEWS = ["issues", "project", "testing"];
 const closeMenu = () => $("#projMenu").classList.remove("open");
 $("#projBtn").addEventListener("click", (e) => { e.stopPropagation(); renderProjectSwitch(); $("#projMenu").classList.toggle("open"); });
 document.addEventListener("click", (e) => { if (!$("#projSwitch").contains(e.target)) closeMenu(); });
-$("#settingsBtn").addEventListener("click", () => showView("settings"));
+
 
 /** 看板顶部的项目 / 同步信息条 */
 function renderProjBar() {
@@ -41,7 +41,8 @@ function renderProjBar() {
   const ghOn = !!p.repo && p.sync.mode !== "off";
   const lnOn = !!p.linear && p.linear.mode !== "off";
   const jobs = [];
-  if (src === "linear" && lnOn) jobs.push(["Linear", () => issuesApi.syncLinear(p.id)]);
+  if (src === "multica" && p.multica) jobs.push(["Multica", () => act("work.syncMultica", p.id)]);
+  else if (src === "linear" && lnOn) jobs.push(["Linear", () => issuesApi.syncLinear(p.id)]);
   else if (src === "github" && ghOn) jobs.push(["GitHub", () => issuesApi.sync(p.id)]);
   else if (src === "manual") {
     // 手动来源没有可导入的，但绑定了系统且开了推送的话，可以把本地改动推出去

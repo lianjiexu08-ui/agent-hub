@@ -118,11 +118,13 @@ export class Automation {
         // 按来源挑项目：只接了 Linear 的项目不该每 5 分钟尝试一次 GitHub 同步再被拒绝
         const gh = this.work.projectsRaw().filter((p) => this.work.githubSyncable(p));
         const ln = this.work.projectsRaw().filter((p) => this.work.linearSyncable(p));
+        const mc = this.work.projectsRaw().filter((p) => p.multica && p.sync.source === "multica");
         const errs: string[] = [];
+        for (const p of mc) await this.work.syncMultica(p.id).catch((e) => errs.push(`${p.name}（Multica）：${e.message}`));
         // 单个项目失败不影响其他项目；定时同步走增量
         for (const p of gh) await this.work.sync(p.id, { incremental: !manual }).catch((e) => errs.push(`${p.name}（GitHub）：${e.message}`));
         for (const p of ln) await this.work.syncLinear(p.id, { incremental: !manual }).catch((e) => errs.push(`${p.name}（Linear）：${e.message}`));
-        result = `已同步 ${gh.length} 个 GitHub 仓库、${ln.length} 个 Linear 团队${errs.length ? `；失败 ${errs.length} 个：${errs.join("；")}` : ""}`;
+        result = `已同步 ${gh.length} 个 GitHub 仓库、${ln.length} 个 Linear 团队${mc.length ? `、${mc.length} 个 Multica 项目` : ""}${errs.length ? `；失败 ${errs.length} 个：${errs.join("；")}` : ""}`;
         if (errs.length) ok = false;
       }
       if (j.action === "report") { this.assistant.postReport(); result = "已推送到首页"; }

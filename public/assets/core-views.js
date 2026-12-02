@@ -1,5 +1,5 @@
 // ======================= 通用：视图切换 =======================
-const VIEW_TITLES = { home: "首页", goals: "目标", issues: "工作项", center: "任务中心", testing: "验收", automation: "自动化", insights: "洞察", tasks: "调用记录", bus: "总线消息", config: "智能体与工具", project: "项目设置", settings: "设置" };
+const VIEW_TITLES = { home: "首页", host: "服务器状态", goals: "目标", issues: "工作项", center: "运行诊断", testing: "验收", automation: "自动化", insights: "洞察", tasks: "调用记录", bus: "总线消息", config: "智能体与工具", project: "项目设置", settings: "设置" };
 /** 把视图与子选择写进地址栏；刷新后 route() 据此恢复 */
 function setHash(view, params = {}) {
   const q = new URLSearchParams({ view });
@@ -15,27 +15,56 @@ function hashParamsOf(v) {
   return {};
 }
 
-function showView(v) {
-  const navV = v === "bus" ? "tasks" : v;
-  document.querySelectorAll("nav button").forEach((x) => {
+const SECTION_NAV = {
+  insights: { insights: "洞察", center: "运行诊断", testing: "验收", host: "服务器状态" },
+  settings: { settings: "平台设置", project: "项目设置", config: "智能体与工具" },
+};
+let diagnosticPane = "flow";
+function showView(v, pane = "flow") {
+  // 接受旧入口，但只挂载一份视图，保留原来的数据、编辑器和事件处理。
+  if (v === "tasks" || v === "bus") { pane = v; v = "center"; }
+  if (v === "automation") { sg.tab = "automation"; v = "settings"; }
+  const section = v;
+  const navV = Object.keys(SECTION_NAV).find((k) => Object.hasOwn(SECTION_NAV[k], section)) ?? v;
+  const local = $("#sectionNav");
+  const pages = SECTION_NAV[navV];
+  local.hidden = !pages;
+  if (pages && local.dataset.group !== navV) {
+    local.dataset.group = navV;
+    fill(local, Object.entries(pages).map(([key, label]) => h("a", { href: `#view=${key}`, "data-section": key }, label)));
+  }
+  for (const a of local.children) {
+    if (a.dataset.section === section) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  }
+  document.querySelectorAll(".sidebar nav button").forEach((x) => {
     const on = x.dataset.view === navV;
     x.classList.toggle("active", on);
-    if (on) x.setAttribute("aria-current", "page"); else x.removeAttribute("aria-current");
+    if (on) x.setAttribute("aria-current", v === navV ? "page" : "location"); else x.removeAttribute("aria-current");
   });
   document.querySelectorAll(".view").forEach((x) => x.classList.toggle("active", x.id === "view-" + v));
-  if ($("#navMoreList")?.querySelector(`button[data-view="${navV}"]`) && $("#navMoreList").hidden) setNavMore(true);
-  if (v === "tasks") { if (state.selRoot) history.replaceState(null, "", "#task=" + state.selRoot); }
+  if (v === "center") {
+    diagnosticPane = ["tasks", "bus"].includes(pane) ? pane : "flow";
+    $("#center").hidden = diagnosticPane !== "flow";
+    for (const key of ["tasks", "bus"]) $("#diag-" + key).hidden = diagnosticPane !== key;
+    for (const a of document.querySelectorAll(".diag-nav a")) {
+      if (a.dataset.pane === diagnosticPane) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+    }
+    setHash(v, { pane: diagnosticPane === "flow" ? null : diagnosticPane });
+  }
   else if (v === "goals" && gv.id) history.replaceState(null, "", "#goal=" + gv.id);
   else if (v !== "issues" || !ui.openKey) setHash(v, hashParamsOf(v));
+  if (v === "host") openHostHealth(); else stopHostHealth();
   if (v === "home") renderHome();
   if (v === "goals") renderGoals();
   if (v === "issues") renderBoard();
-  if (v === "center") renderCenter();
-  if (v === "bus") loadTopics();
+  if (v === "center") {
+    if (diagnosticPane === "flow") renderCenter();
+    else if (diagnosticPane === "bus") loadTopics();
+    else loadRoots();
+  }
   if (v === "config") loadConfig();
   if (v === "project") renderProjectPage();
   if (v === "settings") { renderSettings(); if (!rtState.data) loadRuntimes().then(() => viewActive("settings") && renderSettings()); }
-  if (v === "automation") renderAutomation();
   if (v === "insights") renderInsights();
   if (v === "testing") renderTesting();
   document.title = `${VIEW_TITLES[v] ?? ""}${VIEW_TITLES[v] ? " · " : ""}Agent Hub`;

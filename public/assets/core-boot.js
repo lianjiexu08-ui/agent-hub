@@ -50,7 +50,7 @@ async function route() {
       st.attachTo = null;
       loadDraft();
     }
-    tab(v);
+    tab(v, q.get("pane"));
     return;
   }
   tab("home");

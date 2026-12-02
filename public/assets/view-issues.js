@@ -75,8 +75,9 @@ const phaseCell = (c) => h("div", { class: "cell " + c.state, title: c.rec?.note
 
 // ---------- 运行中心 ----------
 const viewActive = (v) => $("#view-" + v)?.classList.contains("active");
+let diagnosticsOpen = false;
 async function renderCenter() {
-  if (!viewActive("center")) return;
+  if (!viewActive("center") || diagnosticPane !== "flow") return;
   const [all, feed, liveTasks] = await Promise.all([
     issuesApi.list(), issuesApi.activity(25),
     api("/tasks?status=running&limit=200").catch(() => []),
@@ -122,29 +123,43 @@ async function renderCenter() {
     h("div", { class: "meta" }, h("div", { class: "s" }, h("span", { class: "muted" }, `空闲 ${idle.length} 个：`), idle.join("、")))));
 
   fill($("#center"),
-    h("div", { class: "center-head" }, h("h2", {}, "任务中心"),
-      h("span", { class: "muted" }, "所有项目的工作项由同一批智能体执行 · 实时刷新"), demoFlag("")),
+    h("div", { class: "center-head" }, h("h2", {}, "运行诊断"),
+      h("span", { class: "muted" }, "运行诊断 · 查看卡住的工作项、排队原因和资源占用"), demoFlag("")),
     // 任务中心只看「流水线和资源」：要你处理的事在首页收件箱和看板「待你验收」列，验收结论在验收板块
     h("div", { class: "tiles" },
       tile("running", "流水线上", inFlight.filter((i) => !qaQueued(i)).length, `工作项槽位 ${busyIssues}/${C.issues ?? 10}${inFlight.some(qaQueued) ? ` · 排队验收 ${inFlight.filter(qaQueued).length}` : ""}${waitSlot.length ? ` · ${waitSlot.length} 个等名额` : ""}`),
       tile("running", "在跑的运行", activeRuns + liveTasks.filter((t) => !t.issueId).length, `工作项 ${activeRuns} · 临时派发 ${liveTasks.filter((t) => !t.issueId).length} · 模型并发上限 ${C.model ?? 8}`),
       tile(stuck.length || failed.length ? "bad" : "", "卡住 / 失败", `${stuck.length} / ${failed.length}`, `卡住：哨兵在处理；失败：运行失败退回待办${retrying.length ? ` · 返工中 ${retrying.length}` : ""}`),
-      tile("", "今日完成", doneToday, waitMe.length ? h("a", { class: "link", onclick: () => showView("issues") }, `另有 ${waitMe.length} 个等你验收 →`) : "")),
+      tile("", "今日完成", doneToday, waitMe.length ? h("a", { class: "link", onclick: () => showView("issues") }, `另有 ${waitMe.length} 个需你处理 →`) : "")),
     h("div", { class: "center-block" },
       h("div", { class: "bh" }, "流水线", h("span", { class: "muted" }, "一张单由一个智能体在一个会话里做完；检查没通过交回同一个会话修，独立评审要求修改也交回去。交付走完、轮到你确认时离开流水线。列头是这一段占用的资源")),
       phaseBoard(all, { busyIssues, cap: C.issues ?? 10, waitSlot: waitSlot.length })),
-    h("div", { class: "center-grid" },
+    h("details", { class: "center-block", ...(diagnosticsOpen ? { open: "" } : {}), ontoggle: (e) => { if (e.target.isConnected) diagnosticsOpen = e.target.open; } },
+      h("summary", { class: "bh" }, `运行资源与最近动态 · ${busy.length} 个智能体在忙`), h("div", { class: "center-grid" },
       h("div", { class: "center-block" }, h("div", { class: "bh" }, "智能体状态", h("span", { class: "muted" }, `${busy.length} 个在忙 · 共 ${names.length} 个`)), h("div", { class: "panel-box" }, agents)),
       h("div", { class: "center-block" }, h("div", { class: "bh" }, "最近动态"),
         h("div", { class: "panel-box" }, feed.length ? feed.map((c) => h("div", { class: "feed-row" + (/未通过|失败/.test(c.body) ? " fail" : ""), onclick: () => goIssue(c.key), title: c.body },
           h("span", { class: "ikey" }, c.key), h("span", { class: "b" }, c.kind === "agent" ? `${c.author} 交付：${c.body.split("\n")[0]}` : c.kind === "user" ? `${c.author}：${c.body}` : c.body),
-          h("span", { class: "time" }, ago(c.createdAt)))) : h("div", { class: "empty" }, "暂无动态")))));
+          h("span", { class: "time" }, ago(c.createdAt)))) : h("div", { class: "empty" }, "暂无动态"))))));
 }
 function renderIssuesView() { renderBoard(); renderCenter(); }
 setInterval(() => { if (viewActive("center")) renderCenter(); }, 15000);
 
 // ---------- 看板 ----------
+let boardPaint = 0, boardCountCache = null, boardCountRequest = null;
+async function boardRunningIds(issues) {
+  if (issues.every((i) => Number.isInteger(i.runningRuns))) return new Set(issues.filter((i) => i.runningRuns > 0).map((i) => i.id));
+  // 老服务不返回每张单的 runningRuns。最新一条可能已结束，但较早的运行仍然在跑。
+  if (boardCountCache && Date.now() - boardCountCache.at < 2000) return boardCountCache.ids;
+  if (!boardCountRequest) boardCountRequest = api("/tasks?status=running&limit=1000").then((tasks) => {
+    if (!Array.isArray(tasks) || tasks.length >= 1000) throw Error("运行列表不完整");
+    const ids = new Set(tasks.filter((t) => t.status === "running" && t.issueId != null).map((t) => t.issueId));
+    boardCountCache = { at: Date.now(), ids }; return ids;
+  }).finally(() => { boardCountRequest = null; });
+  return boardCountRequest;
+}
 async function renderBoard() {
+  const paint = ++boardPaint;
   renderProjBar();
   const cur = curProject();
   if (!cur) return fill($("#board"), h("div", { class: "empty-board" },
@@ -152,6 +167,12 @@ async function renderBoard() {
     h("div", { class: "muted", style: "font-size:13px;margin-bottom:14px" }, "项目是工作空间：工作项、看板、负责人和仓库绑定都在项目下面。先创建一个，再往里放任务。"),
     h("button", { class: "primary", onclick: () => openNewProject() }, "创建第一个项目")));
   const all = await issuesApi.list(cur.id);
+  const scan = issuesApi.backlogScan(cur.id);
+  // 分母是跨项目的并行工作项上限，分子也按全局工作项去重，不受看板筛选影响。
+  const cap = settings.get().concurrency.issues;
+  const runningIds = await boardRunningIds(S.issues).catch(() => null);
+  const running = runningIds?.size ?? null;
+  if (paint !== boardPaint) return;
   const q = ui.q.trim().toLowerCase();
   const visible = all.filter((i) =>
     (!q || `${i.key} ${i.title} ${i.description} ${i.labels.join(" ")}`.toLowerCase().includes(q)) &&
@@ -160,19 +181,28 @@ async function renderBoard() {
   // 按「谁在推进」分列：进行中 = 还在 Hub 手里（含测试、评审、合并进 dev、页面验收，卡片进度条看到哪一步）；
   // 待审核 = 人的事：等你在 Hub 里验收的排前面，其余等测试同学在 Linear 上提测。状态不变，Linear 同步不受影响
   const cols = IS.statuses.filter((s) => ui.showCanceled || s.id !== "canceled");
-  const inCol = (i, s) => (s.id === "in_progress" ? i.status === "in_progress" || (i.status === "in_review" && !!workStage(i)) : s.id === "in_review" ? i.status === "in_review" && !workStage(i) : i.status === s.id);
+  const isBlocked = (i) => !!i.humanBlock && !["done", "canceled"].includes(i.status);
+  cols.splice(cols.findIndex((s) => s.id === "in_progress") + 1, 0, { id: "flow-wait", label: "等待推进" });
+  cols.push({ id: "human-block", label: "阻塞" });
+  const displayCol = (i) => {
+    if (isBlocked(i)) return "human-block";
+    if (i.status === "in_progress" || (i.status === "in_review" && workStage(i))) return runningIds?.has(i.id) ? "in_progress" : "flow-wait";
+    return i.status;
+  };
+  const virtual = (s) => s.id === "human-block" || s.id === "flow-wait";
+  const inCol = (i, s) => displayCol(i) === s.id;
   fill($("#board"), ...cols.map((s) => {
     const items = visible.filter((i) => inCol(i, s)).sort((a, b) => Number(qaQueued(a)) - Number(qaQueued(b)) || Number(myReview(b)) - Number(myReview(a)) || order(a.priority) - order(b.priority) || b.updatedAt.localeCompare(a.updatedAt));
     const mine = s.id === "in_review" ? items.filter(myReview).length : 0;
     const col = h("div", { class: "bcol", "data-status": s.id },
-      h("div", { class: "bcol-head", title: s.id === "in_progress" ? "还在 Hub 手里：执行 → 检查 → 交付（独立评审、合并、页面验收）" : s.id === "in_review" ? "开发、检查、评审、合并都走完了，交给人：你在 Hub 里最终验收，或测试同学在 Linear 上提测" : "" },
-        sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, s.id === "in_progress" ? items.filter((i) => !qaQueued(i)).length : items.length),
-        s.id === "in_progress" && items.some(qaQueued) ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "已合并、排队等合并后页面验收（共用 8100，一个一个来），不算在进行中" }, `排队验收 ${items.filter(qaQueued).length}`) : null,
-        s.id === "in_review" && items.length ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "等你：在 Hub 里做最终验收；其余：等测试同学在 Linear 上提测（Done = 完成，打回 = 退回智能体）" }, `等你 ${mine}`) : null,
-        (() => { const n = items.reduce((k, i) => k + (i.activeRuns || 0), 0); return n ? h("span", { class: "live", style: "font-size:11.5px;font-weight:500", title: `这一列有 ${n} 个智能体正在运行（开发、评审、验收…）` }, `运行中 ${n}`) : null; })(),
-        s.id === "backlog" && items.length ? h("button", { class: "icon-btn", style: "width:auto;padding:0 6px;font-size:11.5px", title: "让项目负责人逐张判断待规划的单能不能开工", onclick: () => openBacklogScan() }, "扫描") : null,
-        h("button", { class: "icon-btn", title: `在「${s.label}」新建`, onclick: () => openCreate({ status: s.id }) }, "+")),
-      h("div", { class: "bcol-body" }, items.length ? items.map(issueCard) : h("div", { class: "bcol-empty" }, q || ui.assignee ? "没有匹配的工作项" : s.id === "in_review" ? "交付完、等你验收或等提测的会出现在这里" : "拖拽卡片到这里")));
+      h("div", { class: "bcol-head", title: s.id === "in_progress" ? "本项目有关联任务正在运行的工作项" : s.id === "in_review" ? "开发、检查、评审、合并都走完了，交给人：你在 Hub 里最终验收，或测试同学在 Linear 上提测" : "" },
+        virtual(s) ? h("span", { class: "muted" }, s.id === "human-block" ? "!" : "◷") : sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, items.length),
+        s.id === "in_progress" ? h("a", { class: "slot-chip", href: "#view=settings&tab=capacity", title: "全平台实际运行的工作项 / 并行工作项上限。排队不计入，同一张单只算一次。点击配置上限。" }, h("b", {}, running === null ? "运行数读取失败" : `运行中 ${running}/${cap > 0 ? cap : "不限"}`)) : (() => { const n = items.reduce((k, i) => k + (i.activeRuns || 0), 0); return n ? h("span", { class: "live", style: "font-size:11.5px;font-weight:500", title: `这一列有 ${n} 个智能体正在运行（开发、评审、验收…）` }, `运行中 ${n}`) : null; })(),
+        s.id === "flow-wait" && items.some(qaQueued) ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "已合并、排队等合并后页面验收（共用 8100，一个一个来），不算在进行中" }, `排队验收 ${items.filter(qaQueued).length}`) : null,
+        s.id === "in_review" && items.length ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "等你：在 Hub 里做最终验收；其余：等测试同学在 Linear 上提测（Done = 完成，打回 = 退回智能体）" }, `需你处理 ${mine}`) : null,
+        s.id === "backlog" ? scanHead(scan, items.length) : null,
+        virtual(s) ? null : h("button", { class: "icon-btn", title: `在「${s.label}」新建`, onclick: () => openCreate({ status: s.id }) }, "+")),
+      h("div", { class: "bcol-body" }, items.length ? items.map((i) => issueCard(i, s.id === "flow-wait" ? { lead: cur.lead?.mode === "off" ? null : cur.lead?.agent } : null)) : h("div", { class: "bcol-empty" }, q || ui.assignee ? "没有匹配的工作项" : s.id === "flow-wait" ? "没有等待推进的工作项" : s.id === "human-block" ? "没有需要人工介入的工作项" : s.id === "in_review" ? "交付完、等你验收或等提测的会出现在这里" : "拖拽卡片到这里")));
     col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("over"); });
     col.addEventListener("dragleave", (e) => { if (!col.contains(e.relatedTarget)) col.classList.remove("over"); });
     col.addEventListener("drop", (e) => {
@@ -181,7 +211,7 @@ async function renderBoard() {
       const k = e.dataTransfer.getData("text/plain");
       const it = all.find((x) => x.key === k);
       // 已经在这一列（如 Hub 还在合并的待审核项在「进行中」）就不改状态
-      if (it && it.status !== s.id && !inCol(it, s)) issuesApi.update(k, { status: s.id }).catch(fail);
+      if (it && !isBlocked(it) && !virtual(s) && it.status !== s.id && !inCol(it, s)) issuesApi.update(k, { status: s.id }).catch(fail);
     });
     return col;
   }));
@@ -199,7 +229,7 @@ function waitLine(w, opts = {}) {
   return h("div", { class: "iwait" + (w.to === "human" ? " human" : orphan ? " orphan" : ""), title: `${who}：${w.reason}${dueText}`, style: opts.style ?? "" },
     h("b", {}, who), h("span", { class: "act" }, w.reason), h("span", { class: "el", "data-since": w.since }, elapsed(w.since)), dueText ? h("span", { class: "muted" }, dueText) : null);
 }
-function issueCard(i) {
+function issueCard(i, follow = null) {
   return h("div", {
       class: `icard${i.live?.tone === "run" ? " running" : ""}${i.status === "done" ? " done" : ""}${ui.openKey === i.key ? " sel" : ""}`,
       draggable: "true",
@@ -208,13 +238,14 @@ function issueCard(i) {
       onclick: () => openIssue(i.key),
     },
     h("div", { class: "icard-top" }, prio(i.priority), h("span", { class: "ikey" }, i.key),
-      i.live ? h("span", { class: `lstate ${i.live.tone}`, title: i.live.title || i.live.text }, i.live.text)
-        : i.status === "todo" && !i.assignee ? h("span", { class: "lstate wait" }, "待指派") : null,
       h("span", { style: "margin-left:auto" }, avatar(i.assignee))),
     h("div", { class: "ititle" }, i.title),
-    i.now ? h("div", { class: "inow", title: `${i.now.who}${i.now.step ? ` · ${i.now.step}` : ""}\n${i.now.action}` },
+    deliveryLine(i),
+    scanMark(i),
+    follow ? h("div", { class: "iwait" }, h("b", {}, follow.lead ? `跟进负责人：${follow.lead}` : "未启用项目负责人"), h("span", {}, i.wait?.code === "hub-lead-decide" ? "正在决策" : i.wait?.nextAction === "lead" ? "下一步：负责人决策" : i.wait?.code?.startsWith("orphan") ? "下一步：Hub 恢复运行" : "下一步：等当前步骤返回"), i.wait?.due ? h("small", {}, `检查期限 ${new Date(i.wait.due).toLocaleTimeString()}`) : null) : null,
+    i.now && i.wait?.to === "agent" ? h("div", { class: "inow", title: `${i.now.who}${i.now.step ? ` · ${i.now.step}` : ""}\n${i.now.action}` },
       h("span", { class: "spin" }), h("b", {}, i.now.who), h("span", { class: "act" }, i.now.action),
-      h("span", { class: "el", "data-since": i.now.since }, elapsed(i.now.since))) : i.status !== "done" && i.status !== "canceled" && i.wait?.to !== "agent" ? waitLine(i.wait) : null,
+      h("span", { class: "el", "data-since": i.now.since }, elapsed(i.now.since))) : null,
     h("div", { class: "imeta" },
       i.labels.map((l) => h("span", { class: "label" + (l === "hotfix" ? " hot" : "") }, l === "hotfix" ? "⚡ HOTFIX" : l)),
       i.children.total ? h("span", { class: "tag", title: "子工作项完成度" }, `◫ ${i.children.done}/${i.children.total}`) : null,
@@ -278,7 +309,7 @@ async function renderDrawer(force = false) {
   if (d.key !== ui.openKey) return; // 请求返回前已经切到别的单
   // 指纹只取「会改变界面结构」的字段：相对时间每秒都在变，不能拿来判断
   const sig = JSON.stringify([
-    d.id, d.status, d.phase, d.cycle, d.assignee, d.priority, d.labels, d.activeRuns,
+    d.id, d.humanBlock, d.status, d.phase, d.cycle, d.assignee, d.priority, d.labels, d.activeRuns,
     d.lastRun?.status, d.lastRun?.id, d.pr?.state, d.pr?.checks, d.comments, d.now?.who, d.now?.action, d.now?.step, d.live?.text,
     (d.activity ?? []).length, (d.deps ?? []).map((x) => x.met), d.github?.state, d.linear?.syncedAt,
   ]);
@@ -294,11 +325,14 @@ async function renderDrawer(force = false) {
 
   // 情境操作条：根据状态给出下一步最可能的动作
   let bar;
-  if (d.activeRuns) {
-    bar = h("div", { class: "actionbar live-bar" }, h("span", { class: "live" }, d.live?.text ?? "执行中"),
+  if (d.humanBlock && !["done", "canceled"].includes(d.status)) {
+    bar = h("div", { class: "actionbar review" }, h("b", {}, "阻塞 · 需人工介入"), h("span", { class: "hint" }, d.humanBlock.reason),
+      h("button", { class: "primary", disabled: !!d.activeRuns, onclick: async () => { const note = prompt("记录已完成的处理或授权，解除后交回智能体："); if (!note?.trim()) return; try { await act("work.unblock", d.key, note.trim()); toast("已解除阻塞", "ok"); } catch (e) { fail(e); } } }, d.activeRuns ? "等待当前运行退出" : "已处理，解除阻塞"));
+  } else if (d.activeRuns) {
+    bar = h("div", { class: "actionbar live-bar" }, h("span", { class: "live" }, "运行中"),
       d.now ? h("span", { class: "hint now-line" }, h("span", { class: "spin" }), h("b", {}, d.now.who), d.now.step ? h("span", { class: "muted" }, ` · ${d.now.step}`) : null,
           h("span", {}, ` · ${d.now.action}`), h("span", { class: "muted", "data-since": d.now.since }, ` · ${elapsed(d.now.since)}`))
-        : h("span", { class: "hint" }, `${d.assignee} 正在处理，完成后结果会出现在下方动态里`),
+        : h("span", { class: "hint" }, `运行记录见下方动态`),
       h("button", { class: "danger", onclick: () => issuesApi.stop(d.key).catch(fail) }, "■ 停止"));
   } else if (d.status === "in_review") {
     const fb = h("textarea", { class: "feedback", "data-focus-id": "feedback", placeholder: "写下修改意见，智能体会按意见重做…（⌘↵ 提交）", oninput: (e) => (ui.feedbackDraft = e.target.value) }, ui.feedbackDraft);
@@ -313,9 +347,7 @@ async function renderDrawer(force = false) {
     fb.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) sendBack(); });
     bar = h("div", { class: "actionbar review" },
       // 说法以交接记录为准：负责人已验收、负责人在处理、排队中的，不说「等你」（按钮照留，人随时可以直接验收）
-      h("span", { class: "hint" }, d.leadAccepted ? `负责人已验收完成${d.pr?.state === "merged" ? `，${prName(d.pr)} 已合并` : ""}，等测试同学提测；你也可以直接验收`
-        : d.wait && d.wait.to !== "human" ? `${reviewText(d)}：${d.wait.reason}。不需要你操作，也可以直接验收`
-        : d.pr?.state === "merged" ? `已通过测试与 AI 审核，${prName(d.pr)} 已合并，等待你最终验收` : `${d.assignee ?? "智能体"} 已交付，等待你最终验收`),
+      h("span", { class: "hint" }, deliveryState(d).human ? "处理这张工作项" : "可选的人工操作"),
       d.pr?.state === "open"
         ? h("button", { class: "primary", disabled: d.pr.checks === "passing" ? null : "", onclick: () => issuesApi.mergePR(d.key).then(() => toast(`已合并 ${prName(d.pr)}，${d.key} 完成`, "ok")).catch(fail) }, d.pr.local === "local" ? "✓ 验收并合并到本地" : `✓ 验收并合并 ${prName(d.pr)}`)
         : h("button", { class: "primary", onclick: () => set({ status: "done" }) }, "✓ 最终验收通过"),
@@ -366,6 +398,13 @@ async function renderDrawer(force = false) {
       h("button", { class: "danger", title: "删除", onclick: async () => { if (confirm(`删除 ${d.key}？`)) { await issuesApi.remove(d.key).catch(fail); closeDrawer(); } } }, "删除"),
       h("button", { title: "关闭（Esc）", onclick: closeDrawer }, "✕")),
     titleIn,
+    deliveryLine(d),
+    d.multica ? h("div", { class: "dr-goal" }, `Multica ${d.multica.identifier} · 最近同步状态 ${d.multica.status}`) : null,
+    (() => {
+      const r = d.runList?.find((r) => r.status === "pending" || r.status === "running") ?? d.runList?.[0];
+      if (!r) return null;
+      return h("div", { class: "dr-goal" }, h("strong", {}, `最近运行 · ${r.agent}`), routeBlock(r), r.resourceWait ? [h("b", {}, ` · 等待：${r.resourceWait}`), h("button", { onclick: () => { closeDrawer(); Object.assign(quotaPick, { target: `@${r.runtime}`, provider: r.model?.includes("/") ? r.model.split("/")[0] : "", model: r.model || "" }); if (r.resourceWait.includes("内存")) showView("host"); else { sg.tab = "capacity"; showView("settings"); } } }, r.resourceWait.includes("内存") ? "服务器状态" : "查看限额")] : null);
+    })(),
     bar,
     // 第一屏回答三个问题：在等谁、每条验收标准过了没有、改了哪些文件（docs/frontend-redesign.md 第 6 节）
     d.goalId ? h("div", { class: "dr-goal" }, "属于目标：", h("a", { class: "link", onclick: () => { closeDrawer(); openGoal(d.goalId); } }, goal?.title ?? "打开目标"),
@@ -425,7 +464,7 @@ async function renderDrawer(force = false) {
         time(x.at))))) : null,
     h("div", {}, d.runList.length ? [h("div", { class: "section-title" }, `运行记录 ${d.runList.length}`),
       d.runList.map((r) => h("div", { class: "run-row", title: "查看这次运行的调用树和对话记录", onclick: () => { closeDrawer(); location.hash = "#task=" + r.id; } },
-        runBadge(r.status), h("span", { class: "who" }, avatar(r.agent), r.agent), h("code", { class: "muted" }, r.id),
+        runBadge(r.status), h("span", { class: "who" }, avatar(r.agent), r.agent), r.runtime ? h("span", { class: "muted" }, `${r.runtime} · ${r.model || "默认模型"}`) : null, h("code", { class: "muted" }, r.id),
         r.error ? h("span", { class: "s-failed", style: "font-size:12px" }, short(r.error, 40)) : null, time(r.startedAt)))] : null),
     )),
     fold("props", "属性", h("div", { class: "props" },
@@ -610,44 +649,85 @@ function initIssues() {
   if (m) openIssue(m[1]);
 }
 
-// ---------- 扫描待规划：负责人逐张判断能不能开工，人确认后再动 ----------
+// ---------- 待规划扫描：立即反馈；后台自动应用可开工结论 ----------
 const SCAN_VERDICT = { start: ["可以开工", "var(--completed)"], wait: ["等依赖", "var(--running)"], clarify: ["要澄清", "var(--review)"], cancel: ["建议取消", "var(--failed)"] };
-async function openBacklogScan(rescan = false) {
+/** 上次扫描还算新鲜（结论仍有参考价值）的时长 */
+const SCAN_FRESH_MS = 2 * 3600_000;
+const scanFresh = (scan) => !!scan && !scan.running && !!scan.doneAt && Date.now() - Date.parse(scan.doneAt) < SCAN_FRESH_MS;
+/**
+ * 待规划列头的扫描进度：不开弹窗也能看到「扫到第几张」。
+ * 正在扫 = 实时进度（点开看明细）；扫完 = 上次结论摘要 + 「扫描」按钮。
+ */
+function scanHead(scan, n) {
+  const open = (e) => { e.preventDefault(); e.stopPropagation(); openBacklogScan({ view: true }); };
+  if (scan?.running) {
+    const pg = scan.progress;
+    return h("a", { class: "slot-chip scan-chip running", onclick: open,
+      title: `${scan.agent} 正在逐张判断能不能开工${pg ? `（第 ${Math.min(pg.done + 1, pg.batches)} / ${pg.batches} 批）` : "（排队中）"}；可开工的自动进入待办。点击看明细` },
+      h("span", { class: "live" }, ""), h("b", {}, `扫描 ${scan.judged}/${scan.total}`));
+  }
+  // 刚扫过：显示上次结论的入口（重新扫描在弹窗里），没扫过才显示「扫描」按钮
+  if (scanFresh(scan)) return h("a", { class: "slot-chip scan-chip", onclick: open,
+    title: `${ago(scan.doneAt)}扫了 ${scan.total} 张：可开工 ${scan.counts.start}（已移到待办 ${scan.moved}）、等依赖 ${scan.counts.wait}、要澄清 ${scan.counts.clarify}、建议取消 ${scan.counts.cancel}${scan.error ? `\n部分没判断出来：${scan.error}` : ""}。点击看明细、重新扫描` },
+    h("b", {}, "扫过"), h("span", { class: "muted" }, ago(scan.doneAt)));
+  return n ? h("button", { class: "icon-btn", style: "width:auto;padding:0 6px;font-size:11.5px", title: "交给待规划扫描智能体；可开工的自动进入待办", onclick: () => openBacklogScan() }, "扫描") : null;
+}
+/** 待规划卡片上的扫描标记：这张正在判断，或上次扫描给它的结论（结论原因写在工作项评论里） */
+function scanMark(i) {
+  if (i.status !== "backlog") return null;
+  const scan = issuesApi.backlogScan(i.projectId);
+  if (!scan) return null;
+  if (scan.running) return scan.progress?.judging?.includes(i.key)
+    ? h("div", { class: "iscan now", title: `${scan.agent} 正在判断这张能不能开工` }, h("span", { class: "spin" }), h("b", {}, "正在判断能不能开工"))
+    : null;
+  const v = scan.verdicts?.[i.key];
+  // 扫完之后人又动过这张单：结论可能已经不成立，不再标
+  if (!v || v === "start" || !scanFresh(scan) || Date.parse(i.updatedAt) > Date.parse(scan.doneAt)) return null;
+  return h("div", { class: "iscan", title: `${ago(scan.doneAt)}的待规划扫描结论：${SCAN_VERDICT[v][0]}，原因见工作项评论` },
+    h("span", {}, "扫描结论"), h("b", { style: `color:${SCAN_VERDICT[v][1]}` }, SCAN_VERDICT[v][0]));
+}
+/** opts.view = true：只看进度 / 上次结论，不发起新扫描（列头的进度徽标用） */
+async function openBacklogScan(opts = {}) {
   const proj = curProject();
   if (!proj) return;
-  let scan = rescan ? null : await rpc("work.backlogScan", proj.id).catch(() => null);
-  if (!scan) scan = await rpc("work.scanBacklog", proj.id).catch((e) => { fail(e); return null; });
-  if (!scan) return;
-  const done = new Set();
-  const act = async (it, patch, msg) => { try { await issuesApi.update(it.key, patch); done.add(it.key); toast(`${it.key} ${msg}`, "ok"); render(); } catch (e) { fail(e); } };
-  const start = (it) => { const cur = (S.issues ?? []).find((x) => x.key === it.key); return act(it, { status: "todo", ...(cur?.assignee ? {} : { assignee: "developer" }) }, "已移到待办"); };
-  let timer = null;
+  const box = h("div", { class: "modal", style: "max-width:760px", onclick: (e) => e.stopPropagation() });
+  const modal = $("#modal"); fill(modal, box); modal.classList.add("open"); modal.setAttribute("aria-hidden", "false");
+  const close = () => h("button", { onclick: () => closeModal() }, "关闭");
+  fill(box, h("b", { role: "status" }, opts.view ? "正在读取扫描进度…" : "正在提交待规划扫描…"), close());
+  const error = (e) => { if (box.isConnected) fill(box, h("p", { class: "err-text", role: "alert" }, `无法读取扫描：${e.message}`), h("button", { onclick: () => openBacklogScan(opts) }, "重试"), close()); };
+  let scan;
+  // 只看进度时读现成结果；结果已经没了（服务重启过）就当作重新扫描
+  try { scan = opts.view ? await rpc("work.backlogScan", proj.id) ?? await rpc("work.scanBacklog", proj.id) : await rpc("work.scanBacklog", proj.id); } catch (e) { error(e); return; }
   const render = () => {
-    if (!$("#modal").classList.contains("open") && timer) { clearTimeout(timer); return; }
+    if (!box.isConnected) return;
     const groups = ["start", "wait", "clarify", "cancel"].map((v) => [v, scan.items.filter((x) => x.verdict === v)]);
-    const starts = scan.items.filter((x) => x.verdict === "start" && !x.moved && !done.has(x.key));
     const row = (it) => h("div", { style: "display:flex;gap:8px;align-items:flex-start;padding:6px 0;border-top:1px solid var(--border)" },
       h("div", { style: "flex:1;min-width:0" },
         h("div", {}, h("a", { href: `#issue=${it.key}`, onclick: () => closeModal() }, it.key), " ", it.title),
         h("div", { class: "muted", style: "font-size:12px" }, it.reason, it.waitFor?.length ? `（等 ${it.waitFor.join("、")}）` : "")),
-      done.has(it.key) || it.moved ? h("span", { class: "muted", style: "font-size:12px" }, it.moved ? "已移到待办" : "已处理")
-        : it.verdict === "start" ? h("button", { onclick: () => start(it) }, "移到待办")
-        : it.verdict === "cancel" ? h("button", { onclick: () => act(it, { status: "canceled" }, "已取消") }, "取消这张")
-        : null);
-    fill($("#modal"), h("div", { class: "modal", style: "max-width:760px", onclick: (e) => e.stopPropagation() },
+      it.moved ? h("small", {}, "已移到待办") : null);
+    // 进度：已判断几张 / 共几张、第几批、此刻在看哪些单；结果随每批回来逐步出现
+    const judged = scan.items.length, pg = scan.progress;
+    const pct = scan.total ? Math.round((100 * judged) / scan.total) : 100;
+    const counts = groups.filter(([, l]) => l.length).map(([v, l]) => h("span", { style: `color:${SCAN_VERDICT[v][1]};margin-right:10px` }, `${SCAN_VERDICT[v][0]} ${l.length}`));
+    fill(box,
       h("div", { class: "dr-head" }, pbadge(proj), h("span", {}, `${proj.name} · 扫描待规划`)),
-      scan.running ? h("p", { class: "muted" }, `${scan.agent} 正在逐张看 ${scan.total} 张待规划的单，通常要一两分钟…`)
-        : scan.error && !scan.items.length ? h("p", { style: "color:var(--failed)" }, `扫描没有结果：${scan.error}`)
-        : h("div", { style: "max-height:60vh;overflow:auto" },
-          h("p", { class: "muted", style: "font-size:12px" }, `${scan.agent} 于 ${ago(scan.doneAt ?? scan.at)} 扫描了 ${scan.total} 张。可以开工的已自动移到待办；其余只是建议，点按钮才会改。`),
-          ...groups.filter(([, l]) => l.length).map(([v, l]) => h("div", { style: "margin-top:10px" },
-            h("div", { style: "font-weight:600" }, h("span", { style: `color:${SCAN_VERDICT[v][1]}` }, SCAN_VERDICT[v][0]), ` ${l.length} 张`), ...l.map(row)))),
+      h("div", { class: "scan-progress" },
+        h("div", { class: "scan-progress-top" },
+          h("b", {}, scan.running ? `正在判断 ${judged} / ${scan.total}` : `已完成 · ${scan.total} 张`),
+          h("span", { class: "muted" }, scan.running ? (pg ? `第 ${Math.min(pg.done + 1, pg.batches)} / ${pg.batches} 批 · 关闭窗口不影响扫描` : "排队中") : `${ago(scan.doneAt ?? scan.at)} · 已移到待办 ${scan.items.filter((i) => i.moved).length} 张`)),
+        h("div", { class: `scan-bar${scan.running ? " live" : ""}` }, h("i", { style: `width:${pct}%` })),
+        counts.length ? h("div", { class: "scan-counts" }, counts) : null,
+        scan.running && pg?.judging?.length ? h("div", { class: "muted scan-judging" }, `${scan.agent} 正在看：`, ...pg.judging.map((k) => h("a", { href: `#issue=${k}`, onclick: () => closeModal() }, k))) : null),
+      scan.error ? h("p", { style: "color:var(--failed);font-size:12.5px" }, `部分没判断出来：${scan.error}`) : null,
+      judged ? h("div", { style: "max-height:56vh;overflow:auto" },
+        ...groups.filter(([, l]) => l.length).map(([v, l]) => h("div", { style: "margin-top:10px" },
+          h("div", { style: "font-weight:600" }, h("span", { style: `color:${SCAN_VERDICT[v][1]}` }, SCAN_VERDICT[v][0]), ` ${l.length} 张`), ...l.map(row))),
+        !scan.running ? h("p", { class: "muted", style: "font-size:12px;margin-top:10px" }, "可以开工的已自动移到待办；其余不改状态，原因写在各工作项的评论里。") : null) : null,
       h("div", { class: "modal-foot" },
-        h("button", { disabled: scan.running, onclick: () => openBacklogScan(true) }, "重新扫描"),
-        h("button", { onclick: () => closeModal() }, "关闭"),
-        h("button", { class: "primary", disabled: scan.running || !starts.length, onclick: async () => { for (const it of starts) await start(it); } }, `把可以开工的 ${starts.length} 张移到待办`))));
-    $("#modal").classList.add("open"); $("#modal").setAttribute("aria-hidden", "false");
-    if (scan.running) timer = setTimeout(async () => { scan = (await rpc("work.backlogScan", proj.id).catch(() => null)) ?? scan; render(); }, 3000);
+        h("button", { disabled: scan.running, onclick: () => openBacklogScan() }, "重新扫描"), close()));
+    if (scan.running) setTimeout(async () => { if (!box.isConnected) return; try { scan = await rpc("work.backlogScan", proj.id); if (!scan) throw Error("扫描已中断，请重新扫描"); render(); } catch (e) { error(e); } }, 2000);
+    else refreshState().catch(fail);
   };
   render();
 }

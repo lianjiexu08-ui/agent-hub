@@ -29,9 +29,9 @@ export abstract class WorkTools extends WorkSentinel {
 
     this.runtime.addTool({
       name: "report_phase",
-      description: "单会话交付流程里，执行完成时调用一次 report_phase(phase=\"do\", result=\"pass\")。需求理解、计划、评审都在会话内自己完成，不要汇报；测试由 Hub 自动执行，结果会作为这次调用的返回值。",
-      input_schema: { type: "object", properties: { phase: { type: "string", enum: ["do"] }, result: { type: "string", enum: ["pass", "fail"] }, note: { type: "string", description: "本阶段的结论摘要（1-3 句）" } }, required: ["phase", "result", "note"], additionalProperties: false },
-    }, wrap(z.object({ phase: z.enum(PHASES), result: z.enum(["pass", "fail"]), note: z.string() }), (input, task, _a, signal) => this.reportPhase(task, input, signal)), (task) => isIssueRoot(task));
+      description: "单会话交付流程里，执行完成时调用一次 report_phase(phase=\"do\", result=\"pass\")。需求理解、计划、评审都在会话内自己完成，不要汇报；测试由 Hub 自动执行。确实缺少人工授权或外部操作、无法继续时，result 填 blocked，note 写明原因和人要做什么，然后结束运行。排队、依赖、可重试故障不算人工阻塞。",
+      input_schema: { type: "object", properties: { phase: { type: "string", enum: ["do"] }, result: { type: "string", enum: ["pass", "fail", "blocked"] }, note: { type: "string", description: "本阶段的结论摘要（1-3 句）" } }, required: ["phase", "result", "note"], additionalProperties: false },
+    }, wrap(z.object({ phase: z.enum(PHASES), result: z.enum(["pass", "fail", "blocked"]), note: z.string() }), (input, task, _a, signal) => this.reportPhase(task, input, signal)), (task) => isIssueRoot(task));
 
     this.runtime.addTool({
       name: "load_skill",

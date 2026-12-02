@@ -29,7 +29,24 @@ function workStage(i) {
  * 待审核的工作项是否轮到你了。以服务端的「需要你处理」为准（work.attention：等 CI、页面验收、资深评审时不算），
  * 首页收件箱、看板「待你验收」列、任务中心都用这一个口径
  */
-const myReview = (i) => i.status === "in_review" && S.attention.some((a) => (a.kind === "review" || a.kind === "stuck") && a.issue.key === i.key);
+const myReview = (i) => i.status === "in_review" && deliveryState(i).human;
+
+/** 所有入口先看同一条服务端交接；运行和合并不是交付完成的同义词。 */
+function deliveryState(i) {
+  const w = i.wait;
+  if (["done", "canceled"].includes(i.status)) return { human: false, text: statusOf(i.status).label };
+  if (i.humanBlock) return { human: true, text: `阻塞 · ${i.humanBlock.reason}` };
+  const attention = !w && S.attention?.find((a) => a.issue.key === i.key);
+  const human = w ? w.to === "human" : !!attention;
+  let text = w?.reason || attention?.text || i.live?.text || statusOf(i.status).label;
+  if (w?.to === "qa" && i.pr?.state === "merged") text = /排队/.test(w.reason) ? "已合并，页面验收排队中" : "已合并，正在做页面验收";
+  if (w?.code === "phase-do" && !/排队/.test(text) && i.phases?.some((p) => p.cycle === i.cycle && p.phase === "test" && p.result === "fail")) text = "检查未通过，已交回执行会话修改";
+  return { human, text };
+}
+function deliveryLine(i) {
+  const { human, text } = deliveryState(i);
+  return h("div", { class: "iwait delivery-state" + (human ? " human" : "") }, h("b", {}, human ? "需要你处理" : "当前进展"), h("span", {}, text));
+}
 /** 验收段里的哪一步（给卡片和验收板块看） */
 function acceptStep(i) {
   if (i.status === "in_progress") return i.phase === "review" ? "评审" : "检查";
@@ -45,7 +62,7 @@ function reviewText(i) {
   const w = i.wait;
   if (i.leadAccepted) return "负责人已验收 · 等提测";
   if (!w) return "待审核";
-  if (w.to === "human") return w.code === "merge" ? "等你合并" : "等你验收";
+  if (w.to === "human") return w.code === "merge" ? "等你合并" : w.code === "accept" ? "等你验收" : "等你处理";
   if (w.to === "agent") return `${w.owner} 在处理`;
   if (w.code === "paused") return "已暂停";
   if (w.to === "timer") return w.code === "slot" ? "排队等名额" : w.code === "memory" ? "等内存" : w.reason;
@@ -91,7 +108,7 @@ function phaseBoard(all, res = {}) {
         ph.id === "test" || ph.id === "accept" ? slotChip(ph.id === "test" ? "code" : "browser")
           : ph.id === "do" && res.cap ? h("a", { class: "slot-chip" + (res.busyIssues >= res.cap ? " full" : ""), style: "margin-left:auto",
               title: `工作项槽位：同时有运行在跑的工作项 ${res.busyIssues} / 上限 ${res.cap}${res.waitSlot ? `，${res.waitSlot} 个在待办里等名额` : ""}\n点击修改上限`,
-              onclick: (e) => { e.stopPropagation(); sg.tab = "run"; showView("settings"); } },
+              onclick: (e) => { e.stopPropagation(); sg.tab = "capacity"; showView("settings"); } },
               h("span", { class: "muted" }, "槽位"), h("b", {}, `${res.busyIssues}/${res.cap}`), res.waitSlot ? h("span", { class: "muted" }, `等 ${res.waitSlot}`) : null) : null),
       h("div", { class: "bcol-body" }, items.length ? items.map((i) => {
         const cur = i.phases.filter((r) => r.result === "active").at(-1);

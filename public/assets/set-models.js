@@ -153,6 +153,16 @@ function renderSettings() {
             } }, "验证")), st3)));
   }
 
+  const mcAddress = h("input", { type: "url", value: S.multicaOrigin || "", placeholder: "粘贴 Multica 项目链接或 API 地址", "aria-label": "Multica 地址" });
+  const mcToken = h("input", { type: "password", autocomplete: "off", placeholder: "建议使用只读服务账号的 Token", "aria-label": "Multica Token" });
+  const mcBlock = h("div", { class: "fields" }, S.multicaOrigin ? h("b", {}, `已配置 HTTP 直连：${S.multicaOrigin}`) : null,
+    field("实例地址或项目链接", mcAddress), field("Personal Access Token", mcToken),
+    h("div", { class: "row" }, h("button", { onclick: async (e) => {
+      if (/^http:/i.test(mcAddress.value.trim()) && !confirm("此地址使用明文 HTTP，Token 会在网络中明文传输。仅在可信内网继续。")) return;
+      const btn = e.currentTarget; btn.disabled = true;
+      try { const count = await act("settings.connectMultica", mcAddress.value, mcToken.value); mcToken.value = ""; renderSettings(); toast(count ? `已连接，可见 ${count} 个工作区` : "已连接，但没有可见工作区，请检查账号权限", "ok"); }
+      catch (err) { fail(err); } finally { btn.disabled = false; }
+    } }, "测试并保存连接"), S.multicaOrigin ? h("button", { onclick: async () => { if (!confirm("移除 HTTP 连接？现有项目将改用服务账号的 Multica CLI。")) return; try { await act("settings.disconnectMultica"); renderSettings(); } catch (e) { fail(e); } } }, "移除连接") : null));
   const enabled = S.models.filter((m) => m.enabled);
 
   // 自定义模型服务：没有可用运行底座时使用
@@ -194,6 +204,7 @@ function renderSettings() {
       sg.modelForm ? modelForm() : h("div", {}, h("a", { class: "link", style: "font-size:13px", onclick: () => { sg.modelForm = {}; renderSettings(); } }, "+ 添加模型")),
       field("默认思考强度", select(EFFORTS, S.defaultEffort, (v) => settings.patch({ defaultEffort: v }), { style: "max-width:320px" }), `已启用 ${enabled.length} 个模型`))),
     section("GitHub", "用于项目绑定仓库、同步 issue、提交和合并 PR。", ghBlock),
+    section("Multica", "自部署实例只需配置一次，无需 CLI。测试只读取工作区，不绑定项目，也不导入任务。", mcBlock),
     section("Linear", "用于项目绑定 Linear 团队，工作项与 Linear issue 双向同步。", lnBlock),
   ));
 }

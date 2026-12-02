@@ -27,11 +27,16 @@ function goalCard(g) {
 /** 要你处理：服务端的收件箱（卡住、失败、最终验收）和交接记录里在等人的，按工作项去重 */
 function inboxItems() {
   const out = new Map();
-  for (const w of S.waiting ?? []) out.set(w.key, { key: w.key, title: w.title, text: w.reason, since: w.since, kind: w.code });
-  for (const a of S.attention ?? []) if (!out.has(a.issue.key)) out.set(a.issue.key, { key: a.issue.key, title: a.issue.title, text: a.text, since: null, kind: a.kind });
+  const issues = new Map(S.issues.map((i) => [i.key, i]));
+  for (const w of S.waiting ?? []) {
+    const i = issues.get(w.key);
+    if (!i || (i.wait && !deliveryState(i).human) || ["done", "canceled"].includes(i.status)) continue;
+    out.set(w.key, { key: w.key, title: w.title, text: i.wait ? deliveryState(i).text : w.reason, since: w.since, kind: i.wait?.code ?? w.code });
+  }
+  for (const a of S.attention ?? []) if (!out.has(a.issue.key) && deliveryState(a.issue).human) out.set(a.issue.key, { key: a.issue.key, title: a.issue.title, text: deliveryState(a.issue).text, since: null, kind: a.issue.wait?.code ?? a.kind });
   return [...out.values()].sort((a, b) => String(a.since ?? "9").localeCompare(String(b.since ?? "9")));
 }
-const inboxAction = (x) => (x.kind === "review" || x.kind === "accept" || x.kind === "merge" ? "去验收" : "去处理");
+const inboxAction = (x) => x.kind === "human-block" ? "介入处理" : x.kind === "merge" ? "去合并" : ["review", "accept"].includes(x.kind) ? "去验收" : "去处理";
 
 function openGoal(id) {
   gv.id = id;
@@ -45,7 +50,9 @@ async function renderGoals() {
   const page = $("#goalsPage");
   if (gv.id) return renderGoalDetail(page);
   const goals = await rpc("work.goals", "", { all: true }).catch(() => S.goals ?? []);
-  if (gv.id || !viewActive("goals")) return;
+  if (gv.id || !viewActive("goals") || holdWhileEditing(page, renderGoals)) return;
+  const pending = S.pendingPlans ?? [];
+  const failures = (S.butler ?? []).filter((m) => m.breakdownError).slice(-3).reverse();
   const group = (label, list, hint) => list.length ? h("div", { class: "center-block" }, h("div", { class: "bh" }, label, h("span", { class: "muted" }, hint ?? `${list.length} 个`)),
     h("div", { class: "goal-grid" }, list.map(goalCard))) : null;
   const plans = goals.filter((g) => g.source !== "parent"), parents = goals.filter((g) => g.source === "parent");
@@ -54,6 +61,9 @@ async function renderGoals() {
   fill(page,
     h("div", { class: "center-head" }, h("h2", {}, "目标"), h("span", { class: "muted" }, "一个目标拆成能并行的几张单，在这里看整体进度"), demoFlag()),
     newGoalBox(),
+    (S.breakdownProgress ?? []).map((p) => h("div", { class: "panel-box goal-notice", role: "status" }, h("b", {}, "正在生成计划"), ` ${issuesApi.project(p.projectId)?.key ?? ""} · ${p.goal}`)),
+    pending.length ? h("section", { class: "center-block" }, h("div", { class: "bh" }, `待确认计划 · ${pending.length}`), pending.map((m) => h("div", { class: "goal-plan" }, h("strong", {}, m.card.breakdown?.goal || issuesApi.project(m.card.projectId)?.name || "工作项计划"), planCard(m)))) : null,
+    failures.length ? h("details", { class: "goal-notice" }, h("summary", {}, "最近未成功的拆单"), failures.map((m) => h("p", {}, `${m.breakdownError.goal}：${m.text}`))) : null,
     plans.length ? [
       group("进行中", plans.filter((g) => g.status === "active").sort(byNeed)),
       group("已暂停", plans.filter((g) => g.status === "paused")),
@@ -67,21 +77,25 @@ async function renderGoals() {
     !goals.length ? h("div", { class: "empty", style: "padding:24px" }, "还没有目标。在上面写一个目标交给拆单智能体，或者在 Linear 上建父单和子单，都会出现在这里。") : null);
 }
 
-/** 写一个目标直接交给拆单智能体：计划卡片出现在首页的管家对话里，确认后建单、出现在这里 */
+/** 自动刷新目标列表时保留输入和项目选择。 */
+const goalDraft = { text: "", project: "", sending: false };
 function newGoalBox() {
   const repos = issuesApi.projects().filter((p) => p.repo);
-  if (!repos.length) return null;
-  const sel = select(repos.map((p) => [p.key, `${p.key} · ${p.name}`]), (curProject()?.repo ? curProject() : repos[0]).key, () => {}, { style: "max-width:220px" });
+  if (!repos.length) return h("div", { class: "panel-box goal-notice" }, "绑定项目仓库后，即可在这里生成拆分计划。");
+  const sel = select(repos.map((p) => [p.key, `${p.key} · ${p.name}`]), (repos.find((p) => p.key === goalDraft.project) ?? (curProject()?.repo ? curProject() : repos[0])).key, (v) => { goalDraft.project = v; }, { style: "max-width:220px" });
   const ta = h("textarea", { rows: 3, placeholder: "要达成什么、范围和约束、怎么算做完。拆单智能体看不到别的对话，写完整一些", style: "width:100%" });
+  ta.value = goalDraft.text;
+  ta.oninput = () => { goalDraft.text = ta.value; };
   const btn = h("button", { class: "primary", onclick: async () => {
+    if (goalDraft.sending) return;
     const goal = ta.value.trim();
     if (goal.length < 10) return toast("目标写得太短了，至少说清楚要做什么、怎么算做完", "err");
-    btn.disabled = true;
-    try { await rpc("assistant.breakdown", sel.value, goal); ta.value = ""; toast("已交给拆单智能体，几分钟后计划卡片会出现在首页的管家对话里，确认后建单", "ok"); }
-    catch (e) { fail(e); } finally { btn.disabled = false; }
-  } }, "交给拆单智能体");
+    goalDraft.sending = btn.disabled = true;
+    try { await rpc("assistant.breakdown", sel.value, goal); ta.value = goalDraft.text = ""; toast("已开始拆单，计划将在本页出现", "ok"); await refreshState(); }
+    catch (e) { fail(e); } finally { goalDraft.sending = btn.disabled = false; }
+  } }, "生成拆分计划");
   return h("div", { class: "center-block new-goal" },
-    h("div", { class: "bh" }, "新目标", h("span", { class: "muted" }, "拆单智能体读代码，拆成能并行、每条标准都能检查的单（几分钟）")),
+    h("div", { class: "bh" }, "新目标", h("span", { class: "muted" }, "写下预期结果，在本页确认拆分计划，再跟踪每一批的交付。")),
     h("div", { class: "panel-box", style: "padding:10px 12px;display:flex;flex-direction:column;gap:8px" }, ta, h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" }, sel, btn)));
 }
 
@@ -96,10 +110,11 @@ async function renderGoalDetail(page) {
   const setState = (st, msg) => rpc("work.setGoalState", d.id, st).then(() => { toast(msg, "ok"); renderGoals(); }).catch(fail);
   const row = (i) => {
     const merged = i.pr?.state === "merged" || i.status === "done" || i.leadAccepted;
-    const icon = i.status === "canceled" ? "–" : merged ? "✓" : i.wait?.to === "human" ? "⚠" : i.status === "in_progress" ? "◐" : "○";
-    const now = i.status === "canceled" ? "已取消" : merged ? (i.status === "done" ? "已完成" : "已合并") : i.wait?.to === "human" ? `在等你：${i.wait.reason}` : i.live?.text ?? i.wait?.reason ?? statusOf(i.status).label;
+    const icon = i.status === "canceled" ? "–" : merged && (!i.wait || i.wait.to === "none" && !i.wait.code?.startsWith("orphan")) ? "✓" : i.wait?.to === "human" ? "⚠" : i.status === "in_progress" ? "◐" : "○";
+    const state = deliveryState(S.issues.find((x) => x.id === i.id) ?? i);
+    const now = (state.human ? "需要你处理：" : "") + state.text;
     return h("div", { class: "goal-row" + (i.wait?.to === "human" ? " need" : ""), onclick: () => { location.hash = "#issue=" + i.key; } },
-      h("span", { class: "gi" }, icon), h("span", { class: "ikey" }, i.key), h("span", { class: "gt" }, i.title),
+      h("span", { class: "gi" }, state.human ? "⚠" : icon), h("span", { class: "ikey" }, i.key), h("span", { class: "gt" }, i.title),
       h("span", { class: "gs", title: now }, now),
       i.checks?.total ? h("span", { class: "tag", title: "验收标准逐条检查通过的条数" }, `${i.checks.pass}/${i.checks.total}`) : null,
       h("span", { class: "muted gc" }, usd(i.cost ?? 0)));
@@ -121,7 +136,7 @@ async function renderGoalDetail(page) {
       d.text ? h("details", { class: "goal-text" }, h("summary", {}, "目标原文"), mdEl(d.text)) : null),
     d.batchesDetail.map((l, n) => h("div", { class: "center-block" },
       h("div", { class: "bh" }, d.batchesDetail.length > 1 ? `第 ${n + 1} 批` : "工作项",
-        h("span", { class: "muted" }, l.every((i) => i.pr?.state === "merged" || i.status === "done" || i.status === "canceled") ? "全部完成 ✓" : n === 0 ? "同时开始" : `等第 ${n} 批里依赖的单合并后开始`)),
+        h("span", { class: "muted" }, l.every((i) => i.pr?.state === "merged" || i.status === "done" || i.status === "canceled") ? "本批已合并或结束" : n === 0 ? "同时开始" : `等第 ${n} 批里依赖的单合并后开始`)),
       h("div", { class: "panel-box" }, l.map(row)))),
     files.length ? h("div", { class: "center-block" }, h("div", { class: "bh" }, "文件", h("span", { class: "muted" }, "计划改的和实际改的；范围外的改动、同一批两张单撞同一个文件会标出来")),
       h("div", { class: "panel-box" }, files.slice(0, 80).map((f) => h("div", { class: "goal-file" + (f.clash ? " clash" : f.outOfScope.length ? " out" : "") },

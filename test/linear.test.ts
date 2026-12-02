@@ -27,7 +27,7 @@ const STATES: LinearState[] = [
 ];
 
 type Person = { id: string; name: string };
-type Remote = { id: string; identifier: string; title: string; description: string; priority: number; url: string; updatedAt: string; stateId: string; labels: string[]; creator?: Person | null; assignee?: Person | null };
+type Remote = { trashed?: boolean; id: string; identifier: string; title: string; description: string; priority: number; url: string; updatedAt: string; stateId: string; labels: string[]; creator?: Person | null; assignee?: Person | null };
 const remote: Remote[] = [
   { id: "lin-1", identifier: "ENG-1", title: "登录页白屏", description: "验收标准：\n- 登录页正常显示\n- 无控制台报错", priority: 2, url: "https://linear.app/x/issue/ENG-1", updatedAt: new Date().toISOString(), stateId: "s-todo", labels: ["bug"] },
   { id: "lin-2", identifier: "ENG-2", title: "已完成的旧需求", description: "", priority: 0, url: "https://linear.app/x/issue/ENG-2", updatedAt: new Date().toISOString(), stateId: "s-done", labels: [] },
@@ -67,7 +67,7 @@ const server = createServer(async (req, res) => {
   if (query.includes("issues(")) {
     issueQueries.push(variables);
     const gt = variables.filter?.updatedAt?.gt;
-    const list = remote.filter((r) => !gt || r.updatedAt > gt);
+    const list = remote.filter((r) => (!r.trashed || query.includes("includeArchived: true")) && (!gt || r.updatedAt > gt));
     const start = variables.after ? Number(variables.after) : 0;
     const page = list.slice(start, start + 100);
     const more = start + 100 < list.length;
@@ -420,6 +420,20 @@ test("导入范围按指派人：只导入指派给选中成员的 issue", async
   await work.syncLinear(p.id);
   const ids = work.list(p.id).map((i) => i.linear!.identifier).sort();
   assert.deepEqual(ids, ["ENG-1"], "只导入指派给 me 的");
+  const localId = work.list(p.id)[0].id;
+  r1.assignee = null;
+  await work.syncLinear(p.id);
+  assert.equal(work.list(p.id).length, 0);
+  assert.equal(work.find(localId).linear?.hidden, "out_of_scope");
+  r1.assignee = { id: "u-me", name: "me" };
+  r1.trashed = true;
+  r1.updatedAt = new Date().toISOString();
+  await work.syncLinear(p.id, { incremental: true });
+  assert.equal(work.find(localId).linear?.hidden, "deleted");
+  assert.equal(work.list(p.id).length, 0);
+  delete r1.trashed;
+  await work.syncLinear(p.id);
+  assert.deepEqual(work.list(p.id).map((i) => i.id), [localId]);
 });
 
 test("提测打回：Hub 交付过的单在 Linear 上被改回 In Progress，带着评论里的反馈退回给智能体；待审核时不进「需要你处理」", async () => {

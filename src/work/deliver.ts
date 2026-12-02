@@ -525,7 +525,7 @@ export abstract class WorkDeliver extends WorkChecks {
     const p = i && this.proj(i.projectId);
     const got = runs.map((x) => ({ ...x, r: this.qa?.run?.(x.id) })).filter((x) => x.r?.cases?.length);
     if (!i || !p || !got.length) return;
-    const toLinear = !!i.linear && !!p.linear?.postDeliverable && this.canPushLinear(p) && this.linear.available();
+    const toLinear = !!i.linear && !i.linear.hidden && !!p.linear?.postDeliverable && this.canPushLinear(p) && this.linear.available();
     const toGithub = !!i.github && !!p.sync.postDeliverable && this.canPush(p) && this.github.available();
     if (!toLinear && !toGithub) return;
     const MARK: Record<string, string> = { passed: "✅", failed: "❌", unverified: "◌", skipped: "⏭", deferred: "⏭" };

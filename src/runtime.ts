@@ -1,5 +1,7 @@
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import Anthropic from "@anthropic-ai/sdk";
 import type {
   BetaMessage,
@@ -12,7 +14,7 @@ import { z } from "zod";
 import type { Store } from "./db.ts";
 import { McpManager } from "./mcp-client.ts";
 import { buildExternalTools, type ExternalTools, type ToolHandler, type ToolOutput } from "./tools.ts";
-import type { Agent, BusMessage, HubEvent, Task, TaskSource } from "./types.ts";
+import type { Agent, BusMessage, HubEvent, RunRoute, Task, TaskSource } from "./types.ts";
 import { costOf } from "./pricing.ts";
 import { priorityRank } from "./priority.ts";
 import { PrioritySlots } from "./slots.ts";
@@ -22,7 +24,7 @@ import { backoffMs, CLI_RETRY_MS, downKind, downUntil, isTransientError, provide
 /** 非内置运行底座（Claude Code 等 CLI）的执行器 */
 export interface CliExecutor {
   /** 取得该运行底座的一个进程槽位（超过并发上限时按优先级排队） */
-  acquire?(runtime: string, priority: number, signal: AbortSignal, model?: string): Promise<() => void>;
+  acquire?(runtime: string, priority: number, signal: AbortSignal, model?: string, onWait?: (reason: string | null) => void): Promise<() => void>;
   /** 这个底座 + 模型现在是否已经满载（再来的任务要排队） */
   busy?(runtime: string, model: string): boolean;
   /** 本机这个底座能不能用这个模型（检测过的模型清单里没有 = 不能用） */
@@ -49,7 +51,7 @@ export interface RuntimeHooks {
   /** 探到被避开的模型（余额不足）已经恢复 */
   modelRestored?(key: string): void;
   /** 这次运行换一套底座 / 模型来跑（例如返工多次后升级到更强的模型）；返回 null 表示照智能体自己的配置 */
-  agentFor?(task: Task, agent: Agent): Agent | null;
+  agentFor?(task: Task, agent: Agent, explain?: (reason: string) => void): Agent | null;
   /** CLI 底座兜底换了模型（from → to），reason 是原来那个的报错 */
   fallback?(task: Task, from: string, to: string, reason: string): void;
   /** 网络抖动，等一会儿用同一个模型重试（第 n 次，等 waitMs 毫秒） */
@@ -94,6 +96,25 @@ export class Runtime {
   private extraTools = new Map<string, { def: BetaToolUnion; run: ToolHandler; when?: (task: Task, agent: Agent) => boolean }>();
   private hooks: RuntimeHooks = {};
   cli: CliExecutor | null = null;
+  readonly resourceWait = new Map<string, string>();
+  memoryGate?: () => string | null;
+  readonly memoryWaiting = new Set<string>();
+  private nextRecovery = 0;
+  private async awaitMemory(id: string, signal: AbortSignal) {
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        const reason = this.memoryGate?.();
+        if (!reason && (!this.memoryWaiting.has(id) || Date.now() >= this.nextRecovery)) {
+          if (this.memoryWaiting.has(id)) this.nextRecovery = Date.now() + 1000;
+          return;
+        }
+        this.memoryWaiting.add(id);
+        this.resourceWait.set(id, reason ? `机器内存保护：${reason}` : "内存已恢复，分批启动中");
+        await delay(2000, undefined, { signal });
+      }
+    } finally { if (this.memoryWaiting.delete(id)) this.resourceWait.delete(id); }
+  }
   /** 演示模式：忽略智能体的运行底座，全部走内置循环（脚本化模型） */
   forceBuiltin = false;
 
@@ -254,6 +275,7 @@ export class Runtime {
     for (const [key, info] of this.downInfo) {
       if (!this.down.get(key) || this.down.get(key)! <= Date.now() || info.kind !== "余额不足") continue;
       if (Date.now() - (this.probedAt.get(key) ?? 0) < everyMs) continue;
+      if (this.memoryGate?.()) break;
       this.probedAt.set(key, Date.now());
       const [rt, model] = key.split("|");
       if (await this.cli.probe(rt, model).catch(() => false)) { this.restoreModel(key); this.hooks.modelRestored?.(key); back.push(key); }
@@ -410,7 +432,11 @@ export class Runtime {
     if (!task || task.status !== "pending") return;
     const base = this.store.getAgent(task.agent);
     if (!base) return this.finish(id, { status: "failed", error: `agent ${task.agent} was deleted` });
-    const agent = this.hooks.agentFor?.(task, base) ?? base;
+    const target = (a: Agent) => ({ runtime: a.runtime || "builtin", model: a.runtime && a.runtime !== "builtin" ? a.cliModel || "" : a.model });
+    const route: RunRoute = task.route ?? { host: hostname(), configured: target(base), steps: [] };
+    const step = (a: Agent, reason: string) => route.steps.push({ at: new Date().toISOString(), ...target(a), reason });
+    let policy = "";
+    const agent = this.hooks.agentFor?.(task, base, (why) => { policy = why; }) ?? base;
 
     const controller = new AbortController();
     this.controllers.set(id, controller);
@@ -419,19 +445,43 @@ export class Runtime {
     const tried = new Set<string>();
     let eff: Agent = agent;
     const adopt = viaCli ? this.cli?.adoptInfo?.(id) ?? null : null;
-    if (adopt) eff = { ...agent, runtime: adopt.runtime, cliModel: adopt.model };
-    else if (viaCli) {
+    if (!adopt && this.memoryGate) {
+      try { await this.awaitMemory(id, controller.signal); }
+      catch { this.controllers.delete(id); return; }
+    }
+    if (adopt) {
+      eff = { ...agent, runtime: adopt.runtime, cliModel: adopt.model };
+      step(eff, "重启交接：接回原 CLI 进程，沿用它的模型");
+    } else {
+      step(agent, policy || (agent === base ? "角色默认配置" : "工作项路由"));
+      if (this.forceBuiltin && agent.runtime !== "builtin") step({ ...agent, runtime: "builtin" }, "演示模式：由内置模拟器执行");
+    }
+    if (!adopt && viaCli) {
       const routed = this.routeCli(agent);
       // 自己的模型本机不可用、兜底里也没有能用的：直接说清楚，不去撞一个注定失败的运行
       if (!routed && !(this.cli?.available?.(agent.runtime, agent.cliModel) ?? true)) {
+        this.store.updateTask(id, { route });
         return this.finish(id, { status: "failed", error: `${agent.name} 配置的模型 ${agent.runtime} · ${agent.cliModel} 在本机不可用（底座里没有这个模型），兜底顺序里也没有能用的模型。请在「智能体与工具」里改它的模型，或在设置里配置兜底` });
       }
       eff = routed ?? agent;
+      if (eff.runtime !== agent.runtime || eff.cliModel !== agent.cliModel) {
+        step(eff, this.isDown(agent.runtime, agent.cliModel) ? "启动兜底：原模型仍在避让期" : this.cli?.available?.(agent.runtime, agent.cliModel) === false ? "启动兜底：本机没有可用的原模型" : "排队溢出：改用有空位的兜底模型");
+      }
     }
+    this.store.updateTask(id, { route });
     // CLI 底座：先排队拿进程槽位，排队期间保持 pending（哨兵不会把它当成卡住）
+    const slotWait = (reason: string | null) => { if (reason) this.resourceWait.set(id, reason); else this.resourceWait.delete(id); };
     let releaseCli: (() => void) | null = null;
     if (viaCli && this.cli?.acquire) {
-      try { releaseCli = await this.cli.acquire(eff.runtime, adopt ? 1 : task.priority, controller.signal, eff.cliModel); }
+      this.emitTask(this.store.updateTask(id, { runtime: eff.runtime, model: eff.cliModel }));
+      try {
+        for (;;) {
+          releaseCli = await this.cli.acquire(eff.runtime, adopt ? 1 : task.priority, controller.signal, eff.cliModel, slotWait);
+          if (adopt || !this.memoryGate?.()) break;
+          releaseCli(); releaseCli = null;
+          await this.awaitMemory(id, controller.signal);
+        }
+      }
       catch { this.controllers.delete(id); return; } // 排队时被取消，cancel() 已写入状态
       if (controller.signal.aborted || this.store.getTask(id)?.status !== "pending") { releaseCli(); this.controllers.delete(id); return; }
       // 阻塞等待其它任务时可以让出槽位（见 waiting()）
@@ -439,7 +489,7 @@ export class Runtime {
       this.slotHandles.set(id, {
         release: () => { const r = releaseCli; releaseCli = null; r?.(); },
         // 拿回槽位用最高优先级：手上的活做了一半，应先于新任务收尾
-        reacquire: async () => { if (!releaseCli) releaseCli = await cli.acquire!(eff.runtime, 1, controller.signal, eff.cliModel); },
+        reacquire: async () => { if (!releaseCli) releaseCli = await cli.acquire!(eff.runtime, 1, controller.signal, eff.cliModel, slotWait); },
       });
     }
     this.emitTask(this.store.updateTask(id, { status: "running", runtime: viaCli ? eff.runtime : "builtin", model: viaCli ? eff.cliModel ?? "" : agent.model }));
@@ -485,7 +535,22 @@ export class Runtime {
           if (!this.store.getTask(id)) return;
           this.store.updateTask(id, { cost: base.cost + u.cost, inputTokens: base.inputTokens + u.inputTokens, outputTokens: base.outputTokens + u.outputTokens });
         };
+        const cliRunner = this.cli;
+        const beforeSpawn = async () => {
+          if (this.memoryGate?.()) {
+            releaseCli?.(); releaseCli = null;
+            do {
+              await this.awaitMemory(id, controller.signal);
+              releaseCli = await cliRunner.acquire?.(eff.runtime, 1, controller.signal, eff.cliModel, slotWait) ?? null;
+              if (!this.memoryGate()) break;
+              releaseCli?.(); releaseCli = null;
+            } while (true);
+          }
+        };
+        let firstLaunch = true;
         for (;;) {
+          if (!(firstLaunch && adopt)) await beforeSpawn();
+          firstLaunch = false;
           tried.add(`${eff.runtime}|${eff.cliModel}`);
           try {
             last = { cost: 0, inputTokens: 0, outputTokens: 0 };
@@ -511,10 +576,11 @@ export class Runtime {
             releaseCli?.(); releaseCli = null;
             const from = `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`;
             eff = next;
-            this.store.updateTask(id, { runtime: eff.runtime, model: eff.cliModel ?? "" });
+            step(eff, `运行中兜底：${downKind(msg)}`);
+            this.store.updateTask(id, { runtime: eff.runtime, model: eff.cliModel ?? "", route });
             this.hooks.fallback?.(this.store.getTask(id)!, from, `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`, msg);
             netRetry = 0;
-            releaseCli = await this.cli.acquire?.(eff.runtime, 1, controller.signal, eff.cliModel) ?? null;
+            releaseCli = await this.cli.acquire?.(eff.runtime, 1, controller.signal, eff.cliModel, slotWait) ?? null;
             if (controller.signal.aborted) return;
           }
         }
@@ -532,6 +598,7 @@ export class Runtime {
           last = { cost: 0, inputTokens: 0, outputTokens: 0 };
           let next: typeof out;
           try {
+            await beforeSpawn();
             next = await this.cli.run({ ...task, input: more }, eff, { system, signal: controller.signal, heartbeat: () => this.touch(id), progress: (t) => progress([...(sofar ?? []), ...t]), usage }).finally(() => { if (timer) clearTimeout(timer); });
           } catch (err) {
             if (controller.signal.aborted) return;

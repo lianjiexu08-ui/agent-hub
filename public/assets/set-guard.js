@@ -46,7 +46,7 @@ document.addEventListener("click", (e) => { if (!$("#notifPanel").contains(e.tar
 notify.on(renderBell);
 
 // ======================= 设置页扩展：标签页 + 通知 / 预算 / 安全护栏 =======================
-const SETTINGS_TABS = [["run", "运行与模型", ["模型接入", "模型"]], ["integrations", "集成与通知", ["GitHub", "Linear", "通知"]], ["safety", "预算与安全", ["预算", "安全护栏"]]];
+const SETTINGS_TABS = [["run", "运行与模型", ["模型接入", "模型"]], ["integrations", "集成与通知", ["GitHub", "Linear", "Multica", "通知"]], ["safety", "预算与安全", ["预算", "安全护栏"]], ["capacity", "并发与配额", []], ["automation", "自动化", []]];
 sg.tab = "run";
 function numIn(v, on, attrs = {}) { const el = h("input", { type: "number", min: 0, style: "max-width:120px", ...attrs, onchange: (e) => on(Number(e.target.value) || 0) }); el.value = v; return el; }
 function listEditor(arr, onSave, placeholder) {
@@ -111,11 +111,22 @@ function guardSection() {
 }
 const _renderSettings = renderSettings;
 renderSettings = function () {
+  if (holdWhileEditing("#settingsPage", renderSettings)) return;
+  const tabs = () => h("div", { class: "seg", style: "margin-bottom:6px" }, SETTINGS_TABS.map(([v, l]) => h("button", { class: sg.tab === v ? "on" : "", onclick: () => { sg.tab = v; setHash("settings", { tab: v }); renderSettings(); } }, l)));
+  if (sg.tab === "capacity") {
+    fill($("#settingsPage"), h("div", { class: "studio-inner" }, h("div", { class: "ed-head" }, h("h2", {}, "平台设置")), tabs(), capacityPanel()));
+    return;
+  }
+  if (sg.tab === "automation") {
+    fill($("#settingsPage"), h("div", { class: "studio-inner" }, h("div", { class: "ed-head" }, h("h2", {}, "平台设置")), tabs(), h("div", { id: "automationPage" })));
+    renderAutomation();
+    return;
+  }
   _renderSettings();
   const inner = $("#settingsPage .studio-inner");
   if (!inner) return;
   inner.append(...[notifySection(), budgetSection(), guardSection()].flat());
   const tabOf = (label) => SETTINGS_TABS.find((t) => t[2].includes(label))?.[0];
   inner.querySelectorAll(":scope > .ed-section").forEach((s) => { s.style.display = tabOf(s.querySelector(".lbl b")?.textContent) === sg.tab ? "" : "none"; });
-  inner.querySelector(".ed-head")?.after(h("div", { class: "seg", style: "margin-bottom:6px" }, SETTINGS_TABS.map(([v, l]) => h("button", { class: sg.tab === v ? "on" : "", onclick: () => { sg.tab = v; setHash("settings", { tab: v }); renderSettings(); } }, l))));
+  inner.querySelector(".ed-head")?.after(tabs());
 };

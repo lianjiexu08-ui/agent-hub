@@ -135,7 +135,13 @@ export type McpServer = z.infer<typeof McpServerSchema>;
 export type TaskStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
 export type TaskSource = "api" | "delegate" | "bus" | "issue" | "qa" | "assistant";
 
+export interface RunRoute {
+  host: string;
+  configured: { runtime: string; model: string };
+  steps: { at: string; runtime: string; model: string; reason: string }[];
+}
 export interface Task {
+  route?: RunRoute | null;
   id: string;
   agent: string;
   input: string;

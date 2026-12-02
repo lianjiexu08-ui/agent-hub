@@ -10,10 +10,9 @@ import { Settings } from "../src/settings.ts";
 import { Notifier } from "../src/notify.ts";
 import { GitHub } from "../src/github.ts";
 import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
-import { tmpWs } from "./helpers.ts";
+import { OfflineWorkspace as Workspace, tmpWs } from "./helpers.ts";
 
 const created: { path: string; body: Record<string, unknown> }[] = [];
 const existing = new Set(["me/taken"]);

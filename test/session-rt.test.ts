@@ -9,26 +9,21 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/db.ts";
-import { Runtime, type CliExecutor } from "../src/runtime.ts";
+import { type CliExecutor } from "../src/runtime.ts";
 import { Settings } from "../src/settings.ts";
-import { Notifier } from "../src/notify.ts";
-import { GitHub } from "../src/github.ts";
-import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
-import { Work } from "../src/work.ts";
 import { CliRunner } from "../src/cli.ts";
 import { AgentSchema, type Task } from "../src/types.ts";
-import { tmpWs } from "./helpers.ts";
+import { setupWork } from "./helpers.ts";
 
 const GOOD = "从 CSV 批量创建工作项。\n\n验收标准：\n- 支持标题、描述、负责人、优先级四列\n- 格式错误的行给出行号提示，其余行照常导入\n- 一次最多 500 行";
 
 function setup() {
   const sessions: ({ id: string; resume: boolean } | null)[] = [];
-  const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "dev", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro" }));
-  const settings = new Settings(store);
-  const runtime = new Runtime(store, { create: async () => { throw new Error("不应调用内置模型"); } }, { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
+  const { store, runtime, work } = setupWork({
+    agents: [{ name: "developer", description: "dev", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro" }],
+    llm: { create: async () => { throw new Error("不应调用内置模型"); } },
+    maxConcurrency: 2, maxDepth: 1, maxHops: 1, simulate: true,
+  });
   const cli: CliExecutor = {
     run: async (task, agent) => {
       sessions.push(work.sessionFor(task, agent));

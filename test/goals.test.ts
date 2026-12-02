@@ -2,32 +2,13 @@
  * 目标：拆分计划建出来的一组工作项。按批挂上、汇总进度 / 花费 / 用时 / 一次通过率、
  * 文件对照（范围外、撞车）、暂停与取消。
  */
-import { test, after } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Store } from "../src/db.ts";
-import { Runtime } from "../src/runtime.ts";
-import { Settings } from "../src/settings.ts";
-import { Notifier } from "../src/notify.ts";
-import { GitHub } from "../src/github.ts";
-import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
-import { Work } from "../src/work.ts";
-import { QA } from "../src/qa.ts";
-import { simulatedLLM } from "../src/simulate.ts";
-import { AgentSchema } from "../src/types.ts";
 import { goalFiles, summarize, type Goal, type GoalIssue } from "../src/goals.ts";
-import { tmpWs } from "./helpers.ts";
+import { setupWork } from "./helpers.ts";
 
-const qas: QA[] = [];
-after(() => qas.forEach((q) => q.stop()));
 function setup() {
-  const store = new Store(":memory:");
-  for (const name of ["developer", "tester"]) store.upsertAgent(AgentSchema.parse({ name, description: name }));
-  const settings = new Settings(store);
-  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5, 15], reviewFailRate: 0 }), { maxConcurrency: 8, maxDepth: 3, maxHops: 3 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
-  const qa = new QA(store, runtime, settings, (id) => work.proj(id), true, { stepMs: 2 });
-  work.qa = qa; qas.push(qa);
+  const { store, runtime, work } = setupWork({ agents: ["developer", "tester"], simulate: true, qa: true });
   const p = work.saveProject({ name: "演示", key: "GL" });
   return { store, runtime, work, p };
 }
@@ -64,6 +45,10 @@ test("汇总：做完几张、在第几批、花费含拆单、一次通过率�
   assert.deepEqual(x.needYou, [{ key: "K-3", reason: "改了 .github" }]);
   assert.deepEqual(x.checks, { pass: 1, total: 1 });
   assert.equal(x.status, "active");
+  for (const to of ["qa", "human"]) {
+    const pending = { ...its[1], wait: { to, reason: "已合并，验收未结束" } };
+    assert.equal(summarize({ ...g, issueIds: [2] }, [pending]).status, "active");
+  }
   assert.equal(summarize(g, its.map((i) => ({ ...i, status: "done" }))).status, "done");
 });
 

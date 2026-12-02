@@ -58,8 +58,6 @@ export const MAX_CYCLES = 3;
 export const MAX_FIXES = 3;
 export const ME = "我";
 export const TERMINAL = new Set(["completed", "failed", "cancelled"]);
-/** 可用内存低于这个数（MB）就不开新运行：再开一张单起开发服务、跑测试，整机就进换页卡死（12-02 负载冲到 180） */
-export const MEM_LOW_MB = 4096;
 /** 智能体拉起的单个进程超过这个数（MB）就在工作项里提醒一次（12-02 OPS-497 vitest --root / 吃到 7 GB）。不结束它：可能是确实需要的大任务 */
 export const HOG_MB = 4096;
 export const now = () => new Date().toISOString();
@@ -71,7 +69,8 @@ export interface Issue {
   assignee: string | null; labels: string[]; parentId: number | null; createdBy: string; createdAt: string; updatedAt: string;
   github: { number: number; state: "open" | "closed"; syncedAt: string; /** 是否已打上「待审核」标签 */ reviewed?: boolean } | null;
   /** creator / assignee 是 Linear 侧的真名，只读镜像：Hub 的 assignee 是智能体名，两者不能互相覆盖 */
-  linear: { id: string; identifier: string; url: string; state: "open" | "closed"; stateId?: string; priority?: number; syncedAt: string; localStatus?: string; creator?: { id: string; name: string } | null; assignee?: { id: string; name: string } | null;
+  multica?: { id: string; identifier: string; workspace: string; project: string; status: string };
+  linear: { id: string; identifier: string; url: string; state: "open" | "closed"; hidden?: "deleted" | "archived" | "out_of_scope"; stateId?: string; priority?: number; syncedAt: string; localStatus?: string; creator?: { id: string; name: string } | null; assignee?: { id: string; name: string } | null;
     /** 自动执行记录：claimed = 当前的智能体指派来自自动执行；fired = 本次进入范围已触发过（离开范围后清零）；warned = 运行中离开范围已提示过 */
     auto?: { claimed?: boolean; fired?: boolean; warned?: boolean };
     /** 最近一次按流转规则交接的阶段与轮次，如 "deliver:1"（同一阶段同一轮只交接一次） */
@@ -133,6 +132,7 @@ export interface Issue {
   /** 最近一次验收前的本地验证：在哪个提交上、是否通过（同一提交上合并门禁不再重跑） */
   precheck?: { sha: string; ok: boolean; at: string } | null;
   /** 自动恢复两次仍然卡住，已交给人（下次开始运行或有人处理时清掉） */
+  humanBlock?: { at: string; reason: string } | null;
   stuck?: { at: string; reason: string } | null;
   /**
    * 兜底到其他底座时用的会话（按底座记）：同一张单、同一个智能体、同一轮里再兜底到同一个底座，接着之前的对话，
@@ -163,7 +163,9 @@ export const modelLabel = (t: { runtime?: string | null; model?: string | null }
   t.runtime == null ? null : t.model ? t.model : t.runtime === "builtin" ? "内置" : `${t.runtime} 默认`;
 export interface Comment { id: number; issueId: number; author: string; kind: "user" | "agent" | "lead" | "system"; body: string; runId: string | null; createdAt: string }
 /** 待规划扫描：负责人逐张判断能不能开工 */
-export interface BacklogScan { at: string; doneAt?: string; running: boolean; agent: string; total: number; error?: string; items: { key: string; title: string; verdict: "start" | "wait" | "clarify" | "cancel"; reason: string; waitFor: string[]; /** 判为可以开工、已自动移到待办 */ moved?: boolean }[] }
+export interface BacklogScan { at: string; doneAt?: string; running: boolean; agent: string; total: number; error?: string; /** 分批进度：共几批、完成几批、正在判断哪些单 */ progress?: { batches: number; done: number; judging: string[] }; items: { key: string; title: string; verdict: "start" | "wait" | "clarify" | "cancel"; reason: string; waitFor: string[]; /** 判为可以开工、已自动移到待办 */ moved?: boolean }[] }
+/** 待规划扫描的进度摘要：随 /api/state 下发，看板、首页等处显示进度用（明细仍走 work.backlogScan） */
+export interface BacklogScanBrief { projectId: string; at: string; doneAt?: string; running: boolean; agent: string; total: number; judged: number; moved: number; counts: Record<"start" | "wait" | "clarify" | "cancel", number>; error?: string; progress?: { batches: number; done: number; judging: string[] }; /** 每张单的结论（编号 → 结论），卡片上标出来 */ verdicts: Record<string, "start" | "wait" | "clarify" | "cancel"> }
 export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; /** 等人超过多少分钟后交给负责人代为决定（受保护路径、测试 / CI 没过除外；需求问题 1 分钟就交）；0 = 只等人。缺省 30 */ humanWaitMin?: number; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
 export interface LinearBinding {
   teamId: string; teamKey: string; teamName: string;
@@ -226,9 +228,10 @@ export interface Project {
   sync: {
     mode: "two_way" | "import" | "push" | "off"; importScope: "all" | "label"; importLabel: string; pushNew: boolean; postDeliverable: boolean;
     /** 工作项来源：从哪个系统导入。github = 仓库 issue，linear = Linear 团队 issue，both = 两边都导，manual = 只手动创建 */
-    source?: "github" | "linear" | "manual";
+    source?: "github" | "linear" | "multica" | "manual";
   };
   linear: LinearBinding | null;
+  multica?: import("../multica.ts").MulticaBinding;
   lastSyncAt: string | null; pendingRemote: number; lead: Lead;
   /** previewCmd：在工作项 worktree 里启动本分支预览的命令（拿到 PREVIEW_PORT / PREVIEW_API_PORT / HUB_ISSUE_SLUG），用于浏览器验收 */
   env: { baseUrl: string; preview: string; accounts: string[]; previewCmd?: string };
@@ -311,6 +314,7 @@ export const RESOURCE_RULES = `## 本机资源（多张单共用一台机器）
 - 本机内存紧张时 Hub 会暂缓开新单；单个进程超过 4 GB 会在工作项里提醒。`;
 export const SINGLE_GUIDE = `## 和 Hub 的约定（单会话流程）
 - 五个步骤都在这一个会话里由你完成。不要调用 report_phase 汇报 understand、plan、review——Hub 只在你全部做完时接手。
+- 缺少授权、凭据或必须由人完成的外部操作，且负责人也无法处理时，调用 report_phase(phase="do", result="blocked")，在 note 里写明原因、已尝试的办法和需要人的具体动作，然后结束。不要为等待并发、依赖或临时网络故障上报人工阻塞。
 - 全部确认后调用 report_phase(phase="do")，note 里逐条写明每条验收标准是怎么验证的。Hub 会提交代码并跑项目的验证命令，结果作为这次调用的返回告诉你。**这次调用会一直等到检查结束**：单独调用它，不要和别的工具放在一起，超时设 1 小时（如 // @options: {"timeout_ms":3600000}）。
 - 检查通过就结束，输出最终交付内容（改了什么、怎么验证的、做了哪些假设）；没通过就按返回的失败输出改，改完再调用一次。
 - 描述里每条验收标准后面写了检查方式（拆单时定的）：「命令」Hub 会在工作目录里原样执行，退出码 0 才算过；「测试」要按给的文件和用例名写，Hub 会核对它存在并跑验证命令；「页面操作」合并后由页面验收执行；「评审判断」由合并前的独立评审逐条判断。汇报前按这些方式自己先过一遍。

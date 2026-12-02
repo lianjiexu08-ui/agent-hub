@@ -108,9 +108,22 @@ export abstract class WorkChecks extends WorkTools {
   }
 
   /** report_phase 的处理：校验顺序、门禁、测试、轮次 */
-  protected async reportPhase(task: Task, input: { phase: Phase; result: "pass" | "fail"; note: string }, signal: AbortSignal): Promise<string> {
+  protected async reportPhase(task: Task, input: { phase: Phase; result: "pass" | "fail" | "blocked"; note: string }, signal: AbortSignal): Promise<string> {
     const i = this.getIssue(task.issueId!);
     if (!i) throw new WorkError("工作项不存在");
+    if (i.humanBlock) return "已登记人工阻塞，请结束本次运行，等待人工解除。";
+    if (input.result === "blocked") {
+      if (input.phase !== "do" || i.status !== "in_progress" || i.phase !== "do" || this.activeRun(i.id)?.id !== task.id) throw new WorkError("只有当前执行运行可以上报人工阻塞");
+      const reason = input.note.trim();
+      if (!reason) throw new WorkError("请说明阻塞原因和需要人工执行的动作");
+      i.humanBlock = { at: now(), reason: reason.slice(0, 1500) };
+      const active = i.phases.findLast((r) => r.result === "active");
+      if (active) { active.result = "blocked"; active.note = i.humanBlock.reason; active.endedAt = i.humanBlock.at; }
+      this.save(i);
+      this.addComment(i.id, task.agent, "agent", `阻塞 · 需人工介入：${i.humanBlock.reason}`, task.id);
+      this.track(i.id); this.emit("issue");
+      return "已推送到首页「要你处理」。请结束本次运行，无需再提交或重试。";
+    }
     // 单会话流程：需求理解、计划、评审都在会话里自己完成，Hub 只接「执行完成」这一次汇报
     if (input.phase !== "do" && input.phase !== "test") return `这个流程里「${PHASE_LABEL[input.phase] ?? input.phase}」在你自己的会话里完成，不用向 Hub 汇报。按「单会话交付流程」把五个步骤都做完，最后调用一次 report_phase(phase="do")。`;
     let rec = i.phases.findLast((r) => r.result === "active");

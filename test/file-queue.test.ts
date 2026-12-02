@@ -1,32 +1,13 @@
 /**
  * 拆单第三步：开工前按文件边界排队——要改的文件正被别的单改着就等它合并，合并后自动开始。
  */
-import { test, after } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Store } from "../src/db.ts";
-import { Runtime } from "../src/runtime.ts";
-import { Settings } from "../src/settings.ts";
-import { Notifier } from "../src/notify.ts";
-import { GitHub } from "../src/github.ts";
-import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
-import { Work } from "../src/work.ts";
-import { QA } from "../src/qa.ts";
-import { simulatedLLM } from "../src/simulate.ts";
-import { AgentSchema } from "../src/types.ts";
 import { classify } from "../src/handoff.ts";
-import { tmpWs } from "./helpers.ts";
+import { setupWork } from "./helpers.ts";
 
-const qas: QA[] = [];
-after(() => qas.forEach((q) => q.stop()));
 function setup() {
-  const store = new Store(":memory:");
-  for (const name of ["developer", "tester"]) store.upsertAgent(AgentSchema.parse({ name, description: name }));
-  const settings = new Settings(store);
-  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5, 15], reviewFailRate: 0 }), { maxConcurrency: 8, maxDepth: 3, maxHops: 3 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
-  const qa = new QA(store, runtime, settings, (id) => work.proj(id), true, { stepMs: 2 });
-  work.qa = qa; qas.push(qa);
+  const { store, runtime, work } = setupWork({ agents: ["developer", "tester"], simulate: true, qa: true });
   const p = work.saveProject({ name: "演示", key: "FQ" });
   return { store, runtime, work, p };
 }

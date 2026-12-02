@@ -26,6 +26,8 @@ export interface LinearUser {
   name: string;
 }
 export interface LinearIssue {
+  trashed?: boolean | null;
+  archivedAt?: string | null;
   id: string;
   identifier: string;
   title: string;
@@ -168,8 +170,8 @@ export class Linear {
       const d: { team: { issues: { nodes: Node[]; pageInfo?: { hasNextPage: boolean; endCursor: string | null } } } | null } = await this.gql(
         `query TeamIssues($id: String!, $after: String, $filter: IssueFilter) {
           team(id: $id) {
-            issues(first: 100, after: $after, filter: $filter) {
-              nodes { id identifier title description priority url updatedAt state { id name type position } creator { id name } assignee { id name } labels { nodes { name } } }
+            issues(first: 100, includeArchived: true, after: $after, filter: $filter) {
+              nodes { id identifier title description priority url updatedAt trashed archivedAt state { id name type position } creator { id name } assignee { id name } labels { nodes { name } } }
               pageInfo { hasNextPage endCursor }
             }
           }

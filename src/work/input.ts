@@ -5,7 +5,7 @@
 import type { Agent} from "../types.ts";
 import { isTransientError, quotaReset} from "../transient.ts";
 import { randomUUID } from "node:crypto";
-import { MEM_LOW_MB, TERMINAL, describeTool, now} from "./core.ts";
+import { TERMINAL, describeTool, now} from "./core.ts";
 import type { Task } from "../types.ts";
 import { AREA_SKILLS, devArea } from "../roles.ts";
 import { DEFAULT_SKILLS } from "../settings.ts";
@@ -80,7 +80,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (task.issueId == null || task.parentId !== null) return null;
     const i = this.getIssue(task.issueId);
     // 正在等人回答（需求确认等）时不催
-    if (!i || i.lifecycleDone || !i.phase) return null;
+    if (!i || i.humanBlock || i.lifecycleDone || !i.phase) return null;
     const n = (this.nudges.get(task.id) ?? 0) + 1;
     this.nudges.set(task.id, n);
     if (n > 3) return null;
@@ -128,7 +128,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (waiting.length && ["todo", "backlog"].includes(i.status)) return { text: "等依赖", tone: "wait", title: `等 ${waiting.map((d) => d.key).join("、")} 完成` };
     if (this.settings.get().paused && !this.activeRun(i.id) && i.status !== "done" && i.status !== "canceled" && i.status !== "backlog") return { text: "已暂停", tone: "wait", title: "Hub 暂停了流转，继续后接着推" };
     if (this.pauseStarts && i.assignee && i.status === "todo") return { text: "重启后开始", tone: "wait" };
-    if (i.hold?.kind === "memory" && i.status === "todo") return { text: "等内存", tone: "wait", title: `本机可用内存不足 ${Math.round(MEM_LOW_MB / 1024)} GB，暂缓开新单，内存回来后自动开始` };
+    if (i.hold?.kind === "memory" && i.status === "todo") return { text: "等内存", tone: "wait", title: "机器内存保护：暂缓开新单，内存恢复后自动开始" };
     if (i.hold?.kind === "slot" && i.status === "todo") return { text: "等名额", tone: "wait", title: `同时进行中的工作项已满（${this.settings.get().concurrency.issues} 个），有单结束就自动开始` };
     const last = runs.at(-1);
     const quota = i.status === "todo" && last?.status === "failed" ? quotaReset(last.error, new Date(last.updatedAt)) : null;

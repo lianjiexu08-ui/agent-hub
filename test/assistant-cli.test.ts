@@ -97,7 +97,7 @@ function setup(opts: { cli?: boolean; llm?: LLM } = {}) {
   const calls: Call[] = [];
   const cli = new CliChat({ bin: async () => (opts.cli === false ? null : "/usr/local/bin/claude"), hubUrl: () => "http://127.0.0.1:1", taskToken: (id) => `tok-${id}`, tmpDir: "/tmp/agent-hub-test-butler" });
   assistant.cli = cli;
-  return { store, settings, assistant, cli, calls };
+  return { store, settings, work, assistant, cli, calls };
 }
 
 test("解析 claude -p 的 JSON 结果；未登录给出明确原因", () => {
@@ -123,7 +123,7 @@ test("没有 API 连接也没有 Claude Code：退回规则回复，并说明原
 });
 
 test("没有 API 连接时走本机长驻 Claude Code：只开放管家工具，卡片照常生成，后续轮次复用进程", async () => {
-  const { assistant, cli } = setup();
+  const { assistant, cli, work } = setup();
   assert.equal((await assistant.engine()).kind, "cli");
   const procs: Live[] = [];
   let turn = 0;
@@ -154,7 +154,8 @@ test("没有 API 连接时走本机长驻 Claude Code：只开放管家工具，
   assert.equal(procs[0].inputs[1], "优先级改成高");
 
   // 用户在卡片上点了创建：下一轮把状态变化告诉它
-  assistant.updateCard(1, { created: true });
+  const plan = conv[1].card!;
+  await work.confirmPlan(plan.planId, { items: plan.items.map((x: { title: string }) => ({ ...x, assignee: null, on: true })) });
   await assistant.butler("好了吗");
   assert.match(procs[0].inputs[2], /（卡片状态更新）\n- 拆分计划（博客列表页）：已创建/);
   assert.match(procs[0].inputs[2], /好了吗$/);

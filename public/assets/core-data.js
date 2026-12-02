@@ -1,6 +1,6 @@
 // ======================= 数据层：后端状态缓存 + RPC =======================
 /** S 是 GET /api/state 的快照；修改通过 RPC，完成后重新拉取并通知各视图刷新 */
-let S = { projects: [], syncLogs: {}, issues: [], agents: [], skills: [], settings: null, qa: { runs: [], settings: {}, browsers: [], browserReady: false, engine: null, deveyeInstalled: false }, auto: { rules: {}, jobs: [], log: [], state: {} }, notifications: [], knowledge: [], costs: [], attention: [], health: [], butler: [], tools: [], mcpServers: [], runtimes: null, simulate: false };
+let S = { projects: [], syncLogs: {}, issues: [], agents: [], skills: [], settings: null, qa: { runs: [], settings: {}, browsers: [], browserReady: false, engine: null, deveyeInstalled: false }, auto: { rules: {}, jobs: [], log: [], state: {} }, notifications: [], knowledge: [], costs: [], backlogScans: [], attention: [], health: [], butler: [], tools: [], mcpServers: [], runtimes: null, simulate: false };
 const simulateMode = () => S?.simulate === true;
 const dataListeners = new Set();
 async function rpc(method, ...args) {
@@ -40,6 +40,8 @@ const issuesApi = {
   projects: () => S.projects,
   project: (id) => S.projects.find((p) => p.id === id) ?? null,
   syncLog: (id) => S.syncLogs[id] ?? [],
+  /** 待规划扫描的进度摘要（没扫过返回 null）；明细走 rpc("work.backlogScan") */
+  backlogScan: (id) => (S.backlogScans ?? []).find((x) => x.projectId === id) ?? null,
   leadActivity: (id) => (S.projects.find((p) => p.id === id)?.lead.activity ?? []).slice().reverse(),
   attention: (pid) => S.attention.filter((a) => !pid || a.issue.projectId === pid),
   health: () => S.health,

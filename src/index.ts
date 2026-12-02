@@ -285,7 +285,7 @@ const restartNow = () => {
 
 const uploads = new Uploads(store, join(dataDir, "uploads"));
 assistant.uploads = uploads;
-const api = buildApi({ store, runtime, settings, notifier, work, qa, automation, assistant, simulate, reload, restart, cancelRestart, restartState, uploads });
+const api = buildApi({ dataDir, store, runtime, settings, notifier, work, qa, automation, assistant, simulate, reload, restart, cancelRestart, restartState, uploads });
 // 上次「空闲时重启」挂起的工作项：等服务就绪后自动开始
 setTimeout(() => { const n = work.resumeParked(); if (n) console.log(`[系统] 恢复了 ${n} 个因重启挂起的工作项`); }, 2000).unref();
 // 访问控制：账号登录（HUB_USER / HUB_PASSWORD，未设置密码时用 HUB_TOKEN 作密码）；HUB_TOKEN 同时留给 API / MCP 用。

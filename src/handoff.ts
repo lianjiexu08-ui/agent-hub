@@ -47,6 +47,7 @@ export interface Facts {
   retryLimit: number;
   canBoost: boolean;
   /** 自动恢复两次仍然卡住，已交给人 */
+  humanBlock?: string;
   stuck: string | null;
   pr: { number: number; state: string; guard: string | null; reviewed: boolean; local: boolean; ciFailing: boolean } | null;
   seniorSkipped: boolean;
@@ -101,6 +102,7 @@ function classifyNow(f: Facts): Wait {
   const none = (code: string, reason: string): Wait => ({ to: "none", owner: "", code, reason, dueMin: null });
 
   if (f.status === "done" || f.status === "canceled") return none("closed", f.status === "done" ? "已完成" : "已取消");
+  if (f.humanBlock) return human("human-block", f.humanBlock, false);
   // 从 Linear 导入、没有指派智能体、Hub 也没跑过的：人在 Linear 上处理的单，不是 Hub 流程里的，不算卡住、不等人
   if (!f.assignee && !f.run && !f.lifecycleDone && !f.lastRun && (f.status === "in_review" || f.status === "in_progress"))
     return none("unowned", "没有指派智能体，在 Linear 上由人处理，Hub 不接手");

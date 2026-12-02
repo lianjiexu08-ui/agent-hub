@@ -70,7 +70,9 @@ export function summarize(g: Goal, issues: GoalIssue[]): GoalSummary {
   const done = live.filter(issueDone);
   const batch = g.layers.findIndex((l) => l.some((id) => { const i = byId.get(id); return i && i.status !== "canceled" && !issueDone(i); }));
   const starts = its.flatMap((i) => i.phases.map((p) => Date.parse(p.startedAt))).filter(Number.isFinite);
-  const allDone = live.length > 0 && done.length === live.length;
+  // 合并解开下一批的依赖，但合并之后还可能在做页面验收，或在等人决定。
+  const allDone = live.length > 0 && done.length === live.length && live.every((i) =>
+    i.status === "done" || i.leadAccepted || !i.wait || (i.wait.to === "none" && !i.wait.code?.startsWith("orphan")));
   const ends = its.flatMap((i) => [i.pr?.mergedAt, ...i.phases.map((p) => p.endedAt)]).filter((x): x is string => !!x).map(Date.parse).filter(Number.isFinite);
   const t0 = starts.length ? Math.min(...starts) : null;
   const t1 = allDone && ends.length ? Math.max(...ends) : Date.now();

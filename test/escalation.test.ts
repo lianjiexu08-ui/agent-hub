@@ -111,7 +111,9 @@ const CHECKED = { scope: { modify: ["src/a.ts"], add: [], keep: [] }, checks: [{
 
 test("小单分流：拆单建的、全是命令 / 测试检查、行数在上限内的单改用便宜模型", async () => {
   const s = setup({ agent: OPUS, small: SMALL, escalation: { on: true, runtime: "claude-code", model: "claude-opus-5-5", reworks: 2 } });
-  await s.run(CHECKED);
+  const r = await s.run(CHECKED);
+  assert.equal(r.task.route?.configured.model, OPUS.cliModel);
+  assert.match(r.task.route!.steps[0].reason, /小单分流.*200/);
   assert.equal(s.used[0], "pi deepseek/deepseek-v4-pro");
 });
 
@@ -127,6 +129,7 @@ test("小单返工够次数：升级回开发智能体自己的强模型", async
   const s = setup({ agent: OPUS, small: SMALL, escalation: { on: true, runtime: "claude-code", model: "claude-opus-5-5", reworks: 2 } });
   const r = await s.run({ ...CHECKED, reworkLog: [{ kind: "ci", at: "" }, { kind: "senior", at: "" }] });
   assert.equal(s.used[0], "claude-code claude-opus-5-5");
+  assert.match(r.task.route!.steps[0].reason, /返工升级.*2 次/);
   assert.match(r.log(), /⬆ 已经返工 2 次/);
 });
 

@@ -138,6 +138,21 @@ test("管家：breakdown_goal 在后台拆单，完成后计划卡片出现在�
   assert.match(await tool("breakdown_goal", { project: "NR", goal: "x" }), /改用 propose_plan/);
 });
 
+test("目标页：并发提交被拒，拆单失败留下可见原因并释放项目", async () => {
+  const s = setup();
+  const a = new Assistant(s.store, s.runtime, s.work, s.settings, () => simulatedLLM(), true);
+  let fail!: (e: Error) => void;
+  s.work.breakdown = () => new Promise((_resolve, reject) => { fail = reject; });
+  a.breakdownGoal("BD", "按状态筛选");
+  assert.deepEqual(a.breakdownProgress(), [{ projectId: s.p.id, goal: "按状态筛选" }]);
+  assert.throws(() => a.breakdownGoal("BD", "另一个目标"), /正在生成/);
+  fail(new Error("读取仓库失败"));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(a.breakdownProgress(), []);
+  assert.equal(a.conversation().at(-1)?.breakdownError?.projectId, s.p.id);
+  assert.match(a.conversation().at(-1)!.text, /读取仓库失败/);
+});
+
 test("创建：计划里的范围与检查方式存进工作项", async () => {
   const s = setup();
   const v = await s.work.create({ projectId: s.p.id, title: "筛选", description: "x", status: "backlog", scope: { modify: ["src/a.ts"], add: [], keep: [] }, checks: [{ text: "能用", check: "cmd", how: "npm test" }] });

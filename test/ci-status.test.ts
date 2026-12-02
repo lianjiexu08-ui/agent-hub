@@ -10,11 +10,10 @@ import { Settings } from "../src/settings.ts";
 import { Notifier } from "../src/notify.ts";
 import { GitHub, summarizeChecks } from "../src/github.ts";
 import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { reworkCount } from "../src/work/core.ts";
 import { simulatedLLM } from "../src/simulate.ts";
-import { tmpWs } from "./helpers.ts";
+import { OfflineWorkspace as Workspace, tmpWs } from "./helpers.ts";
 
 test("汇总 check runs：失败优先，其次未完成；跳过算通过；没有 CI 记为 none", () => {
   const run = (name: string, status: string, conclusion: string | null) => ({ name, status, conclusion });

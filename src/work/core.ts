@@ -80,7 +80,7 @@ export abstract class WorkCore {
   /** tools.ts（构造时调用） */
   protected abstract registerTools(): void;
   /** checks.ts */
-  protected abstract reportPhase(task: Task, input: { phase: Phase; result: "pass" | "fail"; note: string }, signal: AbortSignal): Promise<string>;
+  protected abstract reportPhase(task: Task, input: { phase: Phase; result: "pass" | "fail" | "blocked"; note: string }, signal: AbortSignal): Promise<string>;
   protected abstract afterDo(i: Issue, task: Task): Promise<string | null | { conflict: string[] }>;
   /** deliver.ts */
   protected abstract afterDeliver(i: Issue): Promise<void>;
@@ -222,7 +222,7 @@ export abstract class WorkCore {
   protected waitOf(issueId: number) {
     this.waitCache ??= new Map(this.store.handoffsOpen().map((h) => [h.issueId, h]));
     const h = this.waitCache.get(issueId);
-    return h ? { to: h.to, owner: h.owner, code: h.code, reason: h.reason, since: h.at, due: h.due } : null;
+    return h ? { nextAction: h.rescue, to: h.to, owner: h.owner, code: h.code, reason: h.reason, since: h.at, due: h.due } : null;
   }
   // —— 交付用的状态（字段都放在 core：子类字段在基类构造之后才初始化） ——
   /** 正在等 CI 结果的工作项（交付后由 Hub 自动处理，不需要人操作） */
@@ -292,7 +292,7 @@ export abstract class WorkCore {
     return this.snap;
   }
   protected invalidate() { this.snap = null; this.waitCache = null; this.pin?.runs.clear(); }
-  protected issues(): Issue[] { return this.snapshot().issues; }
+  protected issues(): Issue[] { return this.snapshot().issues.filter((i) => !i.linear?.hidden); }
   protected getIssue(id: number): Issue | undefined { return this.store.docGet<Issue>("issues", id); }
   protected save(i: Issue) { i.updatedAt = now(); this.store.docPut("issues", i.id, i); this.invalidate(); this.queueTrack(i.id); }
 
@@ -381,7 +381,7 @@ export abstract class WorkCore {
       github: i.github && p?.repo ? { ...i.github, url: `https://github.com/${p.repo.fullName}/issues/${i.github.number}`, repo: p.repo.fullName } : null,
       pr: i.pr && p?.repo && !i.pr.local ? { ...i.pr, url: `https://github.com/${p.repo.fullName}/pull/${i.pr.number}` } : i.pr,
       comments: this.comments(i.id).filter((c) => c.kind !== "system").length,
-      runs: runs.length, activeRuns: runs.filter((r) => !TERMINAL.has(r.status)).length, failStreak: this.failStreak(i, runs),
+      runs: runs.length, runningRuns: runs.filter((r) => r.status === "running").length, activeRuns: runs.filter((r) => !TERMINAL.has(r.status)).length, failStreak: this.failStreak(i, runs),
       /** 这张单的运行实际用过哪些模型；canBoost：还能按质量信号升级一次 */
       models: [...new Set(runs.map(modelLabel).filter(Boolean))], canBoost: this.canBoost(i),
       /** 现在在等谁（交接记录）：to 去向 · owner 具体是谁 · reason 原因 · since 从什么时候 · due 最晚什么时候该有结果 */
@@ -560,8 +560,23 @@ export abstract class WorkCore {
     this.emit("comment");
     return c;
   }
+  async unblock(ref: string | number, note: string) {
+    const i = this.find(ref);
+    if (!i.humanBlock || !["in_progress", "todo", "in_review"].includes(i.status)) throw new WorkError("当前没有可解除的人工阻塞");
+    if (this.activeRun(i.id)) throw new WorkError("请等当前运行退出后再继续");
+    if (!note?.trim()) throw new WorkError("请记录处理结果");
+    if (i.status === "in_review") {
+      i.humanBlock = null; this.addComment(i.id, ME, "user", `解除阻塞：${note.trim().slice(0, 1500)}`);
+      this.save(i); this.track(i.id, true); this.emit("issue"); return;
+    }
+    i.humanBlock = null; i.resumeFrom = i.phase ?? "do"; i.phase = null; i.status = "todo";
+    this.addComment(i.id, ME, "user", `解除阻塞：${note.trim().slice(0, 1500)}`);
+    this.save(i); this.track(i.id); this.emit("issue");
+    await this.maybeAutoRun(i, ME);
+  }
   async run(ref: string | number) {
     const i = this.find(ref);
+    if (i.humanBlock) throw new WorkError("请先处理并解除人工阻塞");
     if (!i.assignee) throw new WorkError("先指派一个智能体");
     if (this.activeRun(i.id)) throw new WorkError("已经在执行中", 409);
     const pending = this.depsPending(i);
@@ -590,7 +605,8 @@ export abstract class WorkCore {
       const leadOff = this.proj(i.projectId)?.lead.mode === "off";
       // 自动恢复两次仍然卡住、已交给人的：不管状态如何都要人看（负责人正在代为决定时除外）。
       // 放在「等提测」判断之前——已合并到本地的单卡住了，不能当成在等测试同学
-      if (i.stuck && v.wait?.code === "stuck" && v.wait.to === "human") out.push({ kind: "stuck", issue: v, text: `卡住了：${i.stuck.reason}` });
+      if (i.humanBlock && i.status !== "done" && i.status !== "canceled") out.push({ kind: "human-block", issue: v, text: `阻塞：${i.humanBlock.reason}` });
+      else if (i.stuck && v.wait?.code === "stuck" && v.wait.to === "human") out.push({ kind: "stuck", issue: v, text: `卡住了：${i.stuck.reason}` });
       else if (this.waitingCi.has(i.id)) continue; // Hub 在等 CI，结果出来后自动审核、合并或拦下，不需要人操作
       else if (i.status === "in_review" && this.waitsForTesting(i)) continue;
       else if (i.status === "in_review" && this.seniorRunning.has(i.id)) continue;
@@ -766,6 +782,8 @@ export abstract class WorkCore {
   }
   /** 开始一次运行。resume = 从当前阶段继续（哨兵重启、需求确认后恢复） */
   async startRun(i: Issue, by: string, opts: { resume?: boolean; hops?: number } = {}): Promise<Task | null> {
+    if (this.getIssue(i.id)?.linear?.hidden) return null;
+    if (i.humanBlock) return null;
     // 暂停流转：什么都不开始（续跑也不），继续时由交接记录接着推
     if (this.settings.get().paused) return null;
     // 开工闸门：被拦下就记 hold（在等什么），同一件事只留言一次；都放行了才清掉
@@ -901,6 +919,7 @@ export abstract class WorkCore {
     const i = this.getIssue(task.issueId!);
     if (!i) return;
     this.nudges.delete(task.id);
+    if (i.humanBlock) { this.emit("issue"); return; }
     const key = this.key(i);
     if (task.status !== "failed") i.netRetries = 0;
     if (task.status === "completed" && i.lifecycleDone) {
@@ -910,7 +929,7 @@ export abstract class WorkCore {
         if (this.github.available()) await this.github.comment(p.repo!.fullName, i.github.number, `**${task.agent} 交付：**\n\n${task.result ?? ""}`).catch(() => {});
         this.addComment(i.id, "system", "system", `↗ 交付内容已评论到 GitHub #${i.github.number}`);
       }
-      if (i.linear && p?.linear?.postDeliverable && this.canPushLinear(p)) {
+      if (i.linear && !i.linear.hidden && p?.linear?.postDeliverable && this.canPushLinear(p)) {
         await this.linear.comment(i.linear.id, `**${task.agent} 交付：**\n\n${task.result ?? ""}`).catch(() => {});
         this.addComment(i.id, "system", "system", `↗ 交付内容已评论到 Linear ${i.linear.identifier}`);
       }

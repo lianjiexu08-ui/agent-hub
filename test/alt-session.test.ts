@@ -4,24 +4,14 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Store } from "../src/db.ts";
-import { Runtime } from "../src/runtime.ts";
-import { Settings } from "../src/settings.ts";
-import { Notifier } from "../src/notify.ts";
-import { GitHub } from "../src/github.ts";
-import { Linear } from "../src/linear.ts";
-import { Workspace } from "../src/workspace.ts";
-import { Work } from "../src/work.ts";
-import { simulatedLLM } from "../src/simulate.ts";
-import { AgentSchema, type Task } from "../src/types.ts";
-import { tmpWs } from "./helpers.ts";
+import { type Task } from "../src/types.ts";
+import { setupWork } from "./helpers.ts";
 
 async function setup() {
-  const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "dev", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro" }));
-  const settings = new Settings(store);
-  const runtime = new Runtime(store, simulatedLLM({ delayMs: [5, 15] }), { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
+  const { store, work } = setupWork({
+    agents: [{ name: "developer", description: "dev", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro" }],
+    maxConcurrency: 2, maxDepth: 1, maxHops: 1, simulate: true,
+  });
   const p = work.saveProject({ name: "演示", key: "AS" });
   const v = await work.create({ projectId: p.id, title: "批量导入", description: "从 CSV 导入。\n\n验收标准：\n- 支持四列\n- 错误行提示行号", status: "backlog" });
   const i = work.find(v.key);

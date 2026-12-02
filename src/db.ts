@@ -100,6 +100,7 @@ export class Store {
     if (!cols.some((c) => c.name === "issue_id")) this.db.exec(`ALTER TABLE tasks ADD COLUMN issue_id INTEGER`);
     if (!cols.some((c) => c.name === "priority")) this.db.exec(`ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`);
     // 每次运行实际用的底座和模型（兜底、升级后可能与智能体配置不同）
+    if (!cols.some((c) => c.name === "route")) this.db.exec(`ALTER TABLE tasks ADD COLUMN route TEXT`);
     if (!cols.some((c) => c.name === "runtime")) this.db.exec(`ALTER TABLE tasks ADD COLUMN runtime TEXT`);
     if (!cols.some((c) => c.name === "model")) {
       this.db.exec(`ALTER TABLE tasks ADD COLUMN model TEXT`);
@@ -216,7 +217,8 @@ export class Store {
   handoffClose(issueId: number, outcome: string) {
     this.db.prepare(`UPDATE handoffs SET ended_at = ?, outcome = ? WHERE issue_id = ? AND ended_at IS NULL`).run(now(), outcome, issueId);
   }
-  handoffPatch(id: number, p: { handled?: number; outcome?: string; reason?: string }) {
+  handoffPatch(id: number, p: { handled?: number; outcome?: string; reason?: string; due?: string }) {
+    if (p.due !== undefined) this.db.prepare(`UPDATE handoffs SET due = ? WHERE id = ? AND ended_at IS NULL`).run(p.due, id);
     if (p.handled !== undefined) this.db.prepare(`UPDATE handoffs SET handled = ? WHERE id = ?`).run(p.handled, id);
     if (p.outcome !== undefined) this.db.prepare(`UPDATE handoffs SET outcome = ? WHERE id = ?`).run(p.outcome, id);
     if (p.reason !== undefined) this.db.prepare(`UPDATE handoffs SET reason = ? WHERE id = ?`).run(p.reason, id);
@@ -250,7 +252,7 @@ export class Store {
 
   updateTask(
     id: string,
-    patch: Partial<Pick<Task, "status" | "result" | "error" | "turns" | "inputTokens" | "outputTokens" | "cost" | "runtime" | "model">>,
+    patch: Partial<Pick<Task, "status" | "result" | "error" | "turns" | "inputTokens" | "outputTokens" | "cost" | "runtime" | "model" | "route">>,
   ): Task {
     this.taskVersion++;
     const cols: Record<string, string> = {
@@ -261,6 +263,7 @@ export class Store {
       inputTokens: "input_tokens",
       outputTokens: "output_tokens",
       cost: "cost",
+      route: "route",
       runtime: "runtime",
       model: "model",
     };
@@ -268,7 +271,7 @@ export class Store {
     const vals: (string | number | null)[] = [];
     for (const [k, v] of Object.entries(patch)) {
       sets.push(`${cols[k]} = ?`);
-      vals.push(v as string | number | null);
+      vals.push(k === "route" ? JSON.stringify(v) : v as string | number | null);
     }
     sets.push(`updated_at = ?`);
     vals.push(now(), id);
@@ -502,7 +505,7 @@ export class Store {
 }
 
 /** 任务表里除 messages 之外的列。messages 动辄几十 MB，而 Task 里没有这个字段，SELECT * 等于白读一遍 */
-const TASK_COLS = "id, agent, input, status, result, error, parent_id, root_id, depth, hops, source, priority, turns, input_tokens, output_tokens, cost, runtime, model, issue_id, created_at, updated_at";
+const TASK_COLS = "id, agent, input, status, result, error, parent_id, root_id, depth, hops, source, priority, turns, input_tokens, output_tokens, cost, runtime, model, route, issue_id, created_at, updated_at";
 
 export interface HandoffRow { id: number; issueId: number; seq: number; to: string; owner: string; code: string; reason: string; at: string; due: string | null; rescue: string | null; handled: number; endedAt: string | null; outcome: string | null }
 function rowToHandoff(r: any): HandoffRow {
@@ -527,6 +530,7 @@ function rowToTask(r: any): Task {
     inputTokens: r.input_tokens,
     outputTokens: r.output_tokens,
     cost: r.cost ?? 0,
+    route: r.route ? JSON.parse(r.route) : null,
     runtime: r.runtime ?? null,
     model: r.model ?? null,
     createdAt: r.created_at,

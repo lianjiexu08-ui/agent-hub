@@ -259,15 +259,6 @@ const state = { roots: [], selRoot: null, selNode: null, tree: null, topics: [],
 
 // ---------- 视图切换 ----------
 document.querySelectorAll("nav button[data-view]").forEach((b) => (b.onclick = () => { if (b.dataset.view === "goals") gv.id = null; showView(b.dataset.view); }));
-/** 侧边栏「更多」：展开状态记在本机；当前页面在「更多」里时自动展开，不然看不到自己在哪 */
-function setNavMore(open) {
-  $("#navMoreList").hidden = !open;
-  $("#navMore").setAttribute("aria-expanded", String(open));
-  $("#navMore").classList.toggle("open", open);
-  try { localStorage.setItem("hubNavMore", open ? "1" : ""); } catch { /* 隐私模式 */ }
-}
-$("#navMore").onclick = () => setNavMore($("#navMoreList").hidden);
-setNavMore((() => { try { return localStorage.getItem("hubNavMore") === "1"; } catch { return false; } })());
 
 // ---------- 任务列表 ----------
 async function loadRoots() {
@@ -275,13 +266,14 @@ async function loadRoots() {
   state.roots = await api(`/tasks?roots=1&limit=100${st ? "&status=" + st : ""}`);
   renderRoots();
 }
-/** 这个智能体实际用什么在跑：内置循环报模型名，CLI 底座报底座名与指定的模型 */
-function agentRuntimeLabel(name) {
-  const a = (S.agents ?? []).find((x) => x.name === name);
-  if (!a) return "";
-  const rt = a.runtime ?? "builtin";
-  if (rt === "builtin") return `内置 · ${modelShort(a.model)}`;
-  return `${rtDef(rt).short}${a.cliModel ? ` · ${modelShort(a.cliModel)}` : " · 默认模型"}`;
+const runTargetText = (t) => `${t.runtime} · ${t.model || "底座默认模型"}`;
+function routeBlock(t) {
+  if (!t.route) return h("p", { class: "muted" }, "没有路由和执行节点快照（旧记录或尚未调度）");
+  const r = t.route;
+  return h("div", { class: "panel-box run-route" },
+    h("b", {}, `执行节点：${r.host}`), h("div", {}, `角色默认：${runTargetText(r.configured)}`),
+    t.runtime ? h("div", {}, `${t.status === "pending" ? "已选，等待启动" : "本次底座"}：${runTargetText(t)}`) : null,
+    h("ol", {}, r.steps.map((s) => h("li", {}, h("span", { class: "muted", title: s.at }, new Date(s.at).toLocaleTimeString()), ` · ${s.reason} → ${runTargetText(s)}`))));
 }
 function renderRoots() {
   const list = $("#rootList");
@@ -289,7 +281,7 @@ function renderRoots() {
     ...(state.roots.length ? state.roots.map((t) =>
       h("div", { class: "task-item" + (t.id === state.selRoot ? " sel" : ""), onclick: () => selectRoot(t.id) },
         h("div", { class: "row" }, badge(t.status), h("b", {}, t.agent),
-          agentRuntimeLabel(t.agent) ? h("span", { class: "model-chip", title: "执行这次调用使用的模型与底座" }, agentRuntimeLabel(t.agent)) : null,
+          t.runtime ? h("span", { class: "model-chip", title: "这次运行记录的模型与底座" }, runTargetText(t)) : null,
           t.source !== "api" ? h("span", { class: "tag" }, t.source) : null,
           h("span", { class: "muted", style: "margin-left:auto;font-size:12px" }, ago(t.createdAt))),
         h("div", { class: "input" }, t.input))) : [h("div", { class: "empty" }, "暂无任务")]),
@@ -300,7 +292,7 @@ $("#statusFilter").onchange = loadRoots;
 async function selectRoot(id, nodeId = id) {
   state.selRoot = id;
   state.selNode = nodeId;
-  history.replaceState(null, "", "#task=" + id);
+  history.replaceState(null, "", "#task=" + nodeId);
   renderRoots();
   await loadTree();
   await loadDetail();
@@ -352,6 +344,7 @@ async function loadDetail() {
     kv(["ID", h("code", {}, t.id), "来源", `${t.source} · 深度 ${t.depth} · 总线跳数 ${t.hops}`,
       "用时", `${dur(t)} · ${t.turns} 轮`, "Tokens", `入 ${fmtTok(t.inputTokens)} / 出 ${fmtTok(t.outputTokens)}`,
       "创建", new Date(t.createdAt).toLocaleString()], { style: "margin-top:8px" }),
+    routeBlock(t),
     receiptBlock(t.receipt),
     h("div", { class: "section-title" }, "输入"), h("pre", {}, t.input),
     h("div", {}, t.result ? [h("div", { class: "section-title" }, "结果"), h("pre", {}, t.result)] : null),
@@ -460,7 +453,7 @@ function connect() {
     if (task.id === state.selNode) debounce("detail", loadDetail, 400);
     if (viewActive("center")) debounce("center", renderCenter, 500);
   });
-  es.addEventListener("bus", () => { if ($("#view-bus").classList.contains("active")) debounce("bus", loadTopics); });
+  es.addEventListener("bus", () => { if (viewActive("center") && diagnosticPane === "bus") debounce("bus", loadTopics); });
   // 工作项、测试、自动化等状态变化：重新拉取快照；关键事件给出提示
   es.addEventListener("work", (ev) => {
     const e = JSON.parse(ev.data);
