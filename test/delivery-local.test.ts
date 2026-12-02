@@ -75,3 +75,18 @@ test("本地交付：冲突时撤销合并，本机仓库保持原样", async ()
   assert.equal(git(local, "rev-parse", "HEAD"), head);
   assert.equal(git(local, "status", "--porcelain"), "", "不留半合并状态");
 });
+
+test("本地交付：共享仓库只有一个主干来源——<base> 是 origin/<base> 的符号引用，origin 指向本机仓库（OPS-464）", async () => {
+  const { ws, p, local } = setup();
+  const dir = await ws.prepare(p, "OPS-464");
+  const repo = join(dir, "..", "..", "..", "repos", "x__y");
+  assert.equal(git(repo, "symbolic-ref", "refs/heads/dev"), "refs/remotes/origin/dev", "共享仓库的 dev 不是独立分支");
+  assert.equal(git(repo, "remote", "get-url", "origin"), local, "origin 指向本机仓库，不是 GitHub");
+  // 本机 dev 前进后：agent 在工作目录里 fetch origin / 合并 dev，拿到的都是本机 dev 最新提交
+  writeFileSync(join(local, "later.txt"), "later\n");
+  git(local, "add", "-A"); git(local, "commit", "-m", "本机 dev 前进");
+  git(dir, "fetch", "-q", "origin", "dev");
+  assert.equal(git(repo, "rev-parse", "dev"), git(local, "rev-parse", "dev"), "共享仓库 dev 自动跟上本机 dev");
+  git(dir, "merge", "-q", "--no-edit", "dev");
+  assert.equal(readFileSync(join(dir, "later.txt"), "utf8"), "later\n");
+});

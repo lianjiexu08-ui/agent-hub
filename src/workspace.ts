@@ -123,6 +123,8 @@ export class Workspace {
     // 主干只有一个来源（origin/<base>，由 Hub 从本地主仓拉取），杜绝第二个可被手工改动的本地 <base>
     // （OPS-464：agent 手动「Merge branch 'dev'」用的就是这个无人维护的 refs/heads/dev）。
     if (isLocal(p)) await git(["symbolic-ref", `refs/heads/${base}`, `refs/remotes/origin/${base}`], repo).catch(() => {});
+    // 共享仓库的 origin 也指向本地主仓：否则任何人 `git fetch origin` 都会用 GitHub 的 <base> 覆盖 origin/<base>（OPS-464 复现过）
+    if (isLocal(p)) await git(["remote", "set-url", "origin", p.delivery!.localPath!], repo).catch(() => {});
     const dir = this.dir(p, key);
     // 目录在、却不是 git 工作区（被回收后只剩 Hub 写进去的 .claude / .pi）：清掉重建，不能在里面接着干活
     if (existsSync(dir) && !existsSync(join(dir, ".git"))) {
