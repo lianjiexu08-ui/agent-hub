@@ -657,7 +657,8 @@ export abstract class WorkCore {
     // 已经不在等开工了（比如已交付、在评审）：标记留着只会让界面一直显示熔断
     for (const i of this.issues().filter((x) => x.hold?.kind === "budget" && x.status !== "todo")) { i.hold = null; this.save(i); }
     for (const i of this.issues().filter((x) => x.hold?.kind === "budget" && x.status === "todo" && x.assignee && !this.activeRun(x.id))) {
-      if (await this.startRun(i, "预算恢复")) n++;
+      // 一张单开不起来（准备工作目录失败等）不能挡住后面的，原因写进日志
+      try { if (await this.startRun(i, "预算恢复")) n++; } catch (e) { console.warn(`[预算恢复] ${this.key(i)} 没能开始：${(e as Error).message}`); }
     }
     return n;
   }

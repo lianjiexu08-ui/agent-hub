@@ -493,11 +493,19 @@ ${backlog.map(card).join("\n\n")}`,
         return x && verdict ? [{ key: this.key(x), title: x.title, verdict, reason: String(o.reason ?? "").slice(0, 400), waitFor: (o.waitFor ?? []).map(String).slice(0, 6) }] : [];
       });
       if (!scan.items.length) scan.error = r.status !== "completed" ? `负责人没有跑完（${r.error ?? r.status}）` : "负责人的回复里没有能识别的结果";
+      // 判为可以开工的直接进待办（没指派的给 developer），由开工闸门按依赖 / 名额 / 预算排队；其余的只给建议，等人处理
+      for (const it of scan.items.filter((x) => x.verdict === "start")) {
+        const x = byKey.get(it.key.toUpperCase());
+        if (!x || this.getIssue(x.id)?.status !== "backlog") continue;
+        it.moved = true;
+        void this.update(x.id, { status: "todo", ...(x.assignee ? {} : { assignee: pickDevRole(this.store, x, "developer") }) }, scan.agent)
+          .catch((e) => { it.moved = false; it.reason += `（没能移到待办：${(e as Error).message}）`; });
+      }
     }).catch((e) => { scan.error = (e as Error).message; }).finally(() => {
       scan.running = false;
       scan.doneAt = now();
       const p2 = this.proj(projectId);
-      if (p2 && scan.items.length) this.leadLog(p2, `扫描待规划 ${backlog.length} 张：可以开工 ${scan.items.filter((x) => x.verdict === "start").length}、等依赖 ${scan.items.filter((x) => x.verdict === "wait").length}、要澄清 ${scan.items.filter((x) => x.verdict === "clarify").length}、建议取消 ${scan.items.filter((x) => x.verdict === "cancel").length}`);
+      if (p2 && scan.items.length) this.leadLog(p2, `扫描待规划 ${backlog.length} 张：可以开工 ${scan.items.filter((x) => x.verdict === "start").length}（已移到待办 ${scan.items.filter((x) => x.moved).length}）、等依赖 ${scan.items.filter((x) => x.verdict === "wait").length}、要澄清 ${scan.items.filter((x) => x.verdict === "clarify").length}、建议取消 ${scan.items.filter((x) => x.verdict === "cancel").length}`);
       this.emit("project");
     });
     return scan;

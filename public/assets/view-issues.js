@@ -625,12 +625,12 @@ async function openBacklogScan(rescan = false) {
   const render = () => {
     if (!$("#modal").classList.contains("open") && timer) { clearTimeout(timer); return; }
     const groups = ["start", "wait", "clarify", "cancel"].map((v) => [v, scan.items.filter((x) => x.verdict === v)]);
-    const starts = scan.items.filter((x) => x.verdict === "start" && !done.has(x.key));
+    const starts = scan.items.filter((x) => x.verdict === "start" && !x.moved && !done.has(x.key));
     const row = (it) => h("div", { style: "display:flex;gap:8px;align-items:flex-start;padding:6px 0;border-top:1px solid var(--border)" },
       h("div", { style: "flex:1;min-width:0" },
         h("div", {}, h("a", { href: `#issue=${it.key}`, onclick: () => closeModal() }, it.key), " ", it.title),
         h("div", { class: "muted", style: "font-size:12px" }, it.reason, it.waitFor?.length ? `（等 ${it.waitFor.join("、")}）` : "")),
-      done.has(it.key) ? h("span", { class: "muted", style: "font-size:12px" }, "已处理")
+      done.has(it.key) || it.moved ? h("span", { class: "muted", style: "font-size:12px" }, it.moved ? "已移到待办" : "已处理")
         : it.verdict === "start" ? h("button", { onclick: () => start(it) }, "移到待办")
         : it.verdict === "cancel" ? h("button", { onclick: () => act(it, { status: "canceled" }, "已取消") }, "取消这张")
         : null);
@@ -639,7 +639,7 @@ async function openBacklogScan(rescan = false) {
       scan.running ? h("p", { class: "muted" }, `${scan.agent} 正在逐张看 ${scan.total} 张待规划的单，通常要一两分钟…`)
         : scan.error && !scan.items.length ? h("p", { style: "color:var(--failed)" }, `扫描没有结果：${scan.error}`)
         : h("div", { style: "max-height:60vh;overflow:auto" },
-          h("p", { class: "muted", style: "font-size:12px" }, `${scan.agent} 于 ${ago(scan.doneAt ?? scan.at)} 扫描了 ${scan.total} 张。只是建议，点按钮才会改。`),
+          h("p", { class: "muted", style: "font-size:12px" }, `${scan.agent} 于 ${ago(scan.doneAt ?? scan.at)} 扫描了 ${scan.total} 张。可以开工的已自动移到待办；其余只是建议，点按钮才会改。`),
           ...groups.filter(([, l]) => l.length).map(([v, l]) => h("div", { style: "margin-top:10px" },
             h("div", { style: "font-weight:600" }, h("span", { style: `color:${SCAN_VERDICT[v][1]}` }, SCAN_VERDICT[v][0]), ` ${l.length} 张`), ...l.map(row)))),
       h("div", { class: "modal-foot" },

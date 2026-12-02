@@ -161,7 +161,7 @@ export const modelLabel = (t: { runtime?: string | null; model?: string | null }
   t.runtime == null ? null : t.model ? t.model : t.runtime === "builtin" ? "内置" : `${t.runtime} 默认`;
 export interface Comment { id: number; issueId: number; author: string; kind: "user" | "agent" | "lead" | "system"; body: string; runId: string | null; createdAt: string }
 /** 待规划扫描：负责人逐张判断能不能开工 */
-export interface BacklogScan { at: string; doneAt?: string; running: boolean; agent: string; total: number; error?: string; items: { key: string; title: string; verdict: "start" | "wait" | "clarify" | "cancel"; reason: string; waitFor: string[] }[] }
+export interface BacklogScan { at: string; doneAt?: string; running: boolean; agent: string; total: number; error?: string; items: { key: string; title: string; verdict: "start" | "wait" | "clarify" | "cancel"; reason: string; waitFor: string[]; /** 判为可以开工、已自动移到待办 */ moved?: boolean }[] }
 export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; /** 等人超过多少分钟后交给负责人代为决定（受保护路径、测试 / CI 没过除外；需求问题 1 分钟就交）；0 = 只等人。缺省 30 */ humanWaitMin?: number; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
 export interface LinearBinding {
   teamId: string; teamKey: string; teamName: string;
