@@ -69,7 +69,7 @@ export const ME = "我";
 export const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 /** 可用内存低于这个数（MB）就不开新运行：再开一张单起开发服务、跑测试，整机就进换页卡死（12-02 负载冲到 180） */
 export const MEM_LOW_MB = 4096;
-/** 智能体拉起的单个进程超过这个数（MB）算失控，直接结束（12-02 OPS-497 vitest --root / 吃到 7 GB） */
+/** 智能体拉起的单个进程超过这个数（MB）就在工作项里提醒一次（12-02 OPS-497 vitest --root / 吃到 7 GB）。不结束它：可能是确实需要的大任务 */
 export const HOG_MB = 4096;
 export const now = () => new Date().toISOString();
 
@@ -1977,21 +1977,25 @@ export abstract class WorkCore {
   memAvailable: () => number | null;
   /** 可用内存低于 MEM_LOW_MB：不开新运行 */
   memoryLow(): boolean { const a = this.memAvailable(); return a != null && a < MEM_LOW_MB; }
+  /** 已经提醒过的大进程：每个进程只提醒一次 */
+  protected hogsNoted = new Set<number>();
   /**
-   * 哨兵每轮调用：智能体还在跑、它拉起的某个进程超过 HOG_MB 的，直接结束那个进程（不结束智能体本身），
-   * 在工作项里留言告诉它换个跑法。不等它自己退：等它吃完内存，整机都卡死了
+   * 哨兵每轮调用：智能体还在跑、它拉起的某个进程超过 HOG_MB 的，在工作项里提醒一次（智能体下次读评论能看到），
+   * 不结束它——可能是确实需要的大任务。整机内存紧张时靠「不开新单」兜底（memoryLow）
    */
-  killHogs(find: typeof findHogs = findHogs, kill: (pid: number) => void = (pid) => process.kill(pid, "SIGKILL")): Leftover[] {
+  noteHogs(find: typeof findHogs = findHogs): Leftover[] {
     const list = find((id) => { const t = this.store.getTask(id); return !!t && !TERMINAL.has(t.status); }, HOG_MB);
-    const done: Leftover[] = [];
-    for (const x of list) { try { kill(x.pid); done.push(x); } catch { /* 已退出 */ } }
-    for (const x of done) {
+    const alive = new Set(list.map((x) => x.pid));
+    for (const pid of this.hogsNoted) if (!alive.has(pid)) this.hogsNoted.delete(pid);
+    const fresh = list.filter((x) => !this.hogsNoted.has(x.pid));
+    for (const x of fresh) {
+      this.hogsNoted.add(x.pid);
       const t = this.store.getTask(x.taskId);
       const root = t?.parentId ? this.store.getTask(t.rootId) ?? t : t;
       if (root?.issueId == null) continue;
-      this.addComment(root.issueId, "system", "system", `🛑 结束了 ${t?.agent ?? "智能体"} 拉起的失控进程（${x.rssMb} MB，超过 ${Math.round(HOG_MB / 1024)} GB 上限）：\n- \`${x.cmd.slice(0, 160)}\`\n本机所有工作项共用内存，一个进程吃光会让整机卡死。只跑和改动相关的测试文件，不要用 \`--root /\` 或扫整个仓库的命令；需要全量测试交给 Hub 的验收。`);
+      this.addComment(root.issueId, "system", "system", `⚠ ${t?.agent ?? "智能体"} 拉起的进程占了 ${x.rssMb} MB 内存（超过 ${Math.round(HOG_MB / 1024)} GB）：\n- \`${x.cmd.slice(0, 160)}\`\n本机所有工作项共用内存。如果不是确实需要，只跑和改动相关的测试文件，不要用 \`--root /\` 或扫整个仓库的命令。Hub 不会结束它。`);
     }
-    return done;
+    return fresh;
   }
   /** 已经发过 SIGTERM 的遗留进程（pid → 时间），下一轮还活着就 SIGKILL */
   protected reaped = new Map<number, number>();
@@ -2035,7 +2039,7 @@ export const FLOW_SKILL = "single-session-delivery";
 export const RESOURCE_RULES = `## 本机资源（多张单共用一台机器）
 - 只跑和改动相关的测试文件（如 \`vitest run path/to/x.test.ts\`），不要跑全量，**不要用 \`--root /\`** 或任何扫整个文件系统 / 整个仓库的命令。全量测试交给 Hub 的验收。
 - 不要为了自测起开发服务（nuxt dev / vite）；确实要起，用完立刻关掉。
-- 单个进程超过 4 GB 会被 Hub 直接结束；本机内存紧张时 Hub 会暂缓开新单。`;
+- 本机内存紧张时 Hub 会暂缓开新单；单个进程超过 4 GB 会在工作项里提醒。`;
 export const SINGLE_GUIDE = `## 和 Hub 的约定（单会话流程）
 - 五个步骤都在这一个会话里由你完成。不要调用 report_phase 汇报 understand、plan、review——Hub 只在你全部做完时接手。
 - 全部确认后调用 report_phase(phase="do")，note 里逐条写明每条验收标准是怎么验证的。Hub 会提交代码并跑项目的验证命令，结果作为这次调用的返回告诉你。**这次调用会一直等到检查结束**：单独调用它，不要和别的工具放在一起，超时设 1 小时（如 // @options: {"timeout_ms":3600000}）。

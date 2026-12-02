@@ -105,15 +105,16 @@ test("本机内存不足：不开新单、排队等；内存回来后放行；�
   for (const t of store.listTasks({})) runtime.cancel(t.id);
 });
 
-test("失控进程：结束还在跑的任务拉起的大进程，并在工作项里说明", async () => {
+test("大进程：还在跑的任务拉起的大进程只提醒一次，不结束", async () => {
   const { store, work, runtime, keys } = await setup(10);
   await work["startRun"](work.find(keys[0]), "测试");
   const task = store.listTasks({ issueId: work.find(keys[0]).id, limit: 1 })[0];
-  const killed: number[] = [];
-  const done = work.killHogs((running) => [{ pid: 4242, taskId: task.id, cmd: "node vitest.mjs run --root /", rssMb: 7168 }].filter((x) => running(x.taskId)), (pid) => { killed.push(pid); });
-  assert.deepEqual(killed, [4242]);
-  assert.equal(done.length, 1);
-  assert.match(work.detail(keys[0]).activity.map((a: { body: string }) => a.body).join("\n"), /失控进程（7168 MB/);
+  const find = ((running: (id: string) => boolean) => [{ pid: 4242, taskId: task.id, cmd: "node vitest.mjs run --root /", rssMb: 7168 }].filter((x) => running(x.taskId))) as never;
+  assert.equal(work.noteHogs(find).length, 1);
+  assert.equal(work.noteHogs(find).length, 0, "同一个进程不重复提醒");
+  const log = work.detail(keys[0]).activity.map((a: { body: string }) => a.body).join("\n");
+  assert.match(log, /占了 7168 MB/);
+  assert.match(log, /Hub 不会结束它/);
 
   work.pauseStarts = true;
   for (const t of store.listTasks({})) runtime.cancel(t.id);

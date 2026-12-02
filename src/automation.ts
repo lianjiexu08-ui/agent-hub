@@ -78,10 +78,10 @@ export class Automation {
     setInterval(() => { const j = this.job("j_lead"); if (j?.on) void this.runJob(j); }, opts.leadMs);
     setInterval(() => {
       for (const j of this.jobs()) if (j.on && !["sentinel", "lead"].includes(j.action) && j.nextAt && new Date(j.nextAt) <= new Date()) { j.nextAt = nextRun(j.cron)?.toISOString() ?? null; this.store.docPut("jobs", j.id, j); void this.runJob(j); }
-      // 失控进程（智能体自测吃掉几个 GB）：不等一分钟一次的哨兵，内存涨得比这快
+      // 占内存很大的进程（智能体自测吃掉几个 GB）：提醒一次，不结束
       try {
-        const hogs = this.work.killHogs();
-        if (hogs.length) this.addLog("reap", `结束了 ${hogs.length} 个失控进程（${hogs.map((x) => `${x.rssMb} MB`).join("、")}）`);
+        const hogs = this.work.noteHogs();
+        if (hogs.length) this.addLog("reap", `${hogs.length} 个智能体进程内存超过 4 GB，已在工作项里提醒（${hogs.map((x) => `${x.rssMb} MB`).join("、")}）`);
       } catch { /* 检查失败不影响定时任务 */ }
     }, 15_000);
   }
