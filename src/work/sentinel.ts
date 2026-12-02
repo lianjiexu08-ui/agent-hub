@@ -89,16 +89,18 @@ export abstract class WorkSentinel extends WorkHandoff {
     return { runtime: E.runtime, model: E.model ?? "" };
   }
   /** 运行开始时：已升级的工作项，负责它的智能体换用升级模型（只换底座和模型，角色、提示词、技能不变） */
-  protected agentFor(task: Task, agent: Agent): Agent | null {
+  protected agentFor(task: Task, agent: Agent, explain?: (reason: string) => void): Agent | null {
     if (task.issueId == null || task.parentId !== null || task.source !== "issue") return null;
     const i = this.getIssue(task.issueId);
     if (!i) return null;
     if (i.boost) {
       const b = this.boostTarget(agent.name);
+      explain?.(`返工升级：${i.boost.reason}${b ? "" : "（采用角色默认配置）"}`);
       return b ? { ...agent, runtime: b.runtime, cliModel: b.model } : null;
     }
     // 小单分流：只换开发的模型，返工满次数后照常升级回强模型
     const sm = i.assignee === agent.name ? this.smallTarget(i) : null;
+    if (sm) explain?.(`小单分流：预计 ${i.size} 行，范围已确定，验收项均可用命令或测试检查`);
     return sm ? { ...agent, runtime: sm.runtime, cliModel: sm.model } : null;
   }
   /**
@@ -243,6 +245,10 @@ export abstract class WorkSentinel extends WorkHandoff {
     let migrated = 0;
     for (const i of this.issues()) if ([migrateReworks(i as unknown as Record<string, unknown>), migrateHold(i as unknown as Record<string, unknown>)].some(Boolean)) { this.save(i); migrated++; }
     if (migrated) console.log(`[系统] ${migrated} 张工作项的旧字段（返工次数、开工等待标记）改为新结构`);
+    // 「等空位 / 等内存」只对待办有意义（startQueued 只从待办里挑）：别的状态上留着的是旧数据，卡片会一直显示在排队
+    let stale = 0;
+    for (const i of this.issues()) if ((i.hold?.kind === "slot" || i.hold?.kind === "memory") && i.status !== "todo") { i.hold = null; this.save(i); stale++; }
+    if (stale) console.log(`[系统] 清掉 ${stale} 张非待办工作项上残留的「等空位」标记`);
     const healed = this.healActiveRuns();
     if (healed) console.warn(`修正了 ${healed} 个「在跑却显示待办」的工作项`);
   }
