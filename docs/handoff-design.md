@@ -247,6 +247,23 @@ handoff(issue, {
 
 ### 第三步：删旧规则，合并计数器
 
+**进度（2026-12-02，已完成）**
+
+- `reconcile()` 只修正事实（重开负责人决定、在跑却显示待办、旧数据迁移）；原来 8 个专用恢复循环删除，重启后由 `resumeAfterRestart()` 按交接记录判出的孤儿接着推（记为 resumed，不算进一小时两次的上限）。
+- `ciFixes` / `mergeFixes` / `seniorReviews` / `missingPrFixes` 合成 `reworkLog`（带时间、触发人、人重新放行的 reset）。
+- `budgetHold` / `waitingSlot` / `waitingRestart` / `waitingDeps` / `waitingFiles` 合成 `hold`（kind：slot、memory、budget、restart、deps、files），只在 `startRun` 的闸门里写、开始运行时清；交接判定只看它。
+- 没提交成 PR、合并后页面验收被重启取消，改为交接记录的孤儿（rescue: pr / page-qa）。
+- 「需要你处理」的通知以交接记录为准：球不在人手里不发，转成等人时由 `track()` 统一发一次。
+
+和原方案不同、决定保留的：
+
+| 字段 | 为什么不并 |
+|---|---|
+| `resumeFrom`、`retest`、`pendingQa` | 生命周期不同：`resumeFrom` 在开始运行时清掉，`retest` 要留到生成续跑提示时，`pendingQa` 要等智能体重新汇报时接上同一次验收；合成一个对象反而要处理部分清除 |
+| `mergeApproved`、`seniorSkipped` | 记的是事实（人批准过、评审没放行），交接判定直接读，不是等待标记 |
+| `netRetries`、`ciFixRejects` | 一次重试周期内的临时计数，成功即清零，和返工记录的含义不同 |
+| 「状态只能经 `handoff()` 修改」 | 要防的是改了状态漏记交接；现在每次 `save()` 都会重新判定（`queueTrack`），目的已达到，不再改 20 多处赋值 |
+
 - 逐条删除 `reconcile()` 和哨兵里的专用规则，每删一条确认对应场景仍被覆盖（现有测试保留，改为走新路径）。
 - 来回弹按 4.5 的表生效，7 个计数器改为从历史统计，之后删除字段。
 - 状态只能经 `handoff()` 修改。
