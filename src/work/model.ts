@@ -145,6 +145,8 @@ export interface Issue {
   checks?: PlanCriterion[];
   /** 拆单时预计的改动行数（不含测试与生成文件） */
   size?: number;
+  /** 开工前判断的难易（没有拆单范围的单才判断）：simple 走小单模型 */
+  difficulty?: { level: "simple" | "normal" | "hard"; reason: string; at: string };
   /** 每条验收标准最近一次的检查结果，下标与 checks 对应 */
   checkResults?: (CheckResult | null)[];
   /** 所属目标（拆分计划创建的单才有） */

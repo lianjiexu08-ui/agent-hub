@@ -136,6 +136,11 @@ export class Runtime {
   setLLM(llm: LLM) {
     this.llm = llm;
   }
+  /** 不占智能体槽位的一次性模型调用（判断难易之类的小问题）：返回文本 */
+  async quickAsk(model: string, prompt: string, timeoutMs = 30_000): Promise<string> {
+    const res = await this.llm.create({ model, max_tokens: 400, messages: [{ role: "user", content: prompt }] } as never, { signal: AbortSignal.timeout(timeoutMs) });
+    return (res.content as { type: string; text?: string }[]).filter((b) => b.type === "text").map((b) => b.text ?? "").join("\n");
+  }
 
   /** 供 CLI 底座通过 MCP 桥调用 Hub 的工具（以某个任务的身份） */
   async invokeTool(taskId: string, name: string, input: unknown): Promise<ToolOutput> {

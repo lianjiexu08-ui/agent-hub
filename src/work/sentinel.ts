@@ -111,10 +111,43 @@ export abstract class WorkSentinel extends WorkHandoff {
   smallTarget(i: Issue): { runtime: string; model: string } | null {
     const S = this.cfg(), T = S.smallTickets;
     if (!T?.on || !T.runtime || !S.runtimes[T.runtime]?.template) return null;
-    if (!i.scope || !i.checks?.length || !i.size || i.size > (T.maxLines || 300)) return null;
-    if (!i.checks.every((c) => c.check === "cmd" || c.check === "test")) return null;
     if (i.assignee === "frontend-dev" || devArea(i) === "frontend-dev") return null;
-    return { runtime: T.runtime, model: T.model ?? "" };
+    const target = { runtime: T.runtime, model: T.model ?? "" };
+    // 没拆过单的：看开工前的难易判断
+    if (!i.scope) return i.difficulty?.level === "simple" ? target : null;
+    if (!i.checks?.length || !i.size || i.size > (T.maxLines || 300)) return null;
+    if (!i.checks.every((c) => c.check === "cmd" || c.check === "test")) return null;
+    return target;
+  }
+  /**
+   * 没拆过单的单（Linear 导入、手建）第一次开工前，用便宜模型判断难易，只判一次。
+   * 简单 = 需求明确、改动集中、能用命令或单测验证、不碰迁移 / 鉴权 / 资金 / 并发 / 跨模块重构、不是页面视觉。
+   * 判断失败按普通处理（照旧用智能体自己的模型）
+   */
+  protected async rateDifficulty(i: Issue): Promise<void> {
+    const S = this.cfg(), T = S.smallTickets;
+    // 「第一次」= 这张单之前没有任何运行（开工时会先进「执行」阶段，所以不能看阶段记录）
+    if (this.simulate || !T?.on || i.scope || i.difficulty || this.runsOf(i.id).length) return;
+    if (i.assignee === "frontend-dev" || devArea(i) === "frontend-dev") return;
+    const prompt = [
+      "判断这张开发工作项的难度，决定交给便宜模型还是强模型做。",
+      "simple（便宜模型能做好）：需求和验收标准写得明确；改动集中在一两个文件、一个函数或一处逻辑；能用命令或单元测试验证；不涉及数据库迁移、鉴权与权限、金额计费、并发与幂等、跨模块重构、新架构；不是页面视觉与交互设计。",
+      "hard：需要设计方案、跨多个模块、涉及上面任一高风险领域、或者需求本身还模糊。",
+      "normal：介于两者之间。拿不准时选 normal。",
+      `标题：${i.title}`,
+      i.labels.length ? `标签：${i.labels.join("、")}` : "",
+      `描述：\n${(i.description || "（无）").slice(0, 3000)}`,
+      '只输出一行 JSON：{"level":"simple|normal|hard","reason":"一句话"}',
+    ].filter(Boolean).join("\n\n");
+    try {
+      const text = await this.runtime.quickAsk("claude-haiku-5-5", prompt, 60_000);
+      const o = JSON.parse(text.match(/\{[\s\S]*\}/)?.[0] ?? "{}") as { level?: string; reason?: string };
+      const level = (["simple", "normal", "hard"] as const).find((v) => v === o.level);
+      if (!level) return;
+      i.difficulty = { level, reason: String(o.reason ?? "").slice(0, 200), at: now() };
+      this.save(i);
+      if (level === "simple") this.addComment(i.id, "system", "system", `🪶 开工前判断为简单任务（${i.difficulty.reason}），交给 ${T.runtime} ${T.model ?? ""} 做；返工 ${S.escalation?.reworks || 2} 次会升级回强模型`);
+    } catch { /* 判断失败：按普通处理 */ }
   }
   /** 测试 / 评审未通过、CI 修复、资深评审退回，合计返工了几次 */
   protected reworks(i: Issue) {

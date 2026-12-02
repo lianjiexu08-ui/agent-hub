@@ -62,6 +62,7 @@ export abstract class WorkCore {
   protected abstract pushLinearState(i: Issue): Promise<string | null>;
   /** goals.ts */
   protected abstract goalPaused(i: Issue): boolean;
+  protected abstract rateDifficulty(i: Issue): Promise<void>;
   /** onboard.ts */
   abstract onboardOf(projectId: string): Onboard | null;
   abstract inspectRepo(projectId: string): Promise<Onboard>;
@@ -835,7 +836,8 @@ export abstract class WorkCore {
       this.preparing.add(i.id);
       this.emit("issue");
       try {
-        await this.workspace.prepare(this.proj(i.projectId)!, this.hubKey(i));
+        // 第一次开工：和准备工作目录同时判断难易，简单的交给小单模型（只判一次，不额外耗时）
+        await Promise.all([this.workspace.prepare(this.proj(i.projectId)!, this.hubKey(i)), opts.resume ? null : this.rateDifficulty(i)]);
       } catch (e) {
         const cur = this.getIssue(i.id)!;
         const act = cur.phases.findLast((r) => r.result === "active");
