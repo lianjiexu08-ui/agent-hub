@@ -4,7 +4,7 @@
  */
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { GitHub } from "./github.ts";
 
 interface Proj { id: string; repo: { fullName: string; defaultBranch?: string } | null; delivery?: { baseBranch?: string; mode?: string; localPath?: string } }
@@ -60,9 +60,15 @@ export function diffStat(numstat: string): { files: number; additions: number; d
   return out;
 }
 
+/**
+ * git 只认 cwd 本身这一层的仓库，不往上找：工作目录被回收、只剩 Hub 写的 .claude / .pi 时，
+ * 往上找会找到 Hub 自己的仓库（data/ 在 agent-hub 目录里），`add -A && commit` 就把 Hub 的源码提交了（12-02 OPS-140）。
+ * 这里所有调用的 cwd 都是仓库根目录（工作目录、共享仓库、本机主仓、工作区根），不会是仓库里的子目录
+ */
+export const gitCeiling = (cwd: string) => dirname(resolve(cwd));
 function git(args: string[], cwd: string): Promise<string> {
   return new Promise((res, rej) => {
-    execFile("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile("git", args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_CEILING_DIRECTORIES: gitCeiling(cwd) }, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
       // 有的 git 提示（如 nothing to commit）写在 stdout 里
       if (err) rej(new Error((stderr.trim() || stdout.trim() || err.message).replace(/x-access-token:[^@]+@/g, "x-access-token:***@").slice(0, 400)));
       else res(stdout.trim());
@@ -118,6 +124,11 @@ export class Workspace {
     // （OPS-464：agent 手动「Merge branch 'dev'」用的就是这个无人维护的 refs/heads/dev）。
     if (isLocal(p)) await git(["symbolic-ref", `refs/heads/${base}`, `refs/remotes/origin/${base}`], repo).catch(() => {});
     const dir = this.dir(p, key);
+    // 目录在、却不是 git 工作区（被回收后只剩 Hub 写进去的 .claude / .pi）：清掉重建，不能在里面接着干活
+    if (existsSync(dir) && !existsSync(join(dir, ".git"))) {
+      rmSync(dir, { recursive: true, force: true });
+      await git(["worktree", "prune"], repo).catch(() => {});
+    }
     if (!existsSync(dir)) {
       mkdirSync(join(dir, ".."), { recursive: true });
       await git(["worktree", "add", "-B", `agent/${key.toLowerCase()}`, dir, `origin/${base}`], repo);
@@ -130,6 +141,8 @@ export class Workspace {
   private async commitAndPushUnlocked(p: Proj, key: string, message: string) {
     const dir = this.dir(p, key);
     if (!existsSync(dir)) return null;
+    // 再确认一次这就是工作区本身：不是的话 add -A 会落到别的仓库里
+    if (!existsSync(join(dir, ".git"))) throw new Error(`工作目录 ${dir} 不是 git 工作区（可能被回收了），没有提交。重新开始运行会重建它`);
     const branch = `agent/${key.toLowerCase()}`;
     await git(["add", "-A"], dir);
     // Hub 为 Gemini / pi 写在工作目录里的 MCP 配置含任务令牌，绝不能提交
@@ -204,7 +217,7 @@ export class Workspace {
   /** 在指定目录执行一条 shell 命令（合并后的收尾动作），10 分钟超时 */
   runIn(cwd: string, cmd: string, timeoutMs = 10 * 60_000, env: Record<string, string> = {}): Promise<{ ok: boolean; output: string }> {
     return new Promise((res) => {
-      const ch = spawn("bash", ["-lc", cmd], { cwd, env: { VITEST_MAX_WORKERS: "2", ...process.env, ...env } }); // 同 cli.ts：别让一次测试占满所有核
+      const ch = spawn("bash", ["-lc", cmd], { cwd, env: { VITEST_MAX_WORKERS: "2", ...process.env, GIT_CEILING_DIRECTORIES: gitCeiling(cwd), ...env } }); // 同 cli.ts：别让一次测试占满所有核
       let out = "";
       const t = setTimeout(() => { ch.kill("SIGKILL"); out += `\n（超时 ${Math.round(timeoutMs / 60_000)} 分钟，已终止）`; }, timeoutMs);
       ch.stdout.on("data", (b) => { out = (out + b).slice(-20_000); });

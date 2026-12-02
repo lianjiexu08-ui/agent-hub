@@ -88,8 +88,19 @@ export async function resolveBins(bins: string[], opts: { shell?: string; now?: 
 /** 清空登录 shell 解析缓存（测试或用户手动重新检测时用） */
 export function resetShellCache() { shellCache.clear(); }
 
+/**
+ * 本机装了哪些运行底座、版本和登录状态。
+ * 要跑每个 CLI 的 --version 和 claude auth status，机器忙的时候要十几秒；状态接口每次都要它，
+ * 所以过期后先返回上一份、后台刷新（同一时间只刷一次），只有第一次和 force 才等结果（12-02 首页每分钟卡一次 20 秒）
+ */
+let refreshing: Promise<Awaited<ReturnType<typeof probeRuntimes>>> | null = null;
 export async function detectRuntimes(force = false) {
   if (!force && cache && Date.now() - cache.at < 60_000) return cache.data;
+  refreshing ??= probeRuntimes().finally(() => { refreshing = null; });
+  if (!force && cache) { refreshing.catch(() => {}); return cache.data; }
+  return refreshing;
+}
+async function probeRuntimes() {
   const resolved = await resolveBins(CLIS.map((c) => c.bin));
   const runtimes = await Promise.all(
     CLIS.map(async (c): Promise<RuntimeInfo> => {
