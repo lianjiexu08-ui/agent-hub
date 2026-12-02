@@ -472,7 +472,8 @@ export class CliRunner implements CliExecutor {
       // MCP_TOOL_TIMEOUT：Claude Code 等待 MCP 工具返回的上限，同样要容得下「等测试」「等人确认」
       // 并行的工作项共用本机服务（数据库、端口……）：给出工作项编号，项目可据此隔离（如测试库 s2t_test_s2t_6）
       const issueKey = this.issueKeyFor(task);
-      const hubEnv = { HUB_TASK_ID: task.id, ...(issueKey ? { HUB_ISSUE_KEY: issueKey, HUB_ISSUE_SLUG: issueKey.toLowerCase().replace(/[^a-z0-9]+/g, "_") } : {}) };
+      // VITEST_MAX_WORKERS：vitest 默认按 CPU 核数开工作进程，几张单同时跑测试就是几十个进程（12-02 整机卡死）
+      const hubEnv = { VITEST_MAX_WORKERS: process.env.VITEST_MAX_WORKERS ?? "2", HUB_TASK_ID: task.id, ...(issueKey ? { HUB_ISSUE_KEY: issueKey, HUB_ISSUE_SLUG: issueKey.toLowerCase().replace(/[^a-z0-9]+/g, "_") } : {}) };
       // 输出写进文件而不是管道：Hub 重启时 CLI 不会因为管道断了而退出，新进程接着读这个文件
       const outFile = adopted?.out ?? join(work, "out.jsonl");
       const errFile = adopted?.err ?? join(work, "err.log");

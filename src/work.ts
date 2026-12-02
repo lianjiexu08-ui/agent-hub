@@ -29,7 +29,7 @@ import { backoffMs, isTransientError, quotaReset, balanceExhausted } from "./tra
 export { quotaReset };
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { findLeftovers, reapLeftovers, type Leftover } from "./reaper.ts";
+import { findLeftovers, reapLeftovers, findHogs, memAvailableMb, type Leftover } from "./reaper.ts";
 import { inspectDir, type Onboard, type OnboardItem } from "./onboard.ts";
 import { sandboxAvailable, sandboxProfile, writablePaths } from "./sandbox.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -44,6 +44,10 @@ const MAX_CYCLES = 3;
 const MAX_FIXES = 3;
 const ME = "我";
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
+/** 可用内存低于这个数（MB）就不开新运行：再开一张单起开发服务、跑测试，整机就进换页卡死（12-02 负载冲到 180） */
+export const MEM_LOW_MB = 4096;
+/** 智能体拉起的单个进程超过这个数（MB）算失控，直接结束（12-02 OPS-497 vitest --root / 吃到 7 GB） */
+export const HOG_MB = 4096;
 const now = () => new Date().toISOString();
 
 export interface PhaseRec { cycle: number; phase: Phase; result: "active" | "pass" | "fail" | "blocked" | "cancelled"; note: string; startedAt: string; endedAt: string | null; qaRun?: string }
@@ -310,6 +314,7 @@ export class Work {
     this.linear = deps.linear;
     this.workspace = deps.workspace;
     this.simulate = deps.simulate;
+    this.memAvailable = deps.simulate ? () => null : memAvailableMb;
     runtime.events.on("event", (e: HubEvent) => {
       if (e.type === "task" && e.task.issueId != null && e.task.parentId === null && TERMINAL.has(e.task.status)) {
         // 收尾（交付评论、负责人审核、等 CI、合并）是异步的：计数，空闲重启要等它处理完
@@ -2240,7 +2245,7 @@ export class Work {
     const limit = this.settings.get().concurrency.issues;
     if (limit <= 0) return 0;
     let free = limit - this.activeIssues().length;
-    if (free <= 0) return 0;
+    if (free <= 0 || this.memoryLow()) return 0;
     let n = 0;
     // 先收尾、再开新：越接近做完的越先放行（已过的阶段越多、代码已经交付过的优先），同一档再按优先级。
     // 只按优先级排时，代码早就做完、只差一次验收的单会被一串还没开工的新单挡在后面（12-01 OPS-386）
@@ -2500,6 +2505,16 @@ export class Work {
         i.waitingSlot = true;
         this.save(i);
         this.addComment(i.id, "system", "system", `⏸ 同时进行中的工作项已满（${limit} 个），排队等名额，有单结束就自动开始`);
+        this.emit("issue");
+      }
+      return null;
+    }
+    // 内存不够：不再开新单，排队等名额（续跑照常，做到一半的单不能卡在外面）
+    if (!opts.resume && !this.activeRun(i.id) && this.memoryLow()) {
+      if (!i.waitingSlot) {
+        i.waitingSlot = true;
+        this.save(i);
+        this.addComment(i.id, "system", "system", `⏸ 本机可用内存不足 ${Math.round(MEM_LOW_MB / 1024)} GB（现在 ${this.memAvailable()} MB），先不开新单，内存回来后自动开始`);
         this.emit("issue");
       }
       return null;
@@ -3815,6 +3830,26 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     }
     if (done.length) this.addComment(i.id, "system", "system", `↗ 测试结果${shots.length ? "和截图" : ""}已回填到 ${done.join("、")}`);
   }
+  /** 本机可用内存（MB）；演示模式和非 Linux 返回 null = 不看内存。测试里可以替换 */
+  memAvailable: () => number | null;
+  /** 可用内存低于 MEM_LOW_MB：不开新运行 */
+  memoryLow(): boolean { const a = this.memAvailable(); return a != null && a < MEM_LOW_MB; }
+  /**
+   * 哨兵每轮调用：智能体还在跑、它拉起的某个进程超过 HOG_MB 的，直接结束那个进程（不结束智能体本身），
+   * 在工作项里留言告诉它换个跑法。不等它自己退：等它吃完内存，整机都卡死了
+   */
+  killHogs(find: typeof findHogs = findHogs, kill: (pid: number) => void = (pid) => process.kill(pid, "SIGKILL")): Leftover[] {
+    const list = find((id) => { const t = this.store.getTask(id); return !!t && !TERMINAL.has(t.status); }, HOG_MB);
+    const done: Leftover[] = [];
+    for (const x of list) { try { kill(x.pid); done.push(x); } catch { /* 已退出 */ } }
+    for (const x of done) {
+      const t = this.store.getTask(x.taskId);
+      const root = t?.parentId ? this.store.getTask(t.rootId) ?? t : t;
+      if (root?.issueId == null) continue;
+      this.addComment(root.issueId, "system", "system", `🛑 结束了 ${t?.agent ?? "智能体"} 拉起的失控进程（${x.rssMb} MB，超过 ${Math.round(HOG_MB / 1024)} GB 上限）：\n- \`${x.cmd.slice(0, 160)}\`\n本机所有工作项共用内存，一个进程吃光会让整机卡死。只跑和改动相关的测试文件，不要用 \`--root /\` 或扫整个仓库的命令；需要全量测试交给 Hub 的验收。`);
+    }
+    return done;
+  }
   /** 已经发过 SIGTERM 的遗留进程（pid → 时间），下一轮还活着就 SIGKILL */
   private reaped = new Map<number, number>();
   /**
@@ -4312,6 +4347,11 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   }
 }
 
+/** 本机所有工作项共用 8 核 / 32 GB：自测的跑法要收着点（12-02 OPS-497 vitest --root / 吃到 7 GB，整机卡死） */
+export const RESOURCE_RULES = `## 本机资源（多张单共用一台机器）
+- 只跑和改动相关的测试文件（如 \`vitest run path/to/x.test.ts\`），不要跑全量，**不要用 \`--root /\`** 或任何扫整个文件系统 / 整个仓库的命令。全量测试交给 Hub 的验收。
+- 不要为了自测起开发服务（nuxt dev / vite）；确实要起，用完立刻关掉。
+- 单个进程超过 4 GB 会被 Hub 直接结束；本机内存紧张时 Hub 会暂缓开新单。`;
 /** 单会话流程里 Hub 这边固定的约定（步骤本身写在技能 single-session-delivery 里，可以在界面上改） */
 const FLOW_SKILL = "single-session-delivery";
 const SINGLE_GUIDE = `## 和 Hub 的约定（单会话流程）
@@ -4320,7 +4360,9 @@ const SINGLE_GUIDE = `## 和 Hub 的约定（单会话流程）
 - 检查通过就结束，输出最终交付内容（改了什么、怎么验证的、做了哪些假设）；没通过就按返回的失败输出改，改完再调用一次。
 - 描述里每条验收标准后面写了检查方式（拆单时定的）：「命令」Hub 会在工作目录里原样执行，退出码 0 才算过；「测试」要按给的文件和用例名写，Hub 会核对它存在并跑验证命令；「页面操作」合并后由页面验收执行；「评审判断」由合并前的独立评审逐条判断。汇报前按这些方式自己先过一遍。
 - 不要把实现、测试或评审委托给别的智能体（code-reviewer、security-auditor、tester 等）：合并前 Hub 会安排一次独立评审，重复评审只是多花钱。
-- 没有人看着这次运行：需要别人拍板时调用 ask_lead 当场拿答复，不要停下来等人。`;
+- 没有人看着这次运行：需要别人拍板时调用 ask_lead 当场拿答复，不要停下来等人。
+
+${RESOURCE_RULES}`;
 
 /** 智能体最后一句话是在等别人（决定 / 批准 / 确认 / 提供数据 / 回复）：这种停下来不是没干完，是在等人 */
 const WAITING_FOR_SOMEONE = /(请|需要|等待?|待)[^。\n]{0,24}(负责人|人|你|需求方|管理员|授权|谁)?[^。\n]{0,12}(决定|拍板|批准|确认|回复|答复|回填|提供|指定|授权)|谁能提供|收到[^。\n]{0,20}(批准|决定|证据|数据|答复)前|(仍|尚|还)(无|没有)[^。\n]{0,8}(答复|回复|决定|批准)|决策请求/;

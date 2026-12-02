@@ -84,3 +84,37 @@ test("名额空出时先放行快做完的（代码已交付过、阶段走得�
   await work.startQueued();
   assert.equal(started[0], keys[3], "快做完的先放行");
 });
+
+test("本机内存不足：不开新单、排队等；内存回来后放行；续跑照常", async () => {
+  const { store, work, runtime, keys } = await setup(10);
+  let mem: number | null = 2000;
+  work.memAvailable = () => mem;
+  await work["startRun"](work.find(keys[0]), "测试");
+  assert.equal(work.activeIssues().length, 0, "内存不足不开新单");
+  assert.ok(work.find(keys[0]).waitingSlot);
+  assert.match(work.detail(keys[0]).activity.map((a: { body: string }) => a.body).join("\n"), /可用内存不足/);
+  assert.equal(await work.startQueued(), 0, "内存还没回来，不放行");
+  await work["startRun"](work.find(keys[1]), "测试", { resume: true });
+  assert.equal(work.activeIssues().length, 1, "续跑不受内存闸门影响");
+
+  mem = 9000;
+  assert.equal(await work.startQueued(), 1, "内存回来后放行");
+  assert.equal(work.activeIssues().length, 2);
+
+  work.pauseStarts = true;
+  for (const t of store.listTasks({})) runtime.cancel(t.id);
+});
+
+test("失控进程：结束还在跑的任务拉起的大进程，并在工作项里说明", async () => {
+  const { store, work, runtime, keys } = await setup(10);
+  await work["startRun"](work.find(keys[0]), "测试");
+  const task = store.listTasks({ issueId: work.find(keys[0]).id, limit: 1 })[0];
+  const killed: number[] = [];
+  const done = work.killHogs((running) => [{ pid: 4242, taskId: task.id, cmd: "node vitest.mjs run --root /", rssMb: 7168 }].filter((x) => running(x.taskId)), (pid) => { killed.push(pid); });
+  assert.deepEqual(killed, [4242]);
+  assert.equal(done.length, 1);
+  assert.match(work.detail(keys[0]).activity.map((a: { body: string }) => a.body).join("\n"), /失控进程（7168 MB/);
+
+  work.pauseStarts = true;
+  for (const t of store.listTasks({})) runtime.cancel(t.id);
+});

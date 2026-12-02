@@ -54,3 +54,43 @@ export function reapLeftovers(list: Leftover[], termed: Map<number, number>, now
   }
   return done;
 }
+
+/** 本机可用内存（MB，读 /proc/meminfo 的 MemAvailable）；读不到（非 Linux）返回 null */
+export function memAvailableMb(procDir = "/proc"): number | null {
+  if (process.platform !== "linux" && procDir === "/proc") return null;
+  try {
+    const m = /^MemAvailable:\s+(\d+)\s*kB/m.exec(readFileSync(`${procDir}/meminfo`, "utf8"));
+    return m ? Math.round(Number(m[1]) / 1024) : null;
+  } catch { return null; }
+}
+
+/** 智能体本身（CLI）的进程：不在失控进程之列，结束它等于结束这次运行 */
+const AGENT_CLI = /^(?:\S*\/)?(?:claude|pi|codex|gemini)(?:\s|$)/;
+
+/**
+ * 列出还在跑的任务拉起的、内存超过 limitMb 的进程（智能体自测起的 vitest、nuxt、浏览器……）。
+ * 12-02 OPS-497 跑了 `vitest run --root /`，22 分钟吃到 7 GB，把整机拖进换页、卡死。
+ * 智能体 CLI 自己不算；没带 HUB_TASK_ID 的（人开的终端、Hub 起的预览）不动。
+ */
+export function findHogs(running: (taskId: string) => boolean, limitMb: number, procDir = "/proc"): Leftover[] {
+  if (process.platform !== "linux" && procDir === "/proc") return [];
+  const out: Leftover[] = [];
+  let pids: string[];
+  try { pids = readdirSync(procDir).filter((p) => /^\d+$/.test(p)); } catch { return []; }
+  for (const p of pids) {
+    const pid = Number(p);
+    if (pid === process.pid) continue;
+    let rssMb: number;
+    try { rssMb = Math.round((Number(readFileSync(`${procDir}/${p}/statm`, "utf8").split(" ")[1]) * 4096) / 2 ** 20); } catch { continue; }
+    if (rssMb < limitMb) continue; // 先看内存再读环境变量：绝大多数进程到这里就跳过了
+    let env: string;
+    try { env = readFileSync(`${procDir}/${p}/environ`, "latin1"); } catch { continue; }
+    const m = /(?:^|\0)HUB_TASK_ID=([^\0]+)/.exec(env);
+    if (!m || !running(m[1])) continue;
+    let cmd = "";
+    try { cmd = readFileSync(`${procDir}/${p}/cmdline`, "utf8").replace(/\0/g, " ").trim(); } catch { continue; }
+    if (AGENT_CLI.test(cmd)) continue;
+    out.push({ pid, taskId: m[1], cmd, rssMb });
+  }
+  return out;
+}

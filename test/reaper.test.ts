@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findLeftovers, reapLeftovers } from "../src/reaper.ts";
+import { findLeftovers, reapLeftovers, findHogs, memAvailableMb } from "../src/reaper.ts";
 
 function fakeProc(procs: Record<number, { env: string; cmd: string; pages?: number }>) {
   const dir = mkdtempSync(join(tmpdir(), "hub-proc-"));
@@ -48,4 +48,26 @@ test("先 SIGTERM；30 秒内不重复发；还活着再 SIGKILL；退出了就�
   assert.deepEqual(sent, ["7:SIGTERM", "7:SIGKILL"]);
   reapLeftovers([], termed, 40_000, kill);
   assert.equal(termed.size, 0, "进程没了就不再记着");
+});
+
+test("失控进程：只认还在跑的任务拉起的、超过上限的进程；智能体 CLI 本身、人开的进程、已结束任务的都不算", () => {
+  const GB = 262_144; // statm 第二列是页数，4 KB 一页
+  const dir = fakeProc({
+    201: { env: "HUB_TASK_ID=run", cmd: "node vitest.mjs run --root / x.test.ts", pages: 7 * GB },
+    202: { env: "HUB_TASK_ID=run", cmd: "node vitest.mjs run a.test.ts", pages: GB },
+    203: { env: "HUB_TASK_ID=run", cmd: "claude -p 你被分配了工作项", pages: 5 * GB },
+    204: { env: "HUB_TASK_ID=run", cmd: "/usr/bin/pi -p x", pages: 5 * GB },
+    205: { env: "HOME=/home/x", cmd: "node nuxt.mjs dev --port 8100", pages: 6 * GB },
+    206: { env: "HUB_TASK_ID=done", cmd: "node nuxt.mjs dev", pages: 6 * GB },
+  });
+  const list = findHogs((id) => id === "run", 4096, dir);
+  assert.deepEqual(list.map((x) => x.pid), [201]);
+  assert.equal(list[0].rssMb, 7168);
+});
+
+test("可用内存：读 /proc/meminfo 的 MemAvailable，读不到返回 null", () => {
+  const dir = mkdtempSync(join(tmpdir(), "hub-proc-"));
+  assert.equal(memAvailableMb(dir), null);
+  writeFileSync(join(dir, "meminfo"), "MemTotal:       32000000 kB\nMemFree:         1000000 kB\nMemAvailable:    3145728 kB\n");
+  assert.equal(memAvailableMb(dir), 3072);
 });

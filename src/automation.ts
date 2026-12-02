@@ -78,6 +78,11 @@ export class Automation {
     setInterval(() => { const j = this.job("j_lead"); if (j?.on) void this.runJob(j); }, opts.leadMs);
     setInterval(() => {
       for (const j of this.jobs()) if (j.on && !["sentinel", "lead"].includes(j.action) && j.nextAt && new Date(j.nextAt) <= new Date()) { j.nextAt = nextRun(j.cron)?.toISOString() ?? null; this.store.docPut("jobs", j.id, j); void this.runJob(j); }
+      // 失控进程（智能体自测吃掉几个 GB）：不等一分钟一次的哨兵，内存涨得比这快
+      try {
+        const hogs = this.work.killHogs();
+        if (hogs.length) this.addLog("reap", `结束了 ${hogs.length} 个失控进程（${hogs.map((x) => `${x.rssMb} MB`).join("、")}）`);
+      } catch { /* 检查失败不影响定时任务 */ }
     }, 15_000);
   }
   private emit() { this.runtime.events.emit("event", { type: "work", kind: "auto" } as unknown as HubEvent); }

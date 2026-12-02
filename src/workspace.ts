@@ -193,7 +193,7 @@ export class Workspace {
   /** 在指定目录执行一条 shell 命令（合并后的收尾动作），10 分钟超时 */
   runIn(cwd: string, cmd: string, timeoutMs = 10 * 60_000, env: Record<string, string> = {}): Promise<{ ok: boolean; output: string }> {
     return new Promise((res) => {
-      const ch = spawn("bash", ["-lc", cmd], { cwd, env: { ...process.env, ...env } });
+      const ch = spawn("bash", ["-lc", cmd], { cwd, env: { VITEST_MAX_WORKERS: "2", ...process.env, ...env } }); // 同 cli.ts：别让一次测试占满所有核
       let out = "";
       const t = setTimeout(() => { ch.kill("SIGKILL"); out += `\n（超时 ${Math.round(timeoutMs / 60_000)} 分钟，已终止）`; }, timeoutMs);
       ch.stdout.on("data", (b) => { out = (out + b).slice(-20_000); });
