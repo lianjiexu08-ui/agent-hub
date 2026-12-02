@@ -18,6 +18,7 @@ import { QA, detectDevEye } from "./qa.ts";
 import { CliRunner } from "./cli.ts";
 import { Assistant } from "./assistant.ts";
 import { Automation } from "./automation.ts";
+import { machineMemory, memoryState } from "./host-health.ts";
 import { simulatedLLM } from "./simulate.ts";
 import { buildApi } from "./api.ts";
 import { detectRuntimeModels, detectRuntimes, resetRuntimeCaches } from "./runtimes.ts";
@@ -105,6 +106,11 @@ const runtime = new Runtime(store, llm, {
   maxHops: Number(env("HUB_MAX_HOPS", "3")),
 });
 runtime.forceBuiltin = simulate;
+const memoryGate = () => {
+  const { totalMb, availableMb } = machineMemory();
+  return memoryState(totalMb, availableMb, settings.get().memoryPolicy).reason;
+};
+runtime.memoryGate = memoryGate;
 
 const work = new Work(store, runtime, { notify: notifier, settings, github, linear, workspace, simulate });
 const qa = new QA(store, runtime, settings, (id) => work.proj(id), simulate);
@@ -174,7 +180,8 @@ work.shotDir = resolvePath(dataDir, "tmp", "screenshots");
 // 预先检测 pi 能用的模型：兜底换模型时据此跳过本机没配的供应商
 void detectRuntimeModels("pi").catch(() => {});
 // 中断后续跑：CLI 底座按会话恢复，内置底座装回之前的对话
-cliRunner.sessionFor = (task) => work.sessionFor(task);
+// 带上这次实际用的底座：兜底 / 小单换了底座时，要用这张单在那个底座上的会话，不能拿另一个 CLI 的会话 ID 去续（OPS-567）
+cliRunner.sessionFor = (task, agent) => work.sessionFor(task, agent);
 cliRunner.onSessionStarted = (task, id) => work.sessionStarted(task, id);
 cliRunner.onSandboxDenied = (task, paths) => work.sandboxDenied(task, paths);
 runtime.resumeMessagesFor = (task) => work.resumeMessagesFor(task);
@@ -193,6 +200,7 @@ registerSessionTools(runtime, sessions, async (agent, input, o) => {
 const assistant = new Assistant(store, runtime, work, settings, () => llm, simulate);
 // 没有模型 API 连接时，管家借本机已登录的 Claude Code 回答（检测结果缓存 60 秒，与「执行节点」一致）
 assistant.cli = new CliChat({
+  checkLaunch: () => { const reason = memoryGate(); if (reason) throw new Error(`机器内存保护：${reason}，暂不启动新的管家 CLI`); },
   bin: async () => {
     const cc = (await detectRuntimes()).runtimes.find((r) => r.id === "claude-code");
     return cc?.installed && cc.login?.ok !== false ? cc.path : null;
