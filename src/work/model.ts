@@ -298,3 +298,85 @@ export interface QAPort {
   rejudge?(id: string): string | null;
 }
 
+/** 单会话流程里 Hub 这边固定的约定（步骤本身写在技能 single-session-delivery 里，可以在界面上改） */
+export const FLOW_SKILL = "single-session-delivery";
+/** 本机所有工作项共用 8 核 / 32 GB：自测的跑法要收着点（12-02 OPS-497 vitest --root / 吃到 7 GB，整机卡死） */
+export const RESOURCE_RULES = `## 本机资源（多张单共用一台机器）
+- 只跑和改动相关的测试文件（如 \`vitest run path/to/x.test.ts\`），不要跑全量，**不要用 \`--root /\`** 或任何扫整个文件系统 / 整个仓库的命令。全量测试交给 Hub 的验收。
+- 不要为了自测起开发服务（nuxt dev / vite）；确实要起，用完立刻关掉。
+- 本机内存紧张时 Hub 会暂缓开新单；单个进程超过 4 GB 会在工作项里提醒。`;
+export const SINGLE_GUIDE = `## 和 Hub 的约定（单会话流程）
+- 五个步骤都在这一个会话里由你完成。不要调用 report_phase 汇报 understand、plan、review——Hub 只在你全部做完时接手。
+- 全部确认后调用 report_phase(phase="do")，note 里逐条写明每条验收标准是怎么验证的。Hub 会提交代码并跑项目的验证命令，结果作为这次调用的返回告诉你。**这次调用会一直等到检查结束**：单独调用它，不要和别的工具放在一起，超时设 1 小时（如 // @options: {"timeout_ms":3600000}）。
+- 检查通过就结束，输出最终交付内容（改了什么、怎么验证的、做了哪些假设）；没通过就按返回的失败输出改，改完再调用一次。
+- 描述里每条验收标准后面写了检查方式（拆单时定的）：「命令」Hub 会在工作目录里原样执行，退出码 0 才算过；「测试」要按给的文件和用例名写，Hub 会核对它存在并跑验证命令；「页面操作」合并后由页面验收执行；「评审判断」由合并前的独立评审逐条判断。汇报前按这些方式自己先过一遍。
+- 不要把实现、测试或评审委托给别的智能体（code-reviewer、security-auditor、tester 等）：合并前 Hub 会安排一次独立评审，重复评审只是多花钱。
+- 没有人看着这次运行：需要别人拍板时调用 ask_lead 当场拿答复，不要停下来等人。
+
+${RESOURCE_RULES}`;
+
+/** 智能体最后一句话是在等别人（决定 / 批准 / 确认 / 提供数据 / 回复）：这种停下来不是没干完，是在等人 */
+export const WAITING_FOR_SOMEONE = /(请|需要|等待?|待)[^。\n]{0,24}(负责人|人|你|需求方|管理员|授权|谁)?[^。\n]{0,12}(决定|拍板|批准|确认|回复|答复|回填|提供|指定|授权)|谁能提供|收到[^。\n]{0,20}(批准|决定|证据|数据|答复)前|(仍|尚|还)(无|没有)[^。\n]{0,8}(答复|回复|决定|批准)|决策请求/;
+/** 中断后从哪个阶段继续：测试阶段由「执行」完成时的汇报触发，所以回到执行（代码已在，确认后重新汇报即可） */
+export const resumePoint = (_p: Phase): Phase => "do";
+/** 读 CI 失败的原因，给人看的说法 */
+export function ciReadError(e: unknown): string {
+  const m = (e as Error)?.message ?? String(e);
+  if (/→ (403|404)/.test(m)) return "GitHub 令牌没有读取 CI 的权限：细粒度令牌需要勾选 Actions（Read）";
+  return m.slice(0, 160);
+}
+/** GitHub 合并接口的冲突：405 Pull Request is not mergeable */
+/** 同步主干后 CI 没过：多半是和别的工作项的改动合在一起出了问题，交回开发修 */
+export class CiAfterSync extends Error {
+  failed: string[];
+  constructor(failed: string[]) { super(`把最新主干合进 PR 后 CI 未通过（${failed.join("、")}）`); this.failed = failed; }
+}
+export function isMergeConflict(e: unknown): boolean { return /→ 405|not mergeable|merge conflict/i.test((e as Error)?.message ?? ""); }
+export function globMatch(glob: string, path: string): boolean {
+  const re = new RegExp("^" + glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*\/?/g, "§").replace(/\*/g, "[^/]*").replace(/§/g, ".*") + "$");
+  return re.test(path);
+}
+
+/** 把一次工具调用翻译成人能看懂的一句话 */
+export function describeTool(name: string, input: unknown): string {
+  const a = (input ?? {}) as Record<string, unknown>;
+  const n = name.replace(/^mcp__[^_]+__/, "").toLowerCase();
+  const str = (v: unknown) => String(v ?? "").replace(/\s+/g, " ").trim();
+  const short = (v: unknown, k = 70) => { const t = str(v); return t.length > k ? t.slice(0, k) + "…" : t; };
+  const file = (v: unknown) => str(v).split("/").slice(-2).join("/");
+  if (n.startsWith("browser ")) return `浏览器：${short(name.slice(8), 60)}`;
+  if (n === "browser") return `浏览器：${short(a.command, 60)}`;
+  if (["bash", "run_command", "shell", "exec"].includes(n)) return `运行 ${short(a.command ?? a.cmd)}`;
+  if (["read", "read_file", "view"].includes(n)) return `读 ${file(a.file_path ?? a.path)}`;
+  if (["edit", "multiedit", "str_replace", "write", "write_file", "create"].includes(n)) return `改 ${file(a.file_path ?? a.path)}`;
+  if (["grep", "search_repo", "glob", "find", "ls", "list_files"].includes(n)) return `查找 ${short(a.pattern ?? a.query ?? a.path, 50)}`;
+  if (n === "report_phase") return `汇报「${str(a.phase)}」阶段${a.result === "fail" ? "（不通过）" : ""}`;
+  if (n === "report_case") return `汇报用例 ${str(a.case_id)}：${a.status === "passed" ? "通过" : "未通过"}`;
+  if (n === "call_agent") return `请 ${str(a.agent)} 协助`;
+  if (["task", "agent", "subagent"].includes(n)) return `派子代理：${short(a.description ?? a.prompt, 50)}`;
+  if (n === "load_skill") return `加载技能 ${str(a.id ?? a.skill)}`;
+  if (["webfetch", "web_fetch", "websearch", "web_search"].includes(n)) return `查资料 ${short(a.url ?? a.query, 50)}`;
+  if (n === "todowrite") return "更新待办清单";
+  return `调用 ${name}`;
+}
+
+/**
+ * 从需求理解阶段的汇报里取出验收标准：优先取「验收标准」小节下的条目，没有小节时取所有列表项。
+ * 只保留像标准的句子（不太短、不是问题），最多 8 条。
+ */
+export function pickCriteria(note: string): string[] {
+  const lines = note.split("\n").map((l) => l.trim());
+  const at = lines.findIndex((l) => /验收(标准|条件)|acceptance/i.test(l));
+  const scope = at >= 0 ? lines.slice(at + 1) : lines;
+  const out: string[] = [];
+  for (const l of scope) {
+    if (at >= 0 && out.length && /^(#|【|\*\*)/.test(l) && !/^[-*•]|^\d+[.)、]/.test(l)) break; // 下一个小节
+    const m = l.match(/^(?:[-*•]|\d+[.)、])\s*(.+)$/);
+    if (!m) continue;
+    const t = m[1].replace(/\*\*/g, "").trim();
+    if (t.length < 6 || /[?？]$/.test(t)) continue;
+    out.push(t.slice(0, 200));
+    if (out.length >= 8) break;
+  }
+  return out;
+}

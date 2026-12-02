@@ -2,6 +2,10 @@
  * 哨兵与启动恢复：运行健康、超时处理、失败重试、花费明细、重启后的对账
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
+import type { Agent, Task } from "../types.ts";
+import { devArea} from "../roles.ts";
+import { findLeftovers, reapLeftovers, findHogs, type Leftover } from "../reaper.ts";
+import { HOG_MB, TERMINAL, now, reworkTotal} from "./core.ts";
 import { WorkHandoff } from "./handoff.ts";
 
 import { type Issue, PHASE_LABEL, type Phase, migrateHold, migrateReworks, modelLabel } from "./core.ts";
@@ -76,6 +80,115 @@ export abstract class WorkSentinel extends WorkHandoff {
       : "🛡 哨兵：上次运行失败（非需求问题），自动重试");
     await this.startRun(i, "哨兵");
     return true;
+  }
+  /** 升级后用的底座和模型；没开、底座没配置、或智能体本来就在用它时返回 null */
+  protected boostTarget(agent: string | null | undefined): { runtime: string; model: string } | null {
+    const S = this.cfg(), E = S.escalation, a = agent ? this.store.getAgent(agent) : null;
+    if (!a || !E?.on || !E.runtime || !S.runtimes[E.runtime]?.template) return null;
+    if ((a.runtime ?? "builtin") === E.runtime && (a.cliModel ?? "") === (E.model ?? "")) return null;
+    return { runtime: E.runtime, model: E.model ?? "" };
+  }
+  /** 运行开始时：已升级的工作项，负责它的智能体换用升级模型（只换底座和模型，角色、提示词、技能不变） */
+  protected agentFor(task: Task, agent: Agent): Agent | null {
+    if (task.issueId == null || task.parentId !== null || task.source !== "issue") return null;
+    const i = this.getIssue(task.issueId);
+    if (!i) return null;
+    if (i.boost) {
+      const b = this.boostTarget(agent.name);
+      return b ? { ...agent, runtime: b.runtime, cliModel: b.model } : null;
+    }
+    // 小单分流：只换开发的模型，返工满次数后照常升级回强模型
+    const sm = i.assignee === agent.name ? this.smallTarget(i) : null;
+    return sm ? { ...agent, runtime: sm.runtime, cliModel: sm.model } : null;
+  }
+  /**
+   * 拆单建的小单改用便宜模型：难的部分（读代码、划范围、定检查方式）拆单时已经由强模型做完，
+   * 剩下的是在划定的文件里按标准改代码，做错了命令 / 测试检查会拦下来。
+   * 条件：有范围和检查方式、每条标准都是命令或测试、预计行数不超过上限、不是前端（页面要人眼判断）
+   */
+  smallTarget(i: Issue): { runtime: string; model: string } | null {
+    const S = this.cfg(), T = S.smallTickets;
+    if (!T?.on || !T.runtime || !S.runtimes[T.runtime]?.template) return null;
+    if (!i.scope || !i.checks?.length || !i.size || i.size > (T.maxLines || 300)) return null;
+    if (!i.checks.every((c) => c.check === "cmd" || c.check === "test")) return null;
+    if (i.assignee === "frontend-dev" || devArea(i) === "frontend-dev") return null;
+    return { runtime: T.runtime, model: T.model ?? "" };
+  }
+  /** 测试 / 评审未通过、CI 修复、资深评审退回，合计返工了几次 */
+  protected reworks(i: Issue) {
+    const tests = i.phases.filter((r) => r.result === "fail" && (r.phase === "test" || r.phase === "review")).length;
+    const ci = reworkTotal(i, "ci"), senior = reworkTotal(i, "senior");
+    return { tests, ci, senior, total: tests + ci + senior };
+  }
+  /** 还能不能升级（没升级过，且设置里有可用的升级模型） */
+  canBoost(i: Issue) { return !i.boost && !!this.boostFor(i); }
+  /** 这张单升级后用什么：设置里的升级模型；小单的升级模型和智能体自己的一样时，升级就是回到智能体自己的模型 */
+  protected boostFor(i: Issue): { runtime: string; model: string } | null {
+    const b = this.boostTarget(i.assignee);
+    if (b) return b;
+    const a = this.smallTarget(i) && i.assignee ? this.store.getAgent(i.assignee) : null;
+    return a ? { runtime: a.runtime ?? "builtin", model: a.cliModel ?? "" } : null;
+  }
+  /** 标记升级并留言；调用方负责保存。返回是否真的升级了 */
+  protected boost(i: Issue, reason: string): boolean {
+    const b = this.boostFor(i);
+    if (i.boost || !b) return false;
+    const to = `${b.runtime}${b.model ? ` ${b.model}` : ""}`;
+    i.boost = { at: now(), reason, to };
+    this.addComment(i.id, "system", "system", `⬆ ${reason}，这张单之后改由 ${to} 接手（仍是 ${i.assignee} 的角色和技能，只换模型）`);
+    return true;
+  }
+  /** 每次开始运行前看一眼质量信号：返工次数到了、或连续没跑完，就升级 */
+  protected maybeBoost(i: Issue) {
+    if (!this.canBoost(i)) return;
+    const r = this.reworks(i), need = Math.max(1, this.settings.get().escalation.reworks || 2);
+    if (r.total >= need) {
+      const parts = [r.tests ? `检查未通过 ${r.tests} 次` : "", r.ci ? `CI 修复 ${r.ci} 次` : "", r.senior ? `资深评审退回 ${r.senior} 次` : ""].filter(Boolean);
+      this.boost(i, `已经返工 ${r.total} 次（${parts.join("、")}）`);
+    } else if (this.failStreak(i) >= 2) this.boost(i, `连续 ${this.failStreak(i)} 次运行没有跑完`);
+  }
+  /**
+   * 哨兵每轮调用：智能体还在跑、它拉起的某个进程超过 HOG_MB 的，在工作项里提醒一次（智能体下次读评论能看到），
+   * 不结束它——可能是确实需要的大任务。整机内存紧张时靠「不开新单」兜底（memoryLow）
+   */
+  noteHogs(find: typeof findHogs = findHogs): Leftover[] {
+    const list = find((id) => { const t = this.store.getTask(id); return !!t && !TERMINAL.has(t.status); }, HOG_MB);
+    const alive = new Set(list.map((x) => x.pid));
+    for (const pid of this.hogsNoted) if (!alive.has(pid)) this.hogsNoted.delete(pid);
+    const fresh = list.filter((x) => !this.hogsNoted.has(x.pid));
+    for (const x of fresh) {
+      this.hogsNoted.add(x.pid);
+      const t = this.store.getTask(x.taskId);
+      const root = t?.parentId ? this.store.getTask(t.rootId) ?? t : t;
+      if (root?.issueId == null) continue;
+      this.addComment(root.issueId, "system", "system", `⚠ ${t?.agent ?? "智能体"} 拉起的进程占了 ${x.rssMb} MB 内存（超过 ${Math.round(HOG_MB / 1024)} GB）：\n- \`${x.cmd.slice(0, 160)}\`\n本机所有工作项共用内存。如果不是确实需要，只跑和改动相关的测试文件，不要用 \`--root /\` 或扫整个仓库的命令。Hub 不会结束它。`);
+    }
+    return fresh;
+  }
+  /**
+   * 哨兵每轮调用：结束智能体运行完留下的进程（自测起的 nuxt dev、vitest、浏览器……）。
+   * 认 HUB_TASK_ID 环境变量，任务结束超过 1 分钟还活着的才动。详见 reaper.ts
+   */
+  reapLeftovers(): Leftover[] {
+    const list = findLeftovers((id) => {
+      const t = this.store.getTask(id);
+      return t && TERMINAL.has(t.status) ? Date.parse(t.updatedAt) : null;
+    });
+    const done = reapLeftovers(list, this.reaped);
+    // 首次结束的才留言（SIGKILL 补刀不重复说），按工作项归拢
+    const fresh = done.filter((x) => this.reaped.get(x.pid) === undefined || Date.now() - this.reaped.get(x.pid)! < 5_000);
+    const byIssue = new Map<number, Leftover[]>();
+    for (const x of fresh) {
+      const t = this.store.getTask(x.taskId);
+      const root = t?.parentId ? this.store.getTask(t.rootId) ?? t : t;
+      if (root?.issueId != null) byIssue.set(root.issueId, [...(byIssue.get(root.issueId) ?? []), x]);
+    }
+    for (const [id, xs] of byIssue) {
+      const big = xs.filter((x) => x.rssMb >= 50).sort((a, b) => b.rssMb - a.rssMb);
+      const mb = xs.reduce((n, x) => n + x.rssMb, 0);
+      this.addComment(id, "system", "system", `🧹 回收了智能体运行结束后留下的 ${xs.length} 个进程（约 ${mb} MB）${big.length ? `：\n${big.slice(0, 5).map((x) => `- \`${x.cmd.slice(0, 120)}\`（${x.rssMb} MB）`).join("\n")}` : ""}\n自己起的开发服务、测试用完请关掉。`);
+    }
+    return done;
   }
   costs() {
     // 每条运行都要找到所属工作项：用快照里的工作项和一次算好的编号，不再逐条查库（原来要一秒多）

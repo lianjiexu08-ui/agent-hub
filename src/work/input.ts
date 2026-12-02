@@ -2,6 +2,10 @@
  * 运行的输入：任务说明、技能、续跑与催促提示、会话钩子
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
+import type { Agent} from "../types.ts";
+import { isTransientError, quotaReset} from "../transient.ts";
+import { randomUUID } from "node:crypto";
+import { MEM_LOW_MB, TERMINAL, describeTool, now} from "./core.ts";
 import type { Task } from "../types.ts";
 import { AREA_SKILLS, devArea } from "../roles.ts";
 import { DEFAULT_SKILLS } from "../settings.ts";
@@ -100,6 +104,157 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const rest = all.filter((s) => !s.always);
     return (pinned.length ? `\n\n## 必须遵守的技能规范\n${pinned.map((s) => `### 技能：${s.name}（${s.id}）\n${s.instructions.replace(/^## .*\n+/, "")}`).join("\n\n")}` : "")
       + (rest.length ? `\n\n## 可用技能\n需要时用 load_skill 加载完整指令：\n${rest.map((s) => `- ${s.id}（${s.name}）：${s.description}`).join("\n")}` : "");
+  }
+  /** 依赖算满足：已完成，或 PR 已合并（代码已进主干，后续工作可以基于它） */
+  /**
+   * 这张单此刻在发生什么（看板卡片上的状态标记）。不论在哪一列，只要有东西在动或在等，都要让人看得出来。
+   * tone：run = 正在进行；wait = 在排队 / 等条件；need = 等人；fail = 出问题了
+   */
+  protected liveOf(i: Issue, runs: Task[], deps: { key: string; met: boolean }[]): { text: string; tone: "run" | "wait" | "need" | "fail"; title?: string } | null {
+    const active = runs.filter((r) => !TERMINAL.has(r.status));
+    const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "queued" || r.status === "running");
+    if (active.length) {
+      const queued = active.every((r) => r.status === "pending");
+      if (queued) return { text: "排队中", tone: "wait", title: "并发已满，按优先级等待" };
+      return { text: i.phase ? `${PHASE_LABEL[i.phase]}中` : "执行中", tone: "run" };
+    }
+    if (qa) return qa.status === "running" ? { text: "验收中", tone: "run" } : { text: "验收排队", tone: "wait", title: "共用测试环境，一次只跑一个" };
+    if (i.hold?.kind === "budget" && i.status === "todo") return { text: "预算熔断", tone: "need", title: "预算已用完，暂不执行；在「设置 → 预算与安全」调整后自动继续" };
+    if ((i.netRetries ?? 0) > 0 && i.status === "in_progress") return { text: "网络重试中", tone: "wait", title: "网络异常，稍后从中断的阶段继续" };
+    const waiting = deps.filter((d) => !d.met);
+    if (waiting.length && ["todo", "backlog"].includes(i.status)) return { text: "等依赖", tone: "wait", title: `等 ${waiting.map((d) => d.key).join("、")} 完成` };
+    if (this.settings.get().paused && !this.activeRun(i.id) && i.status !== "done" && i.status !== "canceled" && i.status !== "backlog") return { text: "已暂停", tone: "wait", title: "Hub 暂停了流转，继续后接着推" };
+    if (this.pauseStarts && i.assignee && i.status === "todo") return { text: "重启后开始", tone: "wait" };
+    if (i.hold?.kind === "memory" && i.status === "todo") return { text: "等内存", tone: "wait", title: `本机可用内存不足 ${Math.round(MEM_LOW_MB / 1024)} GB，暂缓开新单，内存回来后自动开始` };
+    if (i.hold?.kind === "slot" && i.status === "todo") return { text: "等名额", tone: "wait", title: `同时进行中的工作项已满（${this.settings.get().concurrency.issues} 个），有单结束就自动开始` };
+    const last = runs.at(-1);
+    const quota = i.status === "todo" && last?.status === "failed" ? quotaReset(last.error, new Date(last.updatedAt)) : null;
+    if (quota && +quota > Date.now()) return { text: `等额度 ${quota.toTimeString().slice(0, 5)}`, tone: "wait", title: `模型额度用完，预计 ${quota.toLocaleString()} 恢复后自动继续` };
+    // 被重启或网络抖动打断：不是这张单的问题，哨兵会自动续跑，别显示成「失败」
+    if (i.status === "todo" && last?.status === "failed" && (/interrupted by service restart|服务重启/.test(last.error ?? "") || isTransientError(last.error)))
+      return { text: "等待续跑", tone: "wait", title: `${(last.error ?? "").slice(0, 200)}。不是需求或代码的问题，哨兵会自动从中断的阶段继续` };
+    if (i.status === "todo" && last?.status === "failed") return { text: "上次失败", tone: "fail", title: last.error ?? "" };
+    // 正常结束却没走完生命周期（智能体提前收工）：哨兵会自动从中断的阶段重试
+    if (i.status === "todo" && last?.status === "completed" && !i.lifecycleDone && i.assignee)
+      return { text: "等待续跑", tone: "wait", title: `上次运行没有走完生命周期就结束了，哨兵会从「${PHASE_LABEL[(i.resumeFrom ?? "do") as keyof typeof PHASE_LABEL] ?? "中断处"}」自动重试` };
+    if (i.status === "in_review" && this.waitingCi.has(i.id)) return { text: "等 CI", tone: "wait", title: `等 GitHub 上的 CI 跑完${i.pr?.ci?.pending?.length ? `（${i.pr.ci.pending.join("、")}）` : ""}，之后自动审核、合并` };
+    if (i.status === "in_review" && this.seniorRunning.has(i.id)) return { text: "资深评审中", tone: "wait", title: `${this.settings.guard().reviewer?.agent ?? "资深评审"} 正在评审整个 PR，通过后自动合并` };
+    if (i.status === "in_review" && i.pr?.guard && i.pr.state === "open") return { text: "等你确认合并", tone: "need", title: i.pr.guard };
+    if (i.status === "in_review" && i.pr?.local === "local" && i.pr.state === "merged") return { text: "待提测", tone: "wait", title: "已合并本地开发分支，等人工提测" };
+    if (i.status === "todo" && i.assignee && !last) return { text: "待开始", tone: "wait" };
+    return null;
+  }
+  /**
+   * 运行中的这张单此刻在做什么：取最深一层还在跑的任务（比如开发正在等 code-reviewer，就看 code-reviewer），
+   * 读它对话记录里最后一步——调用了什么工具、或者最后说了什么。验收中的单看当前用例与最后一步浏览器操作。
+   */
+  protected liveDetail(i: Issue, runs: Task[]): { who: string; action: string; since: string; step?: string } | null {
+    const root = runs.find((r) => !TERMINAL.has(r.status));
+    const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "running") as
+      { cases: { id: string; title: string; status: string | null; steps: { desc: string; cmd: string; at?: string }[] }[]; startedAt?: string } | undefined;
+    if (!root && qa) {
+      const n = qa.cases.findIndex((c) => c.status === "running");
+      const c = qa.cases[n >= 0 ? n : 0];
+      const st = c?.steps.filter((x) => x.at).at(-1);
+      return { who: "tester", action: st ? describeTool(st.cmd.replace(/^browser /, "browser "), "") : "准备中", since: qa.startedAt ?? now(), step: c ? `用例 ${n + 1}/${qa.cases.length}：${c.title.slice(0, 40)}` : undefined };
+    }
+    if (!root) return null;
+    // 最深一层还在跑的子任务
+    let cur: Task = root;
+    for (let d = 0; d < 5; d++) {
+      const kid = this.store.listTasks({ parentId: cur.id, limit: 50 }).find((t) => !TERMINAL.has(t.status));
+      if (!kid) break;
+      cur = kid;
+    }
+    const msgs = this.store.getMessages(cur.id);
+    let action = cur.status === "pending" ? "排队等待运行槽位" : "思考中";
+    for (let k = msgs.length - 1; k >= 0 && k >= msgs.length - 4; k--) {
+      const m = msgs[k];
+      if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+      const blocks = m.content as { type: string; name?: string; input?: unknown; text?: string }[];
+      const tool = blocks.filter((b) => b.type === "tool_use").at(-1);
+      if (tool) { action = describeTool(tool.name ?? "", tool.input); break; }
+      const text = blocks.filter((b) => b.type === "text").map((b) => b.text ?? "").join(" ").trim();
+      if (text) { action = text.replace(/\s+/g, " ").slice(0, 80); break; }
+    }
+    return { who: cur.agent, action, since: (i.phases.at(-1)?.startedAt) ?? root.createdAt, step: i.phase ? PHASE_LABEL[i.phase] : undefined };
+  }
+  /** 这张单历次测试不通过的完整记录（按时间顺序） */
+  protected testFailures(i: Issue): { cycle: number; run: string; report: string }[] {
+    return i.phases.filter((r) => r.phase === "test" && r.result === "fail" && r.qaRun)
+      .map((r) => ({ cycle: r.cycle, run: r.qaRun!, report: this.qa?.failureReport?.(r.qaRun!, this.shotDir) || r.note }));
+  }
+  /** 带着原对话续跑时发的那一句：不重复整份需求，提醒它接着做、别重来 */
+  /** 新的一轮、接着原会话：说清上一轮为什么没通过，要求先指出错在哪再动手（会话可能被压缩过，原因要随消息带上） */
+  protected newRoundInput(i: Issue): string {
+    const prevCycle = i.cycle - 1;
+    const fail = i.phases.filter((r) => r.cycle === prevCycle && r.result === "fail").at(-1);
+    const tf = this.testFailures(i).filter((x) => x.cycle === prevCycle).at(-1);
+    const notes = this.comments(i.id).filter((c) => (c.kind === "user" || c.kind === "lead") && c.createdAt >= (i.phases.find((r) => r.cycle === prevCycle)?.startedAt ?? "")).slice(-3);
+    return [
+      `${this.key(i)} 开始第 ${i.cycle} 轮。上一轮（第 ${prevCycle} 轮）没有通过${fail ? `，卡在「${PHASE_LABEL[fail.phase]}」：${fail.note}` : "。"}`,
+      tf ? `\n上一轮最后一次验收的完整记录：\n${tf.report.slice(0, 6000)}` : "",
+      notes.length ? `\n这期间的意见：\n${notes.map((c) => `[${c.author}] ${c.body.slice(0, 1500)}`).join("\n\n")}` : "",
+      "\n先用两三句话说明：上一轮错在哪、这一轮打算怎么改（不要重复上一轮已经证明不行的做法）。然后按「单会话交付流程」重新走一遍，做完调用 report_phase(phase=\"do\")。工作目录里上一轮的改动都还在，按需要保留或修改。",
+    ].filter(Boolean).join("\n");
+  }
+  protected continueInput(i: Issue): string {
+    if (i.retest && (i.phase ?? i.resumeFrom) === "do") return [
+      `（上次运行在等 Hub 对 ${this.key(i)} 的验收结果时中断了（服务重启或工具调用超时），不是你的问题。上面是你之前的完整过程，工作目录里的改动都还在。）`,
+      "测试阶段由 Hub 执行（验收队列），不由你汇报。请确认改动都已提交、工作区干净后，直接再调用一次 report_phase(phase=\"do\")，Hub 会重新跑验收并告诉你结果；单独调用它、超时设 1 小时（如 // @options: {\"timeout_ms\":3600000}）；验收还在进行的话 Hub 会直接接上，不会重测。不要重做执行阶段，也不要自己测试或汇报测试阶段。",
+    ].join("\n");
+    return [
+      `（运行被中断了——网络异常或服务重启，不是你的问题。上面是你之前的完整过程，工作目录里的改动都还在。）`,
+      `请接着做 ${this.key(i)}：先看一眼工作目录现状确认做到哪了，然后从中断的地方继续，不要重做已经完成的步骤。`,
+      "全部做完后照常调用 report_phase(phase=\"do\") 汇报。",
+      // 正在返工：把最近一次测试失败的完整记录再给一遍（之前可能只拿到了一句总结）
+      ...(i.phase === "do" ? (() => { const f = this.testFailures(i).filter((x) => x.cycle === i.cycle).at(-1); return f ? ["", "这次返工要解决的测试失败（完整记录）：", f.report] : []; })() : []),
+    ].join("\n");
+  }
+  /**
+   * 运行期间新来的人工 / 负责人留言：智能体每次调用 Hub 工具时附在结果后面。
+   * 否则留言只在下次运行开始时才看得到——正在跑的智能体会按过时的指示一路做完。
+   */
+  protected newNotes(task: Task): string {
+    if (task.issueId == null || task.parentId !== null) return "";
+    const since = this.notesSeen.get(task.id) ?? task.createdAt;
+    const fresh = this.comments(task.issueId).filter((c) => (c.kind === "user" || c.kind === "lead") && c.author !== task.agent && c.createdAt > since);
+    if (!fresh.length) return "";
+    this.notesSeen.set(task.id, fresh.at(-1)!.createdAt);
+    return `\n\n---\n📨 你运行期间工作项里有新留言，请据此调整接下来的做法（与之前的指示冲突时以这里为准）：\n${fresh.map((c) => `[${c.author}] ${c.body.slice(0, 2000)}`).join("\n\n")}`;
+  }
+  /**
+   * CLI 底座询问这次运行用哪个会话。agent 是这次实际用的底座和模型（兜底时与智能体自己的配置不同）。
+   * 同一个底座：用主会话（同底座换模型也能续）。兜底到别的底座：用这张单在那个底座上的会话，没有就开一个并记下；
+   * 新开的会话没有之前的过程，preamble 给它补上完整的任务背景。
+   */
+  sessionFor(task: Task, agent?: Pick<Agent, "runtime" | "cliModel">): { id: string; resume: boolean; preamble?: string } | null {
+    if (task.issueId == null || task.parentId !== null || task.source !== "issue") return null;
+    const i = this.getIssue(task.issueId);
+    const s = i?.session;
+    if (!i || !s || s.agent !== task.agent || (s.rt && s.rt !== this.rtOf(task.agent, i))) return null;
+    const own = (s.rt || this.rtOf(task.agent, i)).split(" ")[0];
+    const rt = agent?.runtime ?? own;
+    if (rt === own) return { id: s.id, resume: s.started };
+    const alts = i.altSessions ?? {};
+    let a: (typeof alts)[string] | undefined = alts[rt];
+    if (a && (a.agent !== task.agent || a.cycle !== s.cycle)) a = undefined;
+    a ??= { id: randomUUID(), started: false, agent: task.agent, cycle: s.cycle, usedAt: now() };
+    a.usedAt = now();
+    i.altSessions = { ...Object.fromEntries(Object.entries(alts).filter(([, x]) => x.cycle === s.cycle)), [rt]: a };
+    this.save(i);
+    // 新会话：这次的输入如果是「接着做」的续跑提示，它看不懂，前面补上完整的任务背景
+    // 续上旧会话：它不知道期间在主底座上又做了什么，提醒先看工作目录现状
+    const preamble = !a.started
+      ? (s.continuing ? `${this.buildInput(i, true)}\n\n---\n（你是接手的：之前这张单由同一个角色在另一个模型上做，上面是任务背景。工作目录里已有之前的改动，先看 git log 和 git status 确认做到哪了，再按下面的提示继续。）` : undefined)
+      : "（这张单在你上次之后，又在别的模型上继续做过。工作目录以现在为准：先看 git log 和 git status 确认现状，再接着做。）";
+    return { id: a.id, resume: a.started, ...(preamble ? { preamble } : {}) };
+  }
+  /** 智能体当前的底座与模型（用来判断旧会话还能不能接上） */
+  protected rtOf(agent: string, i?: Issue): string {
+    const a = this.store.getAgent(agent);
+    const b = i?.boost ? this.boostTarget(agent) : null;
+    return b ? `${b.runtime} ${b.model}`.trim() : a ? `${a.runtime ?? ""} ${a.cliModel ?? ""}`.trim() : "";
   }
 
 }
