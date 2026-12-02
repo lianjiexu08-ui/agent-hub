@@ -369,7 +369,8 @@ async function renderHome() {
   const all = await issuesApi.list();
   const att = issuesApi.attention();
   const projects = issuesApi.projects();
-  const leadFeed = projects.flatMap((p) => issuesApi.leadActivity(p.id).slice(0, 6).map((a) => ({ ...a, p }))).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 8);
+  // 旧数据里的「经验又一次被印证」只是知识计数，不算负责人的动作
+  const leadFeed = projects.flatMap((p) => issuesApi.leadActivity(p.id).filter((a) => !/^经验又一次被印证/.test(a.text)).slice(0, 6).map((a) => ({ ...a, p }))).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 8);
   const MODE = { off: ["关闭", ""], on_demand: ["按需", "s-running"], autopilot: ["持续迭代", "s-completed"] };
 
   const hr = new Date().getHours();
@@ -455,7 +456,12 @@ async function renderHome() {
 
   // 首页右栏：先看要你做的事，再看目标的进度（docs/frontend-redesign.md 第 4 节）
   const inbox = inboxItems();
-  const goals = (S.goals ?? []).filter((g) => g.status === "active" || g.status === "paused");
+  // 有人在等、还在做的目标排前面；首页只放 4 个，其余去目标页看
+  const goals = (S.goals ?? []).filter((g) => g.status === "active" || g.status === "paused")
+    .sort((a, b) => (b.needYou?.length ?? 0) - (a.needYou?.length ?? 0) || (b.running ?? 0) - (a.running ?? 0));
+  // 全程无人值守：球在负责人手里的单不进「要你处理」，但要让人看得到负责人在管几件
+  const leadNames = new Set(projects.map((p) => p.lead?.agent).filter(Boolean));
+  const leadHandling = all.filter((i) => i.wait?.to === "agent" && leadNames.has(i.wait.owner)).length;
   const doneGoals = (S.goals ?? []).filter((g) => g.status === "done");
   const running = all.filter((i) => i.status === "in_progress" && i.activeRuns).length;
   const queued = all.filter((i) => i.waitingSlot).length;
@@ -470,11 +476,12 @@ async function renderHome() {
           x.since ? h("span", { class: "time" }, ago(x.since)) : null,
           h("button", { onclick: (e) => { e.stopPropagation(); location.hash = "#issue=" + x.key; } }, inboxAction(x)))),
         inbox.length > 8 ? h("div", { class: "feed-row", style: "cursor:pointer", onclick: () => { homeInboxAll = !homeInboxAll; renderHome(); } }, h("a", { class: "link" }, homeInboxAll ? "收起" : `还有 ${inbox.length - 8} 件，全部展开`)) : null]
-        : h("div", { class: "empty", style: "padding:20px" }, "没有要你处理的事"))),
+        : h("div", { class: "empty", style: "padding:20px" }, "没有要你处理的事"),
+        leadHandling ? h("div", { class: "feed-row muted", style: "font-size:12.5px;cursor:pointer", onclick: () => showView("center") }, `负责人正在代为决定 ${leadHandling} 件（合并、退回、重试或再给一轮），不用你操作`) : null)),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "进行中的目标", h("span", { class: "muted" }, goals.length ? `${goals.length} 个` : ""),
         h("a", { class: "link", style: "margin-left:auto;font-weight:400;font-size:12.5px", onclick: () => { gv.id = null; showView("goals"); } }, "全部目标 →")),
-      goals.length ? h("div", { class: "goal-list" }, goals.map(goalCard))
-        : h("div", { class: "panel-box" }, h("div", { class: "empty", style: "padding:20px" }, doneGoals.length ? `没有进行中的目标（最近完成 ${doneGoals.length} 个）` : "和左边的管家说一个目标，它会读代码拆成能并行的单"))),
+      goals.length ? h("div", { class: "goal-list" }, goals.slice(0, 4).map(goalCard), goals.length > 4 ? h("a", { class: "link", style: "font-size:12.5px", onclick: () => { gv.id = null; showView("goals"); } }, `还有 ${goals.length - 4} 个，去目标页看`) : null)
+        : h("div", { class: "panel-box" }, h("div", { class: "empty", style: "padding:20px" }, doneGoals.length ? `没有进行中的目标（最近完成 ${doneGoals.length} 个）` : "和左边的管家说一个目标，或在目标页直接写，它会读代码拆成能并行的单"))),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "项目", h("span", { class: "muted" }, `${projects.length} 个`),
         h("a", { class: "link", style: "margin-left:auto;font-weight:400;font-size:12.5px", onclick: openNewProject }, "+ 新建")),
       h("div", { class: "panel-box" }, projects.map((p) => {

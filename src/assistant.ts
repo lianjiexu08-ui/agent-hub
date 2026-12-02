@@ -147,7 +147,17 @@ export class Assistant {
     });
     return `${lines.join("\n")}\n\n${att.length ? `需要你处理 ${att.length} 件：\n${att.slice(0, 6).map((a) => `· ${a.issue.key} ${a.issue.title}：${a.text}`).join("\n")}` : "目前没有需要你处理的事项。"}`;
   }
-  postReport() { this.post(`☀️ 晨报\n${this.summary()}`); }
+  /**
+   * 晨报：上一条消息还是晨报（这期间没人说话）就原地换成新的，不一天一条往下堆——
+   * 首页右栏本来就是实时的，堆下来的旧晨报只会把对话挤满，数字还是过期的（12-02 对话里 8 条有 6 条是晨报）
+   */
+  postReport() {
+    const text = `☀️ 晨报 · ${new Date().toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })}\n${this.summary()}`;
+    const msgs = this.conversation();
+    const last = msgs.at(-1);
+    if (last && last.role === "ai" && !last.card && /^☀️ 晨报/.test(last.text ?? "")) { msgs[msgs.length - 1] = { ...last, text }; this.saveConv(msgs); }
+    else this.post(text);
+  }
 
   private canUseModel() { return !this.simulate; }
 

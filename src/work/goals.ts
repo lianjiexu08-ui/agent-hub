@@ -24,6 +24,25 @@ export abstract class WorkGoals extends WorkLinear {
     return g;
   }
   protected goalsRaw(): Goal[] { return this.store.docList<Goal>("goals"); }
+  /**
+   * 按父单归出来的目标：不是拆分计划建的单（Linear 上建的、手建的），有父单、父单下至少两张子单的，
+   * 父单和子单当作一个目标看进度（docs/frontend-redesign.md 第 11 节：以后按 Linear 父单自动归）。
+   * 不存库，每次现算；子单全部一批，不能暂停或取消
+   */
+  protected parentGoals(): Goal[] {
+    const all = this.issues();
+    const inPlan = new Set(this.goalsRaw().flatMap((g) => g.issueIds));
+    const kids = new Map<number, Issue[]>();
+    for (const i of all) if (i.parentId != null && i.status !== "canceled" && !inPlan.has(i.id)) kids.set(i.parentId, [...(kids.get(i.parentId) ?? []), i]);
+    const out: Goal[] = [];
+    for (const [pid, ks] of kids) {
+      const p = all.find((x) => x.id === pid);
+      if (!p || p.status === "canceled" || ks.length < 2) continue;
+      out.push({ id: `parent-${p.id}`, projectId: p.projectId, title: p.title, text: p.description ?? "", layers: [ks.map((k) => k.id)], issueIds: ks.map((k) => k.id),
+        createdAt: p.createdAt, createdBy: p.createdBy ?? "", state: "active", planCost: 0, source: "parent", parentKey: this.key(p) });
+    }
+    return out;
+  }
   /** 只取属于这些目标的工作项（view 不便宜，状态接口每次都会调） */
   protected goalIssues(goals: Goal[]): GoalIssue[] {
     const ids = new Set(goals.flatMap((g) => g.issueIds));
@@ -32,7 +51,7 @@ export abstract class WorkGoals extends WorkLinear {
   /** 目标列表（新的在前）。默认不含已取消的、和 7 天前就做完的 */
   goals(projectId?: string, opts: { all?: boolean } = {}) {
     const weekAgo = Date.now() - 7 * 86400_000;
-    const gs = this.goalsRaw().filter((g) => !projectId || g.projectId === projectId);
+    const gs = [...this.goalsRaw(), ...this.parentGoals()].filter((g) => !projectId || g.projectId === projectId);
     const its = this.goalIssues(gs);
     return gs
       .map((g) => summarize({ ...g, layers: g.layers.filter((l) => l.length) }, its))
@@ -40,7 +59,7 @@ export abstract class WorkGoals extends WorkLinear {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   goal(id: string) {
-    const g = this.store.docGet<Goal>("goals", id);
+    const g = id.startsWith("parent-") ? this.parentGoals().find((x) => x.id === id) : this.store.docGet<Goal>("goals", id);
     if (!g) throw new WorkError("目标不存在");
     const its = this.goalIssues([g]);
     const layers = g.layers.filter((l) => l.length);
@@ -55,6 +74,7 @@ export abstract class WorkGoals extends WorkLinear {
   }
   /** 暂停：不再开始新单（进行中的做完）；继续：把等着的单接着开始；取消：没开始的单都取消 */
   async setGoalState(id: string, state: Goal["state"]) {
+    if (id.startsWith("parent-")) throw new WorkError("按父单归出来的目标不能暂停或取消，请对父单或子单单独操作");
     const g = this.store.docGet<Goal>("goals", id);
     if (!g) throw new WorkError("目标不存在");
     if (!["active", "paused", "canceled"].includes(state)) throw new WorkError("状态不对");

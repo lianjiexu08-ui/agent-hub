@@ -16,6 +16,13 @@ const isLocal = (p: Proj) => p.delivery?.mode === "local" && !!p.delivery?.local
 /** Hub 运行时写进工作目录的配置文件（含任务令牌）：提交时排除 */
 export const HUB_FILES = [".gemini/settings.json", ".pi/mcp.json"];
 
+/**
+ * GitHub 仓库远端地址：不含任何凭据。clone 会把该地址原样写进 .git/config，
+ * 因此绝不能在 URL 里拼 token（否则任何能读配置的人都能拿到）。凭据由 git 的
+ * credential helper 提供（本机已配置 gh auth git-credential / credential.helper=store）。
+ */
+export const repoUrl = (fullName: string) => `https://github.com/${fullName}.git`;
+
 /** 需要工作目录的扩展工具：读写文件、检索代码、执行命令 */
 export const WORKSPACE_TOOLS = ["read_file", "write_file", "list_files", "search_repo", "run_command"];
 
@@ -94,12 +101,7 @@ export class Workspace {
   }
   private repoDir(p: Proj) { return join(this.root, "repos", p.repo!.fullName.replace("/", "__")); }
   dir(p: Proj, key: string) { return join(this.root, "worktrees", p.repo!.fullName.replace("/", "__"), key); }
-  /**
-   * 远端地址：不再把 GitHub token 拼进 URL——clone 会把带 token 的 URL 原样写进 .git/config，
-   * 任何能读仓库配置、日志或进程参数的地方都可能泄露。凭据改由 git 的 credential helper 提供
-   * （本机已配置 gh auth git-credential / credential.helper=store），token 既不落配置也不进进程参数。
-   */
-  private url(p: Proj) { return this.remoteUrl ? this.remoteUrl(p) : `https://github.com/${p.repo!.fullName}.git`; }
+  private url(p: Proj) { return this.remoteUrl ? this.remoteUrl(p) : repoUrl(p.repo!.fullName); }
 
   prepare(p: Proj, key: string): Promise<string> { return this.withRepo(p, () => this.prepareUnlocked(p, key)); }
   private async prepareUnlocked(p: Proj, key: string): Promise<string> {

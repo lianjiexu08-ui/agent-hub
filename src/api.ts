@@ -26,8 +26,8 @@ const MASK = "••••";
 
 export function buildApi(s: Services) {
   const { store, settings, notifier, work, qa, automation, assistant } = s;
-  const state = async () => ({
-    simulate: s.simulate,
+  // 工作项相关的部分一次读完：固定快照，几百张单的视图不重复解析评论（见 WorkCore.reading）
+  const state = async () => ({ ...work.reading(() => ({
     projects: work.projects(),
     syncLogs: Object.fromEntries(work.projectsRaw().map((p) => [p.id, work.syncLogOf(p.id)])),
     issues: work.list(),
@@ -59,6 +59,8 @@ export function buildApi(s: Services) {
       env: m.transport === "stdio" ? Object.fromEntries(Object.keys(m.env ?? {}).map((k) => [k, MASK])) : {},
       headers: m.transport === "http" ? Object.fromEntries(Object.keys(m.headers ?? {}).map((k) => [k, MASK])) : {},
     })),
+  })),
+    simulate: s.simulate,
     runtimes: await detectRuntimes(),
     builtinTools: BUILTIN_TOOL_META,
     providerPresets: PRESETS,

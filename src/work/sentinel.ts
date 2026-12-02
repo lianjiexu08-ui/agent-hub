@@ -78,10 +78,16 @@ export abstract class WorkSentinel extends WorkHandoff {
     return true;
   }
   costs() {
-    return this.store.listTasks({ limit: 5000 }).map((t) => {
-      const root = t.parentId ? this.store.getTask(t.rootId) : t;
-      const i = root?.issueId != null ? this.getIssue(root.issueId) : undefined;
-      return { key: i ? this.key(i) : null, projectId: i?.projectId ?? null, agent: t.agent, cost: t.cost, startedAt: t.createdAt, model: modelLabel(t), status: t.status, sub: !!t.parentId };
+    // 每条运行都要找到所属工作项：用快照里的工作项和一次算好的编号，不再逐条查库（原来要一秒多）
+    const byId = new Map(this.issues().map((i) => [i.id, i]));
+    const keys = new Map<number, string>();
+    const tasks = this.store.listTaskCosts(5000);
+    const issueOf = new Map(tasks.filter((t) => !t.parentId).map((t) => [t.id, t.issueId]));
+    return tasks.map((t) => {
+      const issueId = t.parentId ? issueOf.get(t.rootId) ?? this.store.getTask(t.rootId)?.issueId ?? null : t.issueId;
+      const i = issueId != null ? byId.get(issueId) : undefined;
+      if (i && !keys.has(i.id)) keys.set(i.id, this.key(i));
+      return { key: i ? keys.get(i.id)! : null, projectId: i?.projectId ?? null, agent: t.agent, cost: t.cost, startedAt: t.createdAt, model: modelLabel(t), status: t.status, sub: !!t.parentId };
     });
   }
 

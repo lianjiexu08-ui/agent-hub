@@ -19,6 +19,10 @@ export interface Goal {
   state: "active" | "paused" | "canceled";
   /** 拆单的花费（拆单智能体那一次运行），计入目标总花费 */
   planCost: number;
+  /** 来源：拆分计划建的（默认），或按父单归出来的（Linear / 手建的父单和它的子单，不存库、不能暂停取消） */
+  source?: "plan" | "parent";
+  /** 按父单归的：父单编号 */
+  parentKey?: string;
 }
 
 /** 汇总时需要的工作项信息（Work.view 的子集） */
@@ -40,6 +44,7 @@ const firstPass = (i: GoalIssue) => i.cycle <= 1 && !i.phases.some((p) => p.resu
 
 export interface GoalSummary {
   id: string; projectId: string; title: string; state: Goal["state"]; createdAt: string;
+  source: "plan" | "parent"; parentKey?: string;
   /** 进行中 / 已完成 / 已暂停 / 已取消 */
   status: "active" | "done" | "paused" | "canceled";
   total: number; done: number; running: number;
@@ -71,7 +76,7 @@ export function summarize(g: Goal, issues: GoalIssue[]): GoalSummary {
   const t1 = allDone && ends.length ? Math.max(...ends) : Date.now();
   const checks = its.reduce((a, i) => ({ pass: a.pass + (i.checkResults ?? []).filter((r) => r?.status === "pass").length, total: a.total + (i.checks?.length ?? 0) }), { pass: 0, total: 0 });
   return {
-    id: g.id, projectId: g.projectId, title: g.title, state: g.state, createdAt: g.createdAt,
+    id: g.id, projectId: g.projectId, title: g.title, state: g.state, createdAt: g.createdAt, source: g.source ?? "plan", ...(g.parentKey ? { parentKey: g.parentKey } : {}),
     status: g.state === "canceled" ? "canceled" : allDone ? "done" : g.state === "paused" ? "paused" : "active",
     total: live.length, done: done.length,
     running: live.filter((i) => i.status === "in_progress").length,

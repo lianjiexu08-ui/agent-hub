@@ -13,7 +13,7 @@ function goalCard(g) {
   const proj = issuesApi.project(g.projectId);
   const [label, tone] = GOAL_STATUS[g.status] ?? [g.status, ""];
   return h("div", { class: "goal-card", onclick: () => openGoal(g.id) },
-    h("div", { class: "goal-t" }, proj ? h("span", { class: "ikey" }, proj.key) : null, h("b", {}, g.title)),
+    h("div", { class: "goal-t" }, g.source === "parent" ? h("span", { class: "ikey", title: "按父单归出来的：父单和它的子单" }, g.parentKey) : proj ? h("span", { class: "ikey" }, proj.key) : null, h("b", {}, g.title)),
     h("div", { class: "goal-p" }, goalBar(g),
       h("span", {}, g.status === "done" ? `${g.total} 张全部完成` : `${g.batches > 1 ? `第 ${g.batch} 批 · ` : ""}${g.done}/${g.total} 张已合并${g.running ? ` · ${g.running} 张在做` : ""}`)),
     h("div", { class: "goal-m" },
@@ -45,16 +45,44 @@ async function renderGoals() {
   const page = $("#goalsPage");
   if (gv.id) return renderGoalDetail(page);
   const goals = await rpc("work.goals", "", { all: true }).catch(() => S.goals ?? []);
+  if (gv.id || !viewActive("goals")) return;
   const group = (label, list, hint) => list.length ? h("div", { class: "center-block" }, h("div", { class: "bh" }, label, h("span", { class: "muted" }, hint ?? `${list.length} 个`)),
     h("div", { class: "goal-grid" }, list.map(goalCard))) : null;
+  const plans = goals.filter((g) => g.source !== "parent"), parents = goals.filter((g) => g.source === "parent");
+  // 有人在等的、还在做的排前面
+  const byNeed = (a, b) => (b.needYou?.length ?? 0) - (a.needYou?.length ?? 0) || (b.running ?? 0) - (a.running ?? 0) || (a.done / (a.total || 1)) - (b.done / (b.total || 1));
   fill(page,
-    h("div", { class: "center-head" }, h("h2", {}, "目标"), h("span", { class: "muted" }, "在首页和管家说一个目标，它会读代码拆成能并行的单；确认后在这里看整体进度"), demoFlag()),
-    goals.length ? [
-      group("进行中", goals.filter((g) => g.status === "active")),
-      group("已暂停", goals.filter((g) => g.status === "paused")),
-      group("已完成", goals.filter((g) => g.status === "done")),
-      group("已取消", goals.filter((g) => g.status === "canceled")),
-    ] : h("div", { class: "empty", style: "padding:40px" }, "还没有目标。在首页和管家说说你想做什么，确认拆分计划后会出现在这里。"));
+    h("div", { class: "center-head" }, h("h2", {}, "目标"), h("span", { class: "muted" }, "一个目标拆成能并行的几张单，在这里看整体进度"), demoFlag()),
+    newGoalBox(),
+    plans.length ? [
+      group("进行中", plans.filter((g) => g.status === "active").sort(byNeed)),
+      group("已暂停", plans.filter((g) => g.status === "paused")),
+      group("已完成", plans.filter((g) => g.status === "done")),
+      group("已取消", plans.filter((g) => g.status === "canceled")),
+    ] : null,
+    parents.length ? [
+      group("按父单归的 · 进行中", parents.filter((g) => g.status !== "done").sort(byNeed), "父单和它的子单；Linear 上建的大需求会在这里"),
+      group("按父单归的 · 已完成", parents.filter((g) => g.status === "done")),
+    ] : null,
+    !goals.length ? h("div", { class: "empty", style: "padding:24px" }, "还没有目标。在上面写一个目标交给拆单智能体，或者在 Linear 上建父单和子单，都会出现在这里。") : null);
+}
+
+/** 写一个目标直接交给拆单智能体：计划卡片出现在首页的管家对话里，确认后建单、出现在这里 */
+function newGoalBox() {
+  const repos = issuesApi.projects().filter((p) => p.repo);
+  if (!repos.length) return null;
+  const sel = select(repos.map((p) => [p.key, `${p.key} · ${p.name}`]), (curProject()?.repo ? curProject() : repos[0]).key, () => {}, { style: "max-width:220px" });
+  const ta = h("textarea", { rows: 3, placeholder: "要达成什么、范围和约束、怎么算做完。拆单智能体看不到别的对话，写完整一些", style: "width:100%" });
+  const btn = h("button", { class: "primary", onclick: async () => {
+    const goal = ta.value.trim();
+    if (goal.length < 10) return toast("目标写得太短了，至少说清楚要做什么、怎么算做完", "err");
+    btn.disabled = true;
+    try { await rpc("assistant.breakdown", sel.value, goal); ta.value = ""; toast("已交给拆单智能体，几分钟后计划卡片会出现在首页的管家对话里，确认后建单", "ok"); }
+    catch (e) { fail(e); } finally { btn.disabled = false; }
+  } }, "交给拆单智能体");
+  return h("div", { class: "center-block new-goal" },
+    h("div", { class: "bh" }, "新目标", h("span", { class: "muted" }, "拆单智能体读代码，拆成能并行、每条标准都能检查的单（几分钟）")),
+    h("div", { class: "panel-box", style: "padding:10px 12px;display:flex;flex-direction:column;gap:8px" }, ta, h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" }, sel, btn)));
 }
 
 async function renderGoalDetail(page) {
@@ -85,7 +113,8 @@ async function renderGoalDetail(page) {
       h("a", { class: "link", onclick: () => { gv.id = null; setHash("goals"); renderGoals(); } }, "← 目标"),
       h("h2", {}, proj ? h("span", { class: "ikey", style: "margin-right:8px" }, proj.key) : null, d.title),
       h("div", { class: "goal-sum tone-" + tone }, head),
-      h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
+      d.source === "parent" ? h("div", { class: "muted", style: "font-size:13px" }, "按父单归出来的：", h("a", { class: "link", onclick: () => { location.hash = "#issue=" + d.parentKey; } }, `打开父单 ${d.parentKey}`), "。不能整体暂停或取消，需要时对父单或子单单独操作") : null,
+      d.source === "parent" ? null : h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
         d.state === "active" && d.status !== "done" ? h("button", { onclick: () => setState("paused", "已暂停：进行中的单会做完，不再开始新单") }, "暂停") : null,
         d.state === "paused" ? h("button", { class: "primary", onclick: () => setState("active", "已继续") }, "继续") : null,
         d.status !== "done" && d.state !== "canceled" ? h("button", { onclick: () => { if (confirm("取消这个目标？还没开始的单都会取消，进行中的不受影响。")) setState("canceled", "已取消"); } }, "取消目标") : null),

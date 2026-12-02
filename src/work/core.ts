@@ -479,8 +479,25 @@ export abstract class WorkCore {
     this.runtime.events.emit("event", { type: "work", kind: type, ...extra } as unknown as HubEvent);
   }
   projectsRaw(): Project[] { return this.store.docList<Project>("projects"); }
-  proj(id: string): Project | undefined { return this.store.docGet<Project>("projects", id); }
-  protected saveProj(p: Project) { this.store.docPut("projects", p.id, p); }
+  proj(id: string): Project | undefined {
+    if (!this.pin) return this.store.docGet<Project>("projects", id);
+    if (!this.pin.projs.has(id)) this.pin.projs.set(id, this.store.docGet<Project>("projects", id));
+    return this.pin.projs.get(id);
+  }
+  protected saveProj(p: Project) { this.store.docPut("projects", p.id, p); if (this.pin) this.pin.projs.delete(p.id); }
+  /**
+   * 一次读取（组装 /api/state、首页数据）期间固定住快照：不受 250ms 的过期时间影响，项目和运行记录也只查一次。
+   * 机器忙的时候算几百张单的视图要好几秒，快照中途过期就会把一万多条评论重新解析好几遍（12-02 首页要等 25 秒）。
+   * 期间有写入照常失效（save / addComment 会清掉快照）。
+   */
+  protected pin: { depth: number; projs: Map<string, Project | undefined>; runs: Map<number, Task[]>; cfg?: ReturnType<Settings["get"]> } | null = null;
+  /** 只读用的设置：一次读取期间只解析一次（逐张单判断升级 / 小单时，每次都解析设置要几百毫秒） */
+  protected cfg() { return this.pin ? (this.pin.cfg ??= this.settings.get()) : this.settings.get(); }
+  reading<T>(fn: () => T): T {
+    this.pin ??= { depth: 0, projs: new Map(), runs: new Map() };
+    this.pin.depth++;
+    try { return fn(); } finally { if (--this.pin.depth === 0) this.pin = null; }
+  }
   /**
    * 工作项与评论的快照缓存。
    * view() 会为每个工作项查一次 issues / comments，全表扫描的次数随工作项数量平方增长：
@@ -491,7 +508,7 @@ export abstract class WorkCore {
   protected snap: { at: number; issues: Issue[]; comments: Map<number, Comment[]> } | null = null;
   protected snapshot() {
     const t = Date.now();
-    if (this.snap && t - this.snap.at < 250) return this.snap;
+    if (this.snap && (this.pin || t - this.snap.at < 250)) return this.snap;
     const issues = this.store.docList<Issue>("issues");
     const comments = new Map<number, Comment[]>();
     for (const c of this.store.docList<Comment>("comments")) {
@@ -501,7 +518,7 @@ export abstract class WorkCore {
     this.snap = { at: t, issues, comments };
     return this.snap;
   }
-  protected invalidate() { this.snap = null; this.waitCache = null; }
+  protected invalidate() { this.snap = null; this.waitCache = null; this.pin?.runs.clear(); }
   protected issues(): Issue[] { return this.snapshot().issues; }
   protected getIssue(id: number): Issue | undefined { return this.store.docGet<Issue>("issues", id); }
   protected save(i: Issue) { i.updatedAt = now(); this.store.docPut("issues", i.id, i); this.invalidate(); this.queueTrack(i.id); }
@@ -553,7 +570,13 @@ export abstract class WorkCore {
     this.invalidate();
     return c;
   }
-  protected runsOf(issueId: number): Task[] { return this.store.listTasks({ issueId, rootsOnly: true, limit: 200 }).reverse(); }
+  protected runsOf(issueId: number): Task[] {
+    const hit = this.pin?.runs.get(issueId);
+    if (hit) return hit;
+    const runs = this.store.listTasks({ issueId, rootsOnly: true, limit: 200 }).reverse();
+    this.pin?.runs.set(issueId, runs);
+    return runs;
+  }
   protected activeRun(issueId: number): Task | undefined { return this.runsOf(issueId).find((t) => !TERMINAL.has(t.status)); }
 
   /**
@@ -1068,8 +1091,8 @@ export abstract class WorkCore {
       const out = m ? JSON.parse(m[0]) as { action?: string; id?: number | null; text?: string } : null;
       const p = this.proj(i.projectId);
       if (out?.action === "merge" && out.id != null && known.some((k) => k.id === Number(out.id))) {
-        const v = this.settings.reinforceKnowledge(Number(out.id), key, out.text);
-        if (v && p) this.leadLog(p, `经验又一次被印证（${key}，共 ${v.hits} 次）：${v.text.slice(0, 80)}`);
+        // 只累加次数，不进负责人动态：一张单一条，会把首页的动态刷满（次数在项目知识里看得到）
+        this.settings.reinforceKnowledge(Number(out.id), key, out.text);
       } else if (out?.action === "new" && out.text?.trim()) {
         const v = this.settings.addLearned(i.projectId, "教训", out.text, key);
         if (v && p) this.leadLog(p, `从 ${key} 沉淀了一条经验：${v.text.slice(0, 80)}`);
@@ -1316,6 +1339,9 @@ export abstract class WorkCore {
       else if (this.waitingCi.has(i.id)) continue; // Hub 在等 CI，结果出来后自动审核、合并或拦下，不需要人操作
       else if (i.status === "in_review" && this.waitsForTesting(i)) continue;
       else if (i.status === "in_review" && this.seniorRunning.has(i.id)) continue;
+      // 以交接记录为准：记录说球不在人手里（排队等名额、等负责人决定、在跑收尾……）就不算要你处理。
+      // 只看状态会把「待审核」一律当成等你验收（12-02 首页 4 张在排队的单显示「去验收」）
+      else if (i.status === "in_review" && v.wait && v.wait.to !== "human") continue;
       else if (i.status === "in_review") out.push({ kind: "review", issue: v, text: i.pr?.local === "local" ? (i.pr.state === "merged" ? "已合并到本地，等你提测" : "验收后合并到本地") : i.pr?.local === "branch" ? `分支 ${i.pr.branch} 已推送，最终验收` : i.pr?.guard && i.pr.state === "open" ? `安全护栏拦截：${i.pr.guard}` : i.pr?.state === "merged" ? `最终验收（PR #${i.pr.number} 已由 AI 合并）` : i.pr?.state === "open" ? `验收并合并 PR #${i.pr.number}` : "最终验收" });
       else if (leadOff && i.status === "todo" && v.lastRun?.status === "failed") out.push({ kind: "failed", issue: v, text: "运行失败（项目负责人已关闭，需要你处理）" });
     }
@@ -1790,7 +1816,7 @@ export abstract class WorkCore {
   // ---------- 按质量信号升级模型 ----------
   /** 升级后用的底座和模型；没开、底座没配置、或智能体本来就在用它时返回 null */
   protected boostTarget(agent: string | null | undefined): { runtime: string; model: string } | null {
-    const S = this.settings.get(), E = S.escalation, a = agent ? this.store.getAgent(agent) : null;
+    const S = this.cfg(), E = S.escalation, a = agent ? this.store.getAgent(agent) : null;
     if (!a || !E?.on || !E.runtime || !S.runtimes[E.runtime]?.template) return null;
     if ((a.runtime ?? "builtin") === E.runtime && (a.cliModel ?? "") === (E.model ?? "")) return null;
     return { runtime: E.runtime, model: E.model ?? "" };
@@ -1814,7 +1840,7 @@ export abstract class WorkCore {
    * 条件：有范围和检查方式、每条标准都是命令或测试、预计行数不超过上限、不是前端（页面要人眼判断）
    */
   smallTarget(i: Issue): { runtime: string; model: string } | null {
-    const S = this.settings.get(), T = S.smallTickets;
+    const S = this.cfg(), T = S.smallTickets;
     if (!T?.on || !T.runtime || !S.runtimes[T.runtime]?.template) return null;
     if (!i.scope || !i.checks?.length || !i.size || i.size > (T.maxLines || 300)) return null;
     if (!i.checks.every((c) => c.check === "cmd" || c.check === "test")) return null;

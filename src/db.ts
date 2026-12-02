@@ -297,6 +297,11 @@ export class Store {
     return row ? rowToTask(row) : undefined;
   }
 
+  /** 花销统计用：只取需要的几列（不带提示词和结果正文，几千条也很快） */
+  listTaskCosts(limit: number): { id: string; agent: string; status: string; parentId: string | null; rootId: string; issueId: number | null; cost: number; runtime: string | null; model: string | null; createdAt: string }[] {
+    return (this.db.prepare(`SELECT id, agent, status, parent_id, root_id, issue_id, cost, runtime, model, created_at FROM tasks ORDER BY created_at DESC LIMIT ?`).all(limit) as any[])
+      .map((r) => ({ id: r.id, agent: r.agent, status: r.status, parentId: r.parent_id, rootId: r.root_id, issueId: r.issue_id ?? null, cost: r.cost ?? 0, runtime: r.runtime ?? null, model: r.model ?? null, createdAt: r.created_at }));
+  }
   listTasks(
     filter: { status?: string; rootId?: string; parentId?: string; rootsOnly?: boolean; issueId?: number; limit?: number } = {},
   ): Task[] {
