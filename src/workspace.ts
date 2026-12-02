@@ -113,6 +113,10 @@ export class Workspace {
     }
     // 基线来源：本地交付从本机仓库取（含未推送的提交），否则取远端
     await git(["fetch", this.baseSrc(p), `+refs/heads/${base}:refs/remotes/origin/${base}`], repo);
+    // 本地交付模式下，把共享仓库的 refs/heads/<base> 固化为 origin/<base> 的符号引用：
+    // 主干只有一个来源（origin/<base>，由 Hub 从本地主仓拉取），杜绝第二个可被手工改动的本地 <base>
+    // （OPS-464：agent 手动「Merge branch 'dev'」用的就是这个无人维护的 refs/heads/dev）。
+    if (isLocal(p)) await git(["symbolic-ref", `refs/heads/${base}`, `refs/remotes/origin/${base}`], repo).catch(() => {});
     const dir = this.dir(p, key);
     if (!existsSync(dir)) {
       mkdirSync(join(dir, ".."), { recursive: true });
