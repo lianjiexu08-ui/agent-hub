@@ -1,6 +1,6 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
-import { compress } from "hono/compress";
+import { gzipSync } from "node:zlib";
 import { z } from "zod";
 import type { Store } from "./db.ts";
 import type { Uploads } from "./uploads.ts";
@@ -177,13 +177,18 @@ export function createApp(store: Store, runtime: Runtime, security?: Security, e
 
   // ---------- 面板数据与操作 ----------
   if (extras) {
-    // 状态接口每次轮询都整份下发（几 MB 的 JSON，重复的键很多），压缩后小一个数量级。只压这两个接口，事件流不动
-    app.use("/api/state", compress());
-    app.use("/api/rpc", compress());
-    app.get("/api/state", async (c) => c.json(await extras.state()));
+    // 状态接口每次轮询都整份下发（几 MB 的 JSON，重复的键很多），压缩后小一个数量级。只压这两个接口，事件流不动。
+    // 一次性同步压缩（3 MB 几十毫秒）：hono 的 compress 是流式的，切成小块交给 libuv 线程池，
+    // 线程池被智能体运行的文件读写占着时每块都要排队，本机下载 0.9 MB 要 20 多秒（12-02）
+    const json = (c: Context, data: unknown) => {
+      const body = JSON.stringify(data);
+      if (body.length < 2048 || !/\bgzip\b/.test(c.req.header("accept-encoding") ?? "")) return c.body(body, 200, { "content-type": "application/json; charset=UTF-8" });
+      return c.body(gzipSync(body, { level: 5 }), 200, { "content-type": "application/json; charset=UTF-8", "content-encoding": "gzip", vary: "accept-encoding" });
+    };
+    app.get("/api/state", async (c) => json(c, await extras.state()));
     app.post("/api/rpc", async (c) => {
       const { method, args } = (await c.req.json()) as { method: string; args?: unknown[] };
-      return c.json({ result: (await extras.rpc(method, args ?? [])) ?? null });
+      return json(c, { result: (await extras.rpc(method, args ?? [])) ?? null });
     });
   }
 
