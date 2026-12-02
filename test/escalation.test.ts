@@ -17,7 +17,7 @@ import { tmpWs } from "./helpers.ts";
 
 const GOOD = "从 CSV 批量创建工作项。\n\n验收标准：\n- 支持标题、描述、负责人、优先级四列\n- 格式错误的行给出行号提示，其余行照常导入\n- 一次最多 500 行";
 
-function setup(opt: { agent?: Record<string, unknown>; fail?: boolean; escalation?: Record<string, unknown> } = {}) {
+function setup(opt: { agent?: Record<string, unknown>; fail?: boolean; escalation?: Record<string, unknown>; small?: Record<string, unknown> } = {}) {
   const used: string[] = [];
   const cli: CliExecutor = {
     run: async (task, agent) => {
@@ -30,6 +30,7 @@ function setup(opt: { agent?: Record<string, unknown>; fail?: boolean; escalatio
   store.upsertAgent(AgentSchema.parse({ name: "developer", description: "dev", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro", ...opt.agent }));
   const settings = new Settings(store);
   if (opt.escalation) settings.patch({ escalation: opt.escalation as never });
+  if (opt.small) settings.patch({ smallTickets: opt.small as never });
   const runtime = new Runtime(store, { create: async () => { throw new Error("不应调用内置模型"); } }, { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
   runtime.cli = cli;
   const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
@@ -103,3 +104,34 @@ test("可以指定升级到的模型", async () => {
   assert.equal(r.task.model, "opus");
 });
 
+
+const OPUS = { runtime: "claude-code", cliModel: "claude-opus-5-5" };
+const SMALL = { on: true, runtime: "pi", model: "deepseek/deepseek-v4-pro", maxLines: 300 };
+const CHECKED = { scope: { modify: ["src/a.ts"], add: [], keep: [] }, checks: [{ text: "接口返回 200", check: "cmd", how: "npm test" }, { text: "有单测", check: "test", how: "a.test.ts::x" }], size: 200 };
+
+test("小单分流：拆单建的、全是命令 / 测试检查、行数在上限内的单改用便宜模型", async () => {
+  const s = setup({ agent: OPUS, small: SMALL, escalation: { on: true, runtime: "claude-code", model: "claude-opus-5-5", reworks: 2 } });
+  await s.run(CHECKED);
+  assert.equal(s.used[0], "pi deepseek/deepseek-v4-pro");
+});
+
+test("小单分流：超过行数上限、有页面或评审判断的标准、不是拆单建的，都用开发智能体自己的模型", async () => {
+  const s = setup({ agent: OPUS, small: SMALL });
+  await s.run({ ...CHECKED, size: 350 });
+  await s.run({ ...CHECKED, checks: [...CHECKED.checks, { text: "按钮可点", check: "page", how: "点一下" }] });
+  await s.run({});
+  assert.ok(s.used.length >= 3 && s.used.every((u) => u === "claude-code claude-opus-5-5"), s.used.join("|"));
+});
+
+test("小单返工够次数：升级回开发智能体自己的强模型", async () => {
+  const s = setup({ agent: OPUS, small: SMALL, escalation: { on: true, runtime: "claude-code", model: "claude-opus-5-5", reworks: 2 } });
+  const r = await s.run({ ...CHECKED, ciFixes: 1, seniorReviews: 1 });
+  assert.equal(s.used[0], "claude-code claude-opus-5-5");
+  assert.match(r.log(), /⬆ 已经返工 2 次/);
+});
+
+test("小单分流没开：照常用开发智能体自己的模型", async () => {
+  const s = setup({ agent: OPUS });
+  await s.run(CHECKED);
+  assert.equal(s.used[0], "claude-code claude-opus-5-5");
+});

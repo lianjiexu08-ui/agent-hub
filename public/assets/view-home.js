@@ -134,7 +134,7 @@ async function createPlan(card) {
   for (const [n, x] of card.items.entries()) {
     if (!x.on || !x.title.trim()) continue;
     const dependsOn = (x.dependsOn ?? []).map((d) => byIndex.get(d)).filter(Boolean);
-    const i = await issuesApi.create({ projectId: card.projectId, title: x.title.trim(), description: x.description, priority: Number(x.priority), assignee: x.assignee || null, labels: x.labels, dependsOn, ...(x.scope ? { scope: x.scope } : {}), ...(x.checks?.length ? { checks: x.checks } : {}), ...(goal ? { goal: { id: goal.id, index: n + 1 } } : {}), status: card.startNow ? undefined : "backlog", github: !!issuesApi.project(card.projectId)?.repo && issuesApi.project(card.projectId).sync.pushNew, linear: linearPushable(issuesApi.project(card.projectId)) && issuesApi.project(card.projectId).linear.pushNew });
+    const i = await issuesApi.create({ projectId: card.projectId, title: x.title.trim(), description: x.description, priority: Number(x.priority), assignee: x.assignee || null, labels: x.labels, dependsOn, ...(x.scope ? { scope: x.scope } : {}), ...(x.checks?.length ? { checks: x.checks } : {}), ...(x.size ? { size: x.size } : {}), ...(goal ? { goal: { id: goal.id, index: n + 1 } } : {}), status: card.startNow ? undefined : "backlog", github: !!issuesApi.project(card.projectId)?.repo && issuesApi.project(card.projectId).sync.pushNew, linear: linearPushable(issuesApi.project(card.projectId)) && issuesApi.project(card.projectId).linear.pushNew });
     keys.push(i.key);
     byIndex.set(n + 1, i.key);
   }

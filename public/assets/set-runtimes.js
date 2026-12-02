@@ -221,11 +221,36 @@ function runtimesSection(customService) {
       h("span", { class: "muted", style: "font-size:12.5px" }, "已安装的直接可用；智能体选用哪个底座，就用哪个底座的模型")),
     h("div", {}, RUNTIME_DEFS.map(card)),
     fallbackBlock(),
+    smallTicketsBlock(),
     escalationBlock(),
     h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin:16px 0 6px" },
       h("b", { style: "font-size:13px" }, "自定义模型服务"),
       h("span", { class: "muted", style: "font-size:12.5px" }, "没有可用底座、或想用别的服务商时在这里配置；内置运行底座的智能体使用这里的模型")),
     customService);
+}
+
+/** 拆单建的小单改用便宜模型 */
+function smallTicketsBlock() {
+  const S = settings.get();
+  S.smallTickets ??= { on: false, runtime: "pi", model: "cloudrouter-deepseek/deepseek-v4-pro", maxLines: 300 };
+  const T = S.smallTickets;
+  const target = h("input", { style: "max-width:320px;font-family:var(--mono, monospace);font-size:12.5px", placeholder: "底座 模型，如 pi cloudrouter-deepseek/deepseek-v4-pro" });
+  target.value = `${T.runtime} ${T.model ?? ""}`.trim();
+  target.onchange = () => {
+    const [runtime, ...m] = target.value.trim().split(/\s+/);
+    if (!runtime || !S.runtimes?.[runtime]) return toast(`没有这个运行底座：${runtime || "（空）"}`, "err");
+    T.runtime = runtime; T.model = m.join(" ");
+    settings.patch(); toast("小单模型已保存", "ok");
+  };
+  const n = h("input", { type: "number", min: 50, max: 400, step: 50, style: "width:80px", onchange: (e) => { T.maxLines = Math.max(50, Number(e.target.value) || 300); settings.patch(); } });
+  n.value = T.maxLines ?? 300;
+  return h("div", { style: "margin:16px 0 6px" },
+    h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px" },
+      h("b", { style: "font-size:13px" }, "拆单建的小单用便宜模型"),
+      h("span", { class: "muted", style: "font-size:12.5px" }, "范围和检查方式拆单时已由强模型定好；每条标准都是命令或测试检查、不是前端、预计行数不超过上限的单，开发改用下面的模型。返工够次数后升级回强模型")),
+    h("div", { class: "checks" }, checkboxP(T.on, (on) => { T.on = on; settings.patch(); }, "开启小单分流", "关闭后所有单都用开发智能体自己的模型")),
+    field("小单用", target, ""),
+    field("预计行数上限", h("div", { class: "row" }, n, h("span", { class: "muted", style: "font-size:12.5px" }, "行（不含测试和生成文件）")), "拆单时 planner 写的预计改动行数"));
 }
 
 /** 按质量信号升级到强模型 */

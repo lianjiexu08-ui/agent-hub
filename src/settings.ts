@@ -82,6 +82,8 @@ export interface GlobalSettings {
    * model 为空表示用该 CLI 的默认模型。
    */
   escalation: { on: boolean; runtime: string; model: string; reworks: number };
+  /** 小单分流：拆单建的、全部标准都能用命令 / 测试检查、预计行数不超过 maxLines、不是前端的单，开发改用这个（便宜的）模型 */
+  smallTickets: { on: boolean; runtime: string; model: string; maxLines: number };
   budget: BudgetConfig;
   /** CLI 底座模型的价格（每百万 tokens，单位同预算），键为 provider/model 或模型名。没配的按 $4 / $20 估 */
   cliPrices?: Record<string, { input: number; output: number; cacheRead?: number; cacheWrite?: number }>;
@@ -106,6 +108,7 @@ const defaults = (): GlobalSettings => ({
   // 默认只兜底到 Claude Code（用它自己的默认模型）；pi 的供应商因机器而异，不写死，在设置里按本机检测到的模型添加
   fallback: { on: true, chain: [{ runtime: "claude-code", model: "" }] },
   escalation: { on: true, runtime: "claude-code", model: "", reworks: 2 },
+  smallTickets: { on: false, runtime: "pi", model: "cloudrouter-deepseek/deepseek-v4-pro", maxLines: 300 },
   budget: { daily: 50, perIssue: 10, perProject: {} },
   guard: { isolation: "worktree", network: "allowlist", protectedBranches: ["main", "release/*"], protectedPaths: [".github/**", "**/migrations/**", "infra/**", "**/auth/**", "**/payment/**"], maxDiff: 800, requireTests: true, access: "token", secrets: [] },
   notify: DEFAULT_NOTIFY,
@@ -150,14 +153,14 @@ export class Settings {
   get(): GlobalSettings {
     const d = defaults();
     const s = this.store.docGet<GlobalSettings>("settings", "global") ?? d;
-    return { ...d, ...s, notify: { ...d.notify, ...s.notify }, guard: { ...d.guard, ...s.guard }, budget: { ...d.budget, ...s.budget }, qa: { ...d.qa, ...s.qa }, runtimes: { ...d.runtimes, ...s.runtimes }, concurrency: { ...d.concurrency, ...s.concurrency }, fallback: { ...d.fallback, ...s.fallback }, escalation: { ...d.escalation, ...s.escalation } };
+    return { ...d, ...s, notify: { ...d.notify, ...s.notify }, guard: { ...d.guard, ...s.guard }, budget: { ...d.budget, ...s.budget }, qa: { ...d.qa, ...s.qa }, runtimes: { ...d.runtimes, ...s.runtimes }, concurrency: { ...d.concurrency, ...s.concurrency }, fallback: { ...d.fallback, ...s.fallback }, escalation: { ...d.escalation, ...s.escalation }, smallTickets: { ...d.smallTickets, ...s.smallTickets } };
   }
   private put(s: GlobalSettings) { this.store.docPut("settings", "global", { id: "global", ...s }); }
   /** 允许前端修改的部分（不含密钥） */
-  patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "cliPrices" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback" | "escalation">>) {
+  patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "cliPrices" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback" | "escalation" | "smallTickets">>) {
     const s = this.get();
     for (const k of ["defaultModel", "defaultEffort", "models", "assistantModel"] as const) if (p[k] !== undefined) (s as any)[k] = p[k];
-    for (const k of ["runtimes", "budget", "guard", "notify", "qa", "concurrency", "fallback", "escalation", "cliPrices"] as const) if (p[k]) (s as any)[k] = { ...(s as any)[k], ...p[k] };
+    for (const k of ["runtimes", "budget", "guard", "notify", "qa", "concurrency", "fallback", "escalation", "smallTickets", "cliPrices"] as const) if (p[k]) (s as any)[k] = { ...(s as any)[k], ...p[k] };
     this.put(s);
   }
   private secrets(): Record<string, string> { return this.store.docGet("secrets", "global") ?? {}; }

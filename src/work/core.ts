@@ -127,6 +127,8 @@ export interface Issue {
   scope?: PlanScope;
   /** 拆单时定的验收标准与检查方式 */
   checks?: PlanCriterion[];
+  /** 拆单时预计的改动行数（不含测试与生成文件） */
+  size?: number;
   /** 每条验收标准最近一次的检查结果，下标与 checks 对应 */
   checkResults?: (CheckResult | null)[];
   /** 所属目标（拆分计划创建的单才有） */
@@ -1163,7 +1165,7 @@ export abstract class WorkCore {
     return name;
   }
 
-  async create(input: { projectId: string; title: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; github?: boolean; linear?: boolean; hotfix?: boolean; dependsOn?: (string | number)[]; scope?: PlanScope; checks?: PlanCriterion[]; goal?: { id: string; index: number } }, actor = ME): Promise<ReturnType<WorkCore["view"]>> {
+  async create(input: { projectId: string; title: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; github?: boolean; linear?: boolean; hotfix?: boolean; dependsOn?: (string | number)[]; scope?: PlanScope; checks?: PlanCriterion[]; size?: number; goal?: { id: string; index: number } }, actor = ME): Promise<ReturnType<WorkCore["view"]>> {
     const p = this.proj(input.projectId);
     if (!p) throw new WorkError("请先选择项目");
     if (!input.title?.trim()) throw new WorkError("标题不能为空");
@@ -1175,6 +1177,7 @@ export abstract class WorkCore {
     if (input.dependsOn?.length) i.dependsOn = this.resolveDeps(i, input.dependsOn);
     if (input.scope) i.scope = input.scope;
     if (input.checks?.length) i.checks = input.checks;
+    if (input.size && input.size > 0) i.size = Math.round(input.size);
     const goal = input.goal ? this.store.docGet<Goal & { planLayers: number[][] }>("goals", input.goal.id) : null;
     if (goal && goal.projectId === p.id) i.goalId = goal.id;
     if (input.hotfix) {
@@ -1767,9 +1770,28 @@ export abstract class WorkCore {
   /** 运行开始时：已升级的工作项，负责它的智能体换用升级模型（只换底座和模型，角色、提示词、技能不变） */
   protected agentFor(task: Task, agent: Agent): Agent | null {
     if (task.issueId == null || task.parentId !== null || task.source !== "issue") return null;
-    if (!this.getIssue(task.issueId)?.boost) return null;
-    const b = this.boostTarget(agent.name);
-    return b ? { ...agent, runtime: b.runtime, cliModel: b.model } : null;
+    const i = this.getIssue(task.issueId);
+    if (!i) return null;
+    if (i.boost) {
+      const b = this.boostTarget(agent.name);
+      return b ? { ...agent, runtime: b.runtime, cliModel: b.model } : null;
+    }
+    // 小单分流：只换开发的模型，返工满次数后照常升级回强模型
+    const sm = i.assignee === agent.name ? this.smallTarget(i) : null;
+    return sm ? { ...agent, runtime: sm.runtime, cliModel: sm.model } : null;
+  }
+  /**
+   * 拆单建的小单改用便宜模型：难的部分（读代码、划范围、定检查方式）拆单时已经由强模型做完，
+   * 剩下的是在划定的文件里按标准改代码，做错了命令 / 测试检查会拦下来。
+   * 条件：有范围和检查方式、每条标准都是命令或测试、预计行数不超过上限、不是前端（页面要人眼判断）
+   */
+  smallTarget(i: Issue): { runtime: string; model: string } | null {
+    const S = this.settings.get(), T = S.smallTickets;
+    if (!T?.on || !T.runtime || !S.runtimes[T.runtime]?.template) return null;
+    if (!i.scope || !i.checks?.length || !i.size || i.size > (T.maxLines || 300)) return null;
+    if (!i.checks.every((c) => c.check === "cmd" || c.check === "test")) return null;
+    if (i.assignee === "frontend-dev" || devArea(i) === "frontend-dev") return null;
+    return { runtime: T.runtime, model: T.model ?? "" };
   }
   /** 测试 / 评审未通过、CI 修复、资深评审退回，合计返工了几次 */
   protected reworks(i: Issue) {
@@ -1777,10 +1799,17 @@ export abstract class WorkCore {
     return { tests, ci: i.ciFixes ?? 0, senior: i.seniorReviews ?? 0, total: tests + (i.ciFixes ?? 0) + (i.seniorReviews ?? 0) };
   }
   /** 还能不能升级（没升级过，且设置里有可用的升级模型） */
-  canBoost(i: Issue) { return !i.boost && !!this.boostTarget(i.assignee); }
+  canBoost(i: Issue) { return !i.boost && !!this.boostFor(i); }
+  /** 这张单升级后用什么：设置里的升级模型；小单的升级模型和智能体自己的一样时，升级就是回到智能体自己的模型 */
+  protected boostFor(i: Issue): { runtime: string; model: string } | null {
+    const b = this.boostTarget(i.assignee);
+    if (b) return b;
+    const a = this.smallTarget(i) && i.assignee ? this.store.getAgent(i.assignee) : null;
+    return a ? { runtime: a.runtime ?? "builtin", model: a.cliModel ?? "" } : null;
+  }
   /** 标记升级并留言；调用方负责保存。返回是否真的升级了 */
   protected boost(i: Issue, reason: string): boolean {
-    const b = this.boostTarget(i.assignee);
+    const b = this.boostFor(i);
     if (i.boost || !b) return false;
     const to = `${b.runtime}${b.model ? ` ${b.model}` : ""}`;
     i.boost = { at: now(), reason, to };

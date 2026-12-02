@@ -94,7 +94,12 @@ export class Workspace {
   }
   private repoDir(p: Proj) { return join(this.root, "repos", p.repo!.fullName.replace("/", "__")); }
   dir(p: Proj, key: string) { return join(this.root, "worktrees", p.repo!.fullName.replace("/", "__"), key); }
-  private url(p: Proj) { return this.remoteUrl ? this.remoteUrl(p) : `https://x-access-token:${this.token()}@github.com/${p.repo!.fullName}.git`; }
+  /**
+   * 远端地址：不再把 GitHub token 拼进 URL——clone 会把带 token 的 URL 原样写进 .git/config，
+   * 任何能读仓库配置、日志或进程参数的地方都可能泄露。凭据改由 git 的 credential helper 提供
+   * （本机已配置 gh auth git-credential / credential.helper=store），token 既不落配置也不进进程参数。
+   */
+  private url(p: Proj) { return this.remoteUrl ? this.remoteUrl(p) : `https://github.com/${p.repo!.fullName}.git`; }
 
   prepare(p: Proj, key: string): Promise<string> { return this.withRepo(p, () => this.prepareUnlocked(p, key)); }
   private async prepareUnlocked(p: Proj, key: string): Promise<string> {
