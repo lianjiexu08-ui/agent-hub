@@ -15,6 +15,7 @@ import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
 import { parseRetro } from "../src/retro.ts";
+import { tmpWs } from "./helpers.ts";
 
 const REPLY = `归纳如下。
 \`\`\`json
@@ -27,7 +28,7 @@ async function setup() {
   for (const n of ["developer", "project-lead"]) store.upsertAgent(AgentSchema.parse({ name: n, description: n, skills: n === "developer" ? ["git-pr-workflow"] : [] }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5, 15] }), { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: true });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
   const p = work.saveProject({ name: "演示", key: "RT" });
   work.setLead(p.id, { mode: "on_demand" });
   const asked: string[] = [];

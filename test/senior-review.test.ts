@@ -16,6 +16,8 @@ import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
+import { tmpWs } from "./helpers.ts";
+import { join } from "node:path";
 
 async function scenario(verdict: string | null | string[], files = ["backend/app/x.py"], opt: { preset?: Record<string, unknown>; conflict?: boolean; dirty?: boolean; accept?: "human" | "lead"; reReview?: boolean; infra?: boolean; dv?: Record<string, unknown> } = {}) {
   const merged: number[] = [];
@@ -43,10 +45,11 @@ async function scenario(verdict: string | null | string[], files = ["backend/app
   const answers = Array.isArray(verdict) ? [...verdict] : null;
   runtime.callAgent = async (_a: string, input: string) => { asked.push(input); return { taskId: "t", status: "completed", result: (answers ? answers.shift() : verdict as string | null) ?? "", error: null, timedOut: false }; };
   const github = new GitHub(() => "tok", `http://127.0.0.1:${(srv.address() as { port: number }).port}`);
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const wsRoot = tmpWs();
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new Workspace(wsRoot, () => null), simulate: false });
   const p = work.saveProject({ name: "演示", key: "SR" });
   await work.connectRepo(p.id, "x/y");
-  if (opt.dv) { const pp = work.proj(p.id)!; pp.delivery = { baseBranch: "", mode: "pr", localPath: "", afterMerge: "", ...opt.dv } as never; work["saveProj"](pp); mkdirSync("/tmp/agent-hub-test-ws/worktrees/x__y/SR-1", { recursive: true }); }
+  if (opt.dv) { const pp = work.proj(p.id)!; pp.delivery = { baseBranch: "", mode: "pr", localPath: "", afterMerge: "", ...opt.dv } as never; work["saveProj"](pp); mkdirSync(join(wsRoot, "worktrees/x__y/SR-1"), { recursive: true }); }
   work.setLead(p.id, { mode: "on_demand", mergePolicy: "auto", ...(opt.accept ? { acceptance: opt.accept } : {}) });
   const v = await work.create({ projectId: p.id, title: "推送", status: "backlog" });
   const i = work.find(v.key);

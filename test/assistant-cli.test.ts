@@ -20,6 +20,7 @@ import { createApp } from "../src/server.ts";
 import { taskToken, TASK_TOKEN_HEADER } from "../src/auth.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import type { LLM } from "../src/runtime.ts";
+import { tmpWs } from "./helpers.ts";
 
 const savedKey = process.env.ANTHROPIC_API_KEY;
 beforeEach(() => { delete process.env.ANTHROPIC_API_KEY; });
@@ -89,7 +90,7 @@ function setup(opts: { cli?: boolean; llm?: LLM } = {}) {
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 1] }), { maxConcurrency: 2, maxDepth: 2, maxHops: 2 });
   runtimes.push(runtime);
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   work.saveProject({ name: "官网", key: "WEB" });
   const failing: LLM = { create: async () => { throw new Error("401 authentication_error: invalid x-api-key"); } };
   const assistant = new Assistant(store, runtime, work, settings, () => opts.llm ?? failing, false);

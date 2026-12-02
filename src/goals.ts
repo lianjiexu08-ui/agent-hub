@@ -26,10 +26,12 @@ export interface GoalIssue {
   id: number; key: string; title: string; status: string; phase: string | null; cycle: number; cost: number;
   phases: { phase: string; result: string; startedAt: string; endedAt: string | null }[];
   pr: { state: string; mergedAt?: string } | null;
-  leadAccepted?: boolean; seniorReviews?: number; ciFixes?: number; mergeFixes?: number;
+  leadAccepted?: { by: string; at: string } | null; seniorReviews?: number; ciFixes?: number; mergeFixes?: number;
   checks?: { text: string; check: string }[]; checkResults?: ({ status: string } | null)[];
   scope?: { modify: string[]; add: string[] }; changedFiles?: string[];
   wait?: { to: string; reason: string; code?: string } | null;
+  /** 正在进行时此刻具体在做的那一步（Work.view 带出来的，目标页直接展示） */
+  live?: { text: string; tone: string; title?: string } | null;
 }
 
 /** 这张单在 Hub 这边算不算做完了：已完成、已合并，或负责人已验收 */

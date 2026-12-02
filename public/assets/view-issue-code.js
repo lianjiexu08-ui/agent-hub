@@ -44,12 +44,18 @@ function assessRequirement(i) {
   return { score: Math.min(100, score), dims, criteria, aiCriteria: !hasCriteria, questions };
 }
 
+/** 取回过的完整验收记录（id → 记录） */
+const qaFull = new Map();
 const qa = {
   onChange: (fn) => dataListeners.add(fn),
   get: () => ({ ...S.qa, envs: Object.fromEntries(S.projects.map((p) => [p.id, p.env])) }),
   settings: () => S.qa.settings,
   runs: (pid) => S.qa.runs.filter((r) => !pid || r.projectId === pid),
-  run: (id) => S.qa.runs.find((r) => r.id === id),
+  // 状态里结束了的验收不带每步的命令（lite）：打开过的用取回来的完整版，状态变了再取
+  run: (id) => { const r = S.qa.runs.find((x) => x.id === id); const f = qaFull.get(id); return f && r && f.status === r.status && f.endedAt === r.endedAt ? f : r; },
+  /** 取完整的验收记录（详情抽屉打开时用）；取回后重绘回调 */
+  loadFull: (id, then) => { const r = S.qa.runs.find((x) => x.id === id); if (!r?.lite) return; const f = qaFull.get(id); if (f && f.status === r.status && f.endedAt === r.endedAt) return;
+    rpc("qa.run", id).then((full) => { if (full) { qaFull.set(id, full); then?.(); } }).catch(() => {}); },
   // 验收记录按 Hub 内部编号（hubKey）存；调用方传的是显示编号，先换算
   runsFor: (key) => { const hk = (S.issues ?? []).find((i) => i.key === key)?.hubKey ?? key; return S.qa.runs.filter((r) => r.issueKey === hk).slice().reverse(); },
   enqueue: (issue) => act("qa.enqueue", issue.key),

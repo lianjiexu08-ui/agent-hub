@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
+import { compress } from "hono/compress";
 import { z } from "zod";
 import type { Store } from "./db.ts";
 import type { Uploads } from "./uploads.ts";
@@ -9,7 +10,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { virtualSessions } from "./assistant-cli.ts";
 import { detectRuntimeModels, detectRuntimes, verifyRuntimeModels } from "./runtimes.ts";
-import { AgentSchema, McpServerSchema, ToolSchema, type HubEvent } from "./types.ts";
+import { AgentSchema, McpServerSchema, ToolSchema, type HubEvent, type Task } from "./types.ts";
+
+/** 调用树的一个节点：任务本身加上它的子任务（递归） */
+type TaskNode = Task & { children: TaskNode[] };
 
 const PANEL_PATH = new URL("../public/index.html", import.meta.url);
 /** 本进程的启动时间：前端据此判断「重启是否已完成」（旧进程退出前 /health 也会返回 200） */
@@ -173,6 +177,9 @@ export function createApp(store: Store, runtime: Runtime, security?: Security, e
 
   // ---------- 面板数据与操作 ----------
   if (extras) {
+    // 状态接口每次轮询都整份下发（几 MB 的 JSON，重复的键很多），压缩后小一个数量级。只压这两个接口，事件流不动
+    app.use("/api/state", compress());
+    app.use("/api/rpc", compress());
     app.get("/api/state", async (c) => c.json(await extras.state()));
     app.post("/api/rpc", async (c) => {
       const { method, args } = (await c.req.json()) as { method: string; args?: unknown[] };
@@ -294,7 +301,7 @@ export function createApp(store: Store, runtime: Runtime, security?: Security, e
     const task = store.getTask(c.req.param("id"));
     if (!task) return c.json({ error: "not found" }, 404);
     const all = store.listTasks({ rootId: task.rootId, limit: 10_000 });
-    const build = (id: string): unknown => {
+    const build = (id: string): TaskNode => {
       const t = all.find((x) => x.id === id)!;
       return { ...t, children: all.filter((x) => x.parentId === id).reverse().map((x) => build(x.id)) };
     };

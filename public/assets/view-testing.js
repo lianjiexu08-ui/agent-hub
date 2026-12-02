@@ -255,6 +255,7 @@ let runSig = "";
 function renderRun() {
   const r = qaOpen && qa.run(qaOpen);
   if (!r) return;
+  if (r.lite) qa.loadFull(r.id, () => { runSig = ""; renderRun(); });
   // 内容没变就不重绘：结束的验收不会再变；进行中的只在步骤推进时重绘
   const sig = JSON.stringify([r.id, r.status, r.wait, r.cursor, r.cases.map((c) => [c.status, c.steps.length, c.steps.filter((x) => x.status).length])]);
   if (sig === runSig && $("#qaDrawer").children.length) return;

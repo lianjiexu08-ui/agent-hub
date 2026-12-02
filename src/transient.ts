@@ -114,7 +114,6 @@ export function downKind(error: string | null | undefined): string {
   return "不可用";
 }
 
-const DOW = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 /** failedAt 之后、在时区 tz（缺省本机）里第一个 h:m（指定星期几时取那一天） */
 function nextClock(failedAt: Date, h: number, m: number, tz?: string, dow?: string): Date | null {
   const zone = tz && (() => { try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); return tz; } catch { return undefined; } })();

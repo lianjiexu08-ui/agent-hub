@@ -15,6 +15,7 @@ import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
 import { classify, guardCode, type Facts } from "../src/handoff.ts";
+import { tmpWs } from "./helpers.ts";
 
 const base: Facts = {
   status: "todo", assignee: "developer", phase: null, lifecycleDone: false, budgetHold: false, waitingDeps: false, waitingRestart: false,
@@ -63,7 +64,7 @@ function setup() {
   for (const n of ["developer", "project-lead"]) store.upsertAgent(AgentSchema.parse({ name: n, description: n, delegation: n === "project-lead" ? "any" : "none" }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5, 15], reviewFailRate: 0 }), { maxConcurrency: 4, maxDepth: 2, maxHops: 2 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: true });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: true });
   const p = work.saveProject({ name: "演示", key: "HO" });
   work.setLead(p.id, { mode: "on_demand", mergePolicy: "manual" });
   return { store, runtime, work, p };

@@ -45,3 +45,14 @@ test("静态资源：未知文件与路径穿越返回 404", async () => {
     assert.equal(res.status, 404, path);
   }
 });
+
+test("状态接口与 RPC：客户端支持时压缩返回", async () => {
+  const big = { issues: Array.from({ length: 500 }, (_, n) => ({ id: n, title: "工作项标题", status: "in_progress" })) };
+  const withData = createApp(store, runtime, undefined, { state: async () => big, rpc: async () => big });
+  const res = await withData.request("/api/state", { headers: { "accept-encoding": "gzip" } });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-encoding"), "gzip");
+  const plain = await withData.request("/api/state");
+  assert.equal(plain.headers.get("content-encoding"), null, "不支持压缩的客户端照常拿原文");
+  assert.equal((await plain.json()).issues.length, 500);
+});

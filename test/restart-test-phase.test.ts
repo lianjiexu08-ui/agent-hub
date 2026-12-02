@@ -14,13 +14,14 @@ import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
+import { tmpWs } from "./helpers.ts";
 
 test("重启时正在验收：退回执行阶段，续跑提示要求重新 report_phase(do)", async () => {
   const store = new Store(":memory:");
   store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const p = work.saveProject({ name: "演示", key: "RT" });
   const v = await work.create({ projectId: p.id, title: "审计日志", status: "backlog" });
   const i = work.find(v.key);
@@ -49,7 +50,7 @@ test("智能体换了底座 / 模型：旧会话接不上，不再拿旧会话�
   store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro" }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const p = work.saveProject({ name: "演示", key: "RS" });
   const v = await work.create({ projectId: p.id, title: "x", status: "backlog" });
   const i = work.find(v.key);
@@ -70,7 +71,7 @@ test("测试阶段还没排上验收就被重启打断：重发的 report_phase(
   store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const enqueued: string[] = [];
   work.qa = {
     enqueue: (issue: { hubKey?: string; key: string }) => { enqueued.push(issue.hubKey ?? issue.key); return "qr_new"; },
@@ -104,7 +105,7 @@ test("哨兵：智能体在等 Hub 做事（视觉评审、交付收尾）时算
   store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const p = work.saveProject({ name: "演示", key: "HB" });
   const v = await work.create({ projectId: p.id, title: "x", status: "backlog" });
   const i = work.find(v.key);
@@ -129,7 +130,7 @@ test("运行在等验收时结束（工具超时）：测试不记失败；验�
   store.upsertAgent(AgentSchema.parse({ name: "developer", description: "developer" }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const runs: Record<string, { status: string }> = { qr_live: { status: "running" } };
   const enqueued: string[] = [];
   let resolveWait!: (v: unknown) => void;
@@ -177,7 +178,7 @@ function leadSetup(answer: string | null) {
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5000, 6000] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
   const asked: string[] = [];
   (runtime as unknown as { callAgent: unknown }).callAgent = async (_a: string, input: string) => { asked.push(input); return answer == null ? { status: "failed", result: null, error: "boom" } : { status: "completed", result: answer }; };
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const enqueued: string[] = [];
   work.qa = {
     enqueue: () => { enqueued.push("x"); return "qr_again"; },

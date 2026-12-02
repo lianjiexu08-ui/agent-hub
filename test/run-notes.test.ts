@@ -13,13 +13,14 @@ import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
+import { tmpWs } from "./helpers.ts";
 
 test("运行中的新留言随下一次工具结果转交，只给一次", async () => {
   const store = new Store(":memory:");
   store.upsertAgent(AgentSchema.parse({ name: "developer", description: "d" }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 1] }), { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const p = work.saveProject({ name: "演示", key: "RN" });
   const v = await work.create({ projectId: p.id, title: "A", status: "backlog" });
   const i = work.find(v.key);

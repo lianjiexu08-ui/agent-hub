@@ -13,13 +13,14 @@ import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
+import { tmpWs } from "./helpers.ts";
 
 test("巡检：状态没变不重复巡检；有变化且间隔够了才巡检", async () => {
   const store = new Store(":memory:");
   store.upsertAgent(AgentSchema.parse({ name: "project-lead", description: "l" }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [1, 1] }), { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   work.patrolGapMs = 0;
   const p = work.saveProject({ name: "演示", key: "LP" });
   work.setLead(p.id, { mode: "autopilot" });

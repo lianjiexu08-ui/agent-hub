@@ -122,7 +122,10 @@ export class QA implements QAPort {
     this.registerTools();
     this.ticker = setInterval(() => this.tick(), 1000);
   }
-  private emit() { this.runtime.events.emit("event", { type: "work", kind: "qa" } as unknown as HubEvent); }
+  private emit() {
+    // SAFETY: HubEvent is a discriminated union and its "work" member is exactly { type: "work", kind, ...extra }; this literal matches that member, TypeScript just can't narrow a hand-built literal against the union.
+    this.runtime.events.emit("event", { type: "work", kind: "qa" } as unknown as HubEvent);
+  }
   runs(): QARun[] { return this.store.docList<QARun>("qa_runs"); }
   run(id: string) { return this.store.docGet<QARun>("qa_runs", id); }
   private save(r: QARun) { this.store.docPut("qa_runs", r.id, r); this.byIssue = null; }
@@ -137,7 +140,17 @@ export class QA implements QAPort {
     }
     return (this.byIssue.get(key) ?? []).slice().reverse();
   }
-  state() { return { runs: this.runs().slice(-200), settings: this.settings.get().qa, browsers: this.browsers, browserReady: this.browserOn, engine: this.previews?.engine() ?? (this.cliDevEye ? "deveye" : null), deveyeInstalled: this.cliDevEye }; }
+  /**
+   * 状态接口里的验收记录：结束了的不带每一步的命令（占整个状态接口的大半，界面只有打开某次验收时才用），
+   * 打开时用 fullRun 取完整的。进行中、排队中的照旧带全，详情页要实时显示
+   */
+  private lite(r: QARun): QARun & { lite?: boolean } {
+    if (r.status === "running" || r.status === "queued") return r;
+    // 列表、卡片、详情摘要只看步骤的状态、截图、是不是断言；其余（命令、说明、报错、时间）打开详情时再取
+    return { ...r, lite: true, cases: r.cases.map((c) => ({ ...c, steps: c.steps.map((st) => ({ status: st.status, cmd: "", desc: "", ...(st.shot ? { shot: st.shot } : {}), ...(st.assert ? { assert: st.assert } : {}), ...(st.found ? { found: st.found } : {}) }) as typeof st) })) };
+  }
+  fullRun(id: string): QARun | null { return this.run(id) ?? null; }
+  state() { return { runs: this.runs().slice(-200).map((r) => this.lite(r)), settings: this.settings.get().qa, browsers: this.browsers, browserReady: this.browserOn, engine: this.previews?.engine() ?? (this.cliDevEye ? "deveye" : null), deveyeInstalled: this.cliDevEye }; }
 
   private buildCases(i: IssueLike, webOverride?: boolean): Case[] {
     // 浏览器用例要有地方可打开、有工具可用：真实模式下必须配置了测试地址且装有 DevEye。
@@ -188,7 +201,7 @@ export class QA implements QAPort {
     setTimeout(() => this.tick(), 20);
     return r.id;
   }
-  rerun(id: string, issue: IssueLike) { return this.enqueue(issue, "manual"); }
+  rerun(_id: string, issue: IssueLike) { return this.enqueue(issue, "manual"); }
   /**
    * 按现在的规则重判一次已结束的验收：当时因为「没验完」判了不通过、但没验完的都是 tester 判断本机验不了的
    * （至少一条通过、没有缺陷），现在应算通过。改判了返回新结论，否则 null

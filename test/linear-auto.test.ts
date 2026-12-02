@@ -16,6 +16,7 @@ import { Work } from "../src/work.ts";
 import { QA } from "../src/qa.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
+import { tmpWs } from "./helpers.ts";
 
 const STATES: LinearState[] = [
   { id: "s-backlog", name: "Backlog", type: "backlog", position: 0 },
@@ -67,7 +68,7 @@ async function setup(issues: Remote[]) {
   for (const name of ["developer", "frontend-dev", "tester", "project-lead"]) store.upsertAgent(AgentSchema.parse({ name, description: name }));
   const settings = new Settings(store);
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [40, 60], reviewFailRate: 0 }) /* 足够慢：测试里「停止」时运行一定还在进行 */, { maxConcurrency: 8, maxDepth: 3, maxHops: 3 });
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => "lin_api_test", endpoint), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: true });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => "lin_api_test", endpoint), workspace: new Workspace(tmpWs(), () => null), simulate: true });
   const qa = new QA(store, runtime, settings, (id) => work.proj(id), true, { stepMs: 1 });
   qa.forceFail = false;
   work.qa = qa;

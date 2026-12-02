@@ -14,6 +14,7 @@ import { Workspace } from "../src/workspace.ts";
 import { Work } from "../src/work.ts";
 import { simulatedLLM } from "../src/simulate.ts";
 import { AgentSchema } from "../src/types.ts";
+import { tmpWs } from "./helpers.ts";
 
 function setup(answers: string[]) {
   const store = new Store(":memory:");
@@ -22,7 +23,7 @@ function setup(answers: string[]) {
   const runtime = new Runtime(store, simulatedLLM({ delayMs: [5, 6] }), { maxConcurrency: 1, maxDepth: 1, maxHops: 1 });
   const prompts: string[] = [];
   runtime.callAgent = async (_a: string, input: string) => { prompts.push(input); return { taskId: "t", status: "completed", result: answers.shift() ?? "", error: null, timedOut: false }; };
-  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace("/tmp/agent-hub-test-ws", () => null), simulate: false });
+  const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace: new Workspace(tmpWs(), () => null), simulate: false });
   const p = work.saveProject({ name: "演示", key: "LN" });
   work.setLead(p.id, { mode: "on_demand" });
   return { work, settings, p, prompts };
