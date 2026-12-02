@@ -467,9 +467,14 @@ async function renderHome() {
   const queued = all.filter((i) => i.waitingSlot).length;
   const today = new Date().toDateString();
   const spent = (S.costs ?? []).filter((c) => new Date(c.startedAt).toDateString() === today).reduce((a, c) => a + (c.cost ?? 0), 0);
+  const paused = !!S.settings?.paused;
+  const setPaused = (on) => (on && !confirm("暂停流转？不再开始任何运行、不自动恢复、不交负责人决定；正在跑的这一轮跑完就停住。") ? null
+    : rpc("settings.patch", { paused: on }).then(() => { S.settings.paused = on; toast(on ? "已暂停流转" : "已继续，卡住的单会按交接记录接着推", "ok"); renderHome(); }).catch(fail));
   fill($("#homeSide"),
-    h("div", { class: "home-strip", onclick: () => showView("center"), title: "看正在跑的单" },
-      h("span", {}, h("b", {}, running), " 张在跑"), queued ? h("span", {}, h("b", {}, queued), " 张排队") : null, h("span", {}, "今日花费 ", h("b", {}, usd(spent)))),
+    paused ? h("div", { class: "pause-banner" }, h("b", {}, "⏸ 已暂停流转"), h("span", { class: "muted" }, "不开始新运行，也不自动推进"), h("button", { class: "primary", onclick: () => setPaused(false) }, "继续")) : null,
+    h("div", { class: "home-strip" },
+      h("span", { onclick: () => showView("center"), title: "看正在跑的单" }, h("b", {}, running), " 张在跑"), queued ? h("span", {}, h("b", {}, queued), " 张排队") : null, h("span", {}, "今日花费 ", h("b", {}, usd(spent))),
+      paused ? null : h("a", { class: "link", style: "margin-left:auto;font-size:12.5px", onclick: () => setPaused(true) }, "暂停流转")),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "要你处理", h("span", { class: "muted" }, inbox.length ? `${inbox.length} 件，等得最久的在前` : "")),
       h("div", { class: "panel-box" }, inbox.length ? [(homeInboxAll ? inbox : inbox.slice(0, 8)).map((x) => h("div", { class: "feed-row", onclick: () => { location.hash = "#issue=" + x.key; } },
           h("span", { class: "ikey" }, x.key), h("span", { class: "b", title: `${x.title}：${x.text}` }, `${x.title} · ${x.text}`),
@@ -477,7 +482,7 @@ async function renderHome() {
           h("button", { onclick: (e) => { e.stopPropagation(); location.hash = "#issue=" + x.key; } }, inboxAction(x)))),
         inbox.length > 8 ? h("div", { class: "feed-row", style: "cursor:pointer", onclick: () => { homeInboxAll = !homeInboxAll; renderHome(); } }, h("a", { class: "link" }, homeInboxAll ? "收起" : `还有 ${inbox.length - 8} 件，全部展开`)) : null]
         : h("div", { class: "empty", style: "padding:20px" }, "没有要你处理的事"),
-        leadHandling ? h("div", { class: "feed-row muted", style: "font-size:12.5px;cursor:pointer", onclick: () => showView("center") }, `负责人正在代为决定 ${leadHandling} 件（合并、退回、重试或再给一轮），不用你操作`) : null)),
+        leadHandling && !paused ? h("div", { class: "feed-row muted", style: "font-size:12.5px;cursor:pointer", onclick: () => showView("center") }, `负责人正在代为决定 ${leadHandling} 件（合并、退回、重试或再给一轮），不用你操作`) : null)),
     h("div", { class: "center-block" }, h("div", { class: "bh" }, "进行中的目标", h("span", { class: "muted" }, goals.length ? `${goals.length} 个` : ""),
         h("a", { class: "link", style: "margin-left:auto;font-weight:400;font-size:12.5px", onclick: () => { gv.id = null; showView("goals"); } }, "全部目标 →")),
       goals.length ? h("div", { class: "goal-list" }, goals.slice(0, 4).map(goalCard), goals.length > 4 ? h("a", { class: "link", style: "font-size:12.5px", onclick: () => { gv.id = null; showView("goals"); } }, `还有 ${goals.length - 4} 个，去目标页看`) : null)

@@ -894,8 +894,11 @@ details.handoffs[open] > summary::before { content: "▾ "; }
 }
 
 /* ===== 目标（首页卡片、目标列表、目标详情） ===== */
-.home-strip { display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline; font-size: 13px; color: var(--muted); padding: 2px 2px 10px; cursor: pointer; }
+.home-strip { display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline; font-size: 13px; color: var(--muted); padding: 2px 2px 10px; }
 .home-strip b { color: var(--text); font-weight: 600; }
+.home-strip > span:first-child { cursor: pointer; }
+.pause-banner { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 12px; margin-bottom: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); font-size: 13px; }
+.pause-banner button { margin-left: auto; }
 .goal-list { display: flex; flex-direction: column; gap: 8px; }
 .goal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; }
 .goal-card { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); padding: 10px 12px; cursor: pointer; display: flex; flex-direction: column; gap: 6px; min-width: 0; }

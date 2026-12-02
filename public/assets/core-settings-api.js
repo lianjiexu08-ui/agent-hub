@@ -9,7 +9,7 @@ const settings = {
   patch(p = {}) {
     Object.assign(S.settings, p);
     const x = S.settings;
-    return act("settings.patch", { defaultModel: x.defaultModel, defaultEffort: x.defaultEffort, models: x.models, runtimes: x.runtimes, budget: x.budget, guard: x.guard, notify: x.notify, qa: x.qa, concurrency: x.concurrency, fallback: x.fallback, escalation: x.escalation }).catch(fail);
+    return act("settings.patch", { defaultModel: x.defaultModel, defaultEffort: x.defaultEffort, models: x.models, runtimes: x.runtimes, budget: x.budget, guard: x.guard, notify: x.notify, qa: x.qa, concurrency: x.concurrency, fallback: x.fallback, escalation: x.escalation, smallTickets: x.smallTickets }).catch(fail);
   },
   verifyProvider: (id, f) => act("settings.verifyProvider", id ?? null, f),
   removeProvider: (id) => act("settings.removeProvider", id),
