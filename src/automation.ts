@@ -74,7 +74,18 @@ export class Automation {
     // 旧版默认每小时同步：没被人改过的升级为每 5 分钟增量同步（官方 SaaS 的 Webhook 进不了内网，靠轮询）
     const sj = store.docGet<Job>("jobs", "j_sync");
     if (sj && sj.cron === "0 * * * *" && sj.name === "同步 GitHub（所有绑定仓库）") store.docPut("jobs", sj.id, { ...sj, name: "同步 GitHub / Linear", cron: "*/5 * * * *", nextAt: nextRun("*/5 * * * *")?.toISOString() ?? null });
-    setInterval(() => { const j = this.job("j_sentinel"); if (j?.on) void this.runJob(j); }, opts.sentinelMs);
+    // 哨兵巡检：上一次还没结束（多半卡在某个没有超时的调用上）就不叠着跑；
+    // 但超过 5 分钟仍未返回时另起一次并记日志——否则一次卡死会让重试、交接处理、负责人决定全部停摆（12-03 事故）
+    let sentinelTick = 0, sentinelBusy = false, sentinelSince = 0;
+    setInterval(() => {
+      const j = this.job("j_sentinel");
+      if (!j?.on) return;
+      if (sentinelBusy && Date.now() - sentinelSince < 5 * 60_000) return;
+      if (sentinelBusy) this.addLog("job", `上一次哨兵巡检超过 ${Math.round((Date.now() - sentinelSince) / 60000)} 分钟没结束，本次另起（旧的那次可能卡在模型调用上）`);
+      const my = ++sentinelTick;
+      sentinelBusy = true; sentinelSince = Date.now();
+      void this.runJob(j).finally(() => { if (my === sentinelTick) sentinelBusy = false; });
+    }, opts.sentinelMs);
     setInterval(() => { const j = this.job("j_lead"); if (j?.on) void this.runJob(j); }, opts.leadMs);
     setInterval(() => {
       for (const j of this.jobs()) if (j.on && !["sentinel", "lead"].includes(j.action) && j.nextAt && new Date(j.nextAt) <= new Date()) { j.nextAt = nextRun(j.cron)?.toISOString() ?? null; this.store.docPut("jobs", j.id, j); void this.runJob(j); }
