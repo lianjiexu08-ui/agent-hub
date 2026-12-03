@@ -45,6 +45,11 @@ function deliveryState(i) {
 }
 function deliveryLine(i) {
   const { human, text } = deliveryState(i);
+  // 「待规划 / 待办」这种还没开始的状态，列头已经写明了，卡片上不再占一行（有依赖、等名额等具体原因的照常显示）
+  // 没开始的状态只留真正有用的原因（依赖、名额、预算…）；「待规划，还没有开始」「待办，还没有指派」这种和列头重复
+  if (!human && ["backlog", "todo"].includes(i.status) && (text === statusOf(i.status).label || (/^(待规划|待办)/.test(text) && /还没有(开始|指派)/.test(text)))) return null;
+  // 已完成 / 已取消：列头已经写了，卡片上再写一遍没信息量
+  if (!human && ["done", "canceled"].includes(i.status) && text === statusOf(i.status).label) return null;
   return h("div", { class: "iwait delivery-state" + (human ? " human" : "") }, h("b", {}, human ? "需要你处理" : "当前进展"), h("span", {}, text));
 }
 /** 验收段里的哪一步（给卡片和验收板块看） */

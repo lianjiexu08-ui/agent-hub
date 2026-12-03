@@ -235,7 +235,7 @@ async function renderBoard() {
           return h("span", { class: "live", style: "font-size:11.5px;font-weight:500;display:inline-flex;gap:8px", title: `这一列：${nRun} 个运行正在跑，${nQueue} 个在排队等名额（排队的不算「进行中」）` },
             nRun ? h("span", {}, `运行 ${nRun}`) : null, nQueue ? h("span", { class: nRun ? "muted" : "" }, `排队 ${nQueue}`) : null);
         })(),
-        s.id === "flow-wait" && collabCounts.size ? h("small", { class: "muted", title: "本项目已关联工单的运行中协作，按任务数统计；包括在其他列的协作" }, `项目协作：${[...collabCounts].map(([agent,n]) => `${agent} ${n}`).join(" · ")}`) : null,
+        s.id === "flow-wait" && collabCounts.size ? h("small", { class: "muted bcol-note", title: `项目协作（按运行中的协作任务数统计，含其他列）：${[...collabCounts].map(([agent, n]) => `${agent} ${n}`).join("、")}` }, `⟲ ${[...collabCounts].reduce((n, [, v]) => n + v, 0)}`) : null,
         s.id === "flow-wait" && items.some(qaQueued) ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "已合并、排队等合并后页面验收（共用 8100，一个一个来），不算在进行中" }, `排队验收 ${items.filter(qaQueued).length}`) : null,
         s.id === "in_review" && items.length ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "等你：在 Hub 里做最终验收；其余：等测试同学在 Linear 上提测（Done = 完成，打回 = 退回智能体）" }, `需你处理 ${mine}`) : null,
         s.id === "backlog" ? scanHead(scan, items.length) : null,
@@ -270,6 +270,8 @@ function waitLine(w, opts = {}) {
 function collaborationLines(i) {
   return (i.collaborations ?? []).map(r => h("a", { class: "iwait link", href: `#task=${r.id}`, title: "查看协作运行记录（不占工作项槽位）", onclick: e => { e.stopPropagation(); if (ui.openKey) closeDrawer(); } }, h("b", {}, r.agent), h("span", {}, `${r.activity} · ${r.status === "running" ? "运行中" : "排队中"}`)));
 }
+/** Multica 来源标记：和 Linear 的 OPS 编号区分开（两个平台编号可能重名） */
+const mcTag = (m) => m ? h("span", { class: "gh mc", title: `Multica ${m.identifier}${m.status ? ` · ${m.status}` : ""}` }, "◈", m.identifier) : null;
 function issueCard(i, follow = null) {
   return h("div", {
       class: `icard${i.live?.tone === "run" ? " running" : ""}${i.status === "done" ? " done" : ""}${ui.openKey === i.key ? " sel" : ""}`,
@@ -283,7 +285,7 @@ function issueCard(i, follow = null) {
     h("div", { class: "ititle" }, i.title),
     deliveryLine(i), collaborationLines(i),
     scanMark(i),
-    follow ? h("div", { class: "iwait" }, h("b", {}, follow.lead ? `跟进负责人：${follow.lead}` : "未启用项目负责人"), h("span", {}, i.wait?.code === "hub-lead-decide" ? "正在决策" : i.wait?.nextAction === "lead" ? "下一步：负责人决策" : i.wait?.code?.startsWith("orphan") ? "下一步：Hub 恢复运行" : "下一步：等当前步骤返回"), i.wait?.due ? h("small", {}, `检查期限 ${new Date(i.wait.due).toLocaleTimeString()}`) : null) : null,
+    follow ? h("div", { class: "iwait follow" }, h("b", {}, follow.lead ? `跟进负责人：${follow.lead}` : "未启用项目负责人"), h("span", {}, i.wait?.code === "hub-lead-decide" ? "正在决策" : i.wait?.nextAction === "lead" ? "下一步：负责人决策" : i.wait?.code?.startsWith("orphan") ? "下一步：Hub 恢复运行" : "下一步：等当前步骤返回"), i.wait?.due ? h("small", {}, `检查期限 ${new Date(i.wait.due).toLocaleTimeString()}`) : null) : null,
     i.now && i.wait?.to === "agent" ? h("div", { class: "inow", title: `${i.now.who}${i.now.step ? ` · ${i.now.step}` : ""}\n${i.now.action}` },
       h("span", { class: "spin" }), h("b", {}, i.now.who), h("span", { class: "act" }, i.now.action),
       h("span", { class: "el", "data-since": i.now.since }, elapsed(i.now.since))) : null,
@@ -291,7 +293,7 @@ function issueCard(i, follow = null) {
       i.labels.map((l) => h("span", { class: "label" + (l === "hotfix" ? " hot" : "") }, l === "hotfix" ? "⚡ HOTFIX" : l)),
       i.children.total ? h("span", { class: "tag", title: "子工作项完成度" }, `◫ ${i.children.done}/${i.children.total}`) : null,
       i.comments ? h("span", { class: "tag", title: "评论" }, `✎ ${i.comments}`) : null,
-      ghTag(i.github), linearTag(i.linear),
+      ghTag(i.github), linearTag(i.linear), mcTag(i.multica),
       i.pr ? h("span", { class: "gh" + (i.pr.state === "merged" ? " closed" : ""), title: `${prName(i.pr)}（${i.pr.state === "merged" ? "已合并" : "待合并"}）` }, "⑂", prName(i.pr)) : null),
     miniSteps(i));
 }
