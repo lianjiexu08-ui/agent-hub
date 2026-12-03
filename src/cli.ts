@@ -17,7 +17,7 @@ import type { Agent, Task } from "./types.ts";
 import { splitArgs } from "./qa.ts";
 import { cliReceipt, recordReceipt } from "./receipt.ts";
 import type { Store } from "./db.ts";
-import { PrioritySlots } from "./slots.ts";
+import { type ModelStage, PrioritySlots } from "./slots.ts";
 import { knownRuntimeModels, piCompactReserve } from "./runtimes.ts";
 import { costOf, cliCostOf } from "./pricing.ts";
 
@@ -120,7 +120,9 @@ export class CliRunner implements CliExecutor {
   onSessionStarted: ((task: Task, id: string) => void) | null = null;
   /** 写入隔离拦下了越界写入（路径），用于在工作项里留记录 */
   onSandboxDenied: ((task: Task, paths: string[]) => void) | null = null;
-  constructor(settings: Settings, opts: { tmpDir: string; hubUrl: () => string; cwdFor: (task: Task) => string | null; store?: Store; taskToken?: (taskId: string) => string; issueKeyFor?: (task: Task) => string | null }) {
+  private totalSlots?: PrioritySlots;
+  constructor(settings: Settings, opts: { totalSlots?: PrioritySlots; tmpDir: string; hubUrl: () => string; cwdFor: (task: Task) => string | null; store?: Store; taskToken?: (taskId: string) => string; issueKeyFor?: (task: Task) => string | null }) {
+    this.totalSlots = opts.totalSlots;
     this.issueKeyFor = opts.issueKeyFor ?? (() => null);
     this.taskToken = opts.taskToken ?? null;
     this.settings = settings;
@@ -147,17 +149,19 @@ export class CliRunner implements CliExecutor {
    * 同一个底座下不同厂商的并发上限可以单独设（如 pi 下 Kimi 订阅只允许少量并发请求）：
    * 先排厂商的队，拿到后再占底座的槽位，避免等 Kimi 的任务占着 pi 的槽位、把 GLM 的任务也堵住。
    */
-  async acquire(rt: string, priority: number, signal: AbortSignal, model?: string, onWait?: (reason: string | null) => void) {
+  async acquire(rt: string, priority: number, signal: AbortSignal, model?: string, onWait?: (reason: string | null) => void, stage: ModelStage = 'execute') {
     const provider = model?.includes("/") ? model.split("/")[0] : "";
     // 即使暂未设置限额也记占用，运行中新增限额时能计入已持有的槽位。
     const releases: (() => void)[] = [];
     const release = () => { while (releases.length) releases.pop()!(); };
     const take = async (slots: PrioritySlots, label: string) => {
-      const next = slots.acquire(priority, signal);
+      const next = slots.acquire(priority, signal, stage);
       if (slots.waiting) onWait?.(label);
       releases.push(await next);
     };
     try {
+      // 平台先准入：排队等环节预留名额时不能占住底座/模型，挡住有预留名额的任务。
+      if (this.totalSlots) await take(this.totalSlots, "平台总并发 / 环节预留");
       if (model) await take(this.slotsFor(rt, undefined, model), `模型 ${model}`);
       if (provider) await take(this.slotsFor(rt, provider), `供应商 ${provider}`);
       await take(this.slotsFor(rt), `底座 ${rt}`);
@@ -295,7 +299,7 @@ export class CliRunner implements CliExecutor {
   fallbacks(agent: Agent): { runtime: string; model: string }[] {
     const s = this.settings.get();
     if (!s.fallback?.on) return [];
-    return s.fallback.chain.filter((c) => !!s.runtimes[c.runtime]?.template && !(c.runtime === agent.runtime && c.model === agent.cliModel) && this.available(c.runtime, c.model));
+    return [{ runtime: agent.runtime, model: agent.cliModel }, ...(agent.allowedModels ?? [])].filter(c => !!s.runtimes[c.runtime]?.template && this.available(c.runtime, c.model));
   }
   async run(task: Task, agent: Agent, ctx: { system: string; signal: AbortSignal; heartbeat: () => void; progress?: (transcript: BetaMessageParam[]) => void; fresh?: boolean; usage?: (u: { cost: number; inputTokens: number; outputTokens: number }) => void }) {
     const cfg = this.settings.get().runtimes[agent.runtime];

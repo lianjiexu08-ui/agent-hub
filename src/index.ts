@@ -105,6 +105,8 @@ const runtime = new Runtime(store, llm, {
   maxDepth: Number(env("HUB_MAX_DEPTH", "4")),
   maxHops: Number(env("HUB_MAX_HOPS", "3")),
 });
+const limits = settings.get().concurrency;
+runtime.setConcurrency(limits.model, limits.total, limits.builtinModels, limits.reservePerStage);
 runtime.forceBuiltin = simulate;
 const memoryGate = () => {
   const { totalMb, availableMb } = machineMemory();
@@ -145,6 +147,7 @@ work.qa = qa;
 { const n = work.resumeAfterRestart(); if (n) console.log(`[系统] ${n} 张被重启打断的工作项接着推`); }
 void detectDevEye().then((ok) => { qa.cliDevEye = ok; });
 const cliRunner = new CliRunner(settings, {
+  totalSlots: runtime.totalSlots,
   store,
   tmpDir: join(dataDir, "tmp"),
   hubUrl: () => `http://127.0.0.1:${port}`,

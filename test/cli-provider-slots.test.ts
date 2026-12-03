@@ -4,8 +4,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { CliRunner } from "../src/cli.ts";
+import { Runtime } from "../src/runtime.ts";
 import { Store } from "../src/db.ts";
 import { Settings } from "../src/settings.ts";
+
+test('CLI 和内置 API 共享模型总并发，取消等待释放已获取的下层槽', async () => {
+  const store=new Store(':memory:'), settings=new Settings(store); let called=0;
+  const runtime=new Runtime(store,{create:async()=>{called++; return {content:[{type:'text',text:'OK'}]} as never;}},{maxConcurrency:4,maxHops:2,maxDepth:2});
+  runtime.setConcurrency(4,1);
+  const runner=new CliRunner(settings,{tmpDir:'/tmp',cwdFor:()=>null,hubUrl:()=>'',totalSlots:runtime.totalSlots});
+  const release=await runner.acquire('pi',1,new AbortController().signal,'a/x');
+  const query=runtime.quickAsk('internal','hi'); await new Promise(r=>setImmediate(r));
+  assert.equal(called,0);assert.equal(runtime.concurrency().total.waiting,1);
+  release(); assert.equal(await query,'OK');assert.equal(runtime.concurrency().total.running,0);
+});
 
 test("给运行中的模型增加上限只约束该模型；取消排队和取消限额不会漏槽位", async () => {
   const settings = new Settings(new Store(":memory:"));

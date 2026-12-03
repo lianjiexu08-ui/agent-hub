@@ -5,7 +5,7 @@
 import { byPriority} from "../priority.ts";
 import { devArea, pickDevRole } from "../roles.ts";
 import { createHash} from "node:crypto";
-import { PRIORITY_LABEL, STATUS_LABEL, TERMINAL, WorkError, defaultLead, defaultLinear, deliveryOf, flowOf, normalizeAutoRun, now, sinceFor } from "./model.ts";
+import { PRIORITY_LABEL, STATUS_LABEL, TERMINAL, WorkError, defaultLead, defaultLinear, deliveryOf, localDeliveryRule, flowOf, normalizeAutoRun, now, sinceFor } from "./model.ts";
 import type     { BacklogScan, BacklogScanBrief, Delivery, Flow, Handoff, Issue, Lead, LinearBinding, Project} from "./model.ts";
 import { validMulticaId } from "../multica.ts";
 import { AgentSchema } from "../types.ts";
@@ -54,7 +54,7 @@ export abstract class WorkProjects extends WorkCore {
       if (p.linear?.autoRun) p.linear.autoRun = normalizeAutoRun(p.linear.autoRun);
       if (p.linear?.teamId) this.linearStates.delete(p.linear.teamId);
     }
-    this.saveProj(p);
+    this.saveProj(p, { source: input.sync?.source ? "explicit" : undefined, binding: !!input.multica });
     this.emit("project");
     // 改了自动执行范围：立即按新范围过一遍已导入的 issue，不必等下次同步
     if (input.linear?.autoRun) void this.linearAutoPass(p.id).catch(() => {});
@@ -83,7 +83,7 @@ export abstract class WorkProjects extends WorkCore {
     if (!p.sync.source || p.sync.source === "manual") p.sync.source = "github";
     p.pendingRemote = p.simRemote?.length ?? 0;
     this.syncLog(id, "ok", `已绑定仓库 ${fullName}`);
-    this.saveProj(p);
+    this.saveProj(p, { source: p.sync.source === "github" ? "initial-binding" : undefined });
     this.emit("project");
     // 第一次绑定仓库：先做一次不调模型、不执行命令的静态检查，给出配置初稿
     if (!this.simulate && !this.onboardOf(id)) void this.inspectRepo(id).catch(() => {});
@@ -511,6 +511,7 @@ ${(x.description || "（没有描述）").slice(0, 1200)}`;
       scan.progress!.judging.push(...keys);
       this.emit("project");
       const prompt = [
+        localDeliveryRule(p),
         `你是项目「${p.name}」的负责人。下面是 ${batch.length} 张「待规划」的工作项（共 ${backlog.length} 张，分批判断），逐张判断现在能不能交给开发智能体开工。`,
         context,
         `## 这一批要判断的单\n${batch.map(card).join("\n\n")}`,
@@ -587,7 +588,7 @@ ${(x.description || "（没有描述）").slice(0, 1200)}`;
         '只输出一个 JSON：{"action":"merge"|"new"|"skip","id":编号或null,"text":"…"}',
       ].join("\n"),
     ].join("\n\n");
-    const job = this.runtime.callAgent(L.agent, prompt, { timeoutMs: 5 * 60_000, priority: 2 }).then((r) => {
+    const job = this.runtime.callAgent(L.agent, prompt, { timeoutMs: 5 * 60_000, priority: 2, collaboration: { issueId: i.id, activity: "经验归纳" } }).then((r) => {
       const m = (r.result ?? "").match(/\{[\s\S]*\}/);
       const out = m ? JSON.parse(m[0]) as { action?: string; id?: number | null; text?: string } : null;
       const p = this.proj(i.projectId);
@@ -666,7 +667,7 @@ ${(x.description || "（没有描述）").slice(0, 1200)}`;
         const prevTask = prev?.taskId ? this.store.getTask(prev.taskId) : null;
         if (prevTask && !TERMINAL.has(prevTask.status)) continue;
         if (prev && (Date.now() - Date.parse(prev.at) < this.patrolGapMs || prev.sig === sig)) continue;
-        const patrolTask = this.runtime.submit(L.agent, `你是项目「${p.name}」的负责人，正在做例行巡检。\n\n未完成的工作项：\n${open || "（无）"}\n\n如果发现明确、有价值且不与现有工作项重复的改进点，用 create_issue 提出至多 1 个（写清验收标准，指派给合适的智能体并设为 todo）；没有就直接回复「无需新增」。另外，未完成列表里如果有明确与其他工作项重复、或已经不再需要的待规划 / 待办单，用 update_issue 设为 canceled 并在 reason 里写明原因（比如「与 S2T-52 重复」）。`, { source: "issue" });
+        const patrolTask = this.runtime.submit(L.agent, `你是项目「${p.name}」的负责人，正在做例行巡检。\n${localDeliveryRule(p)}\n\n未完成的工作项：\n${open || "（无）"}\n\n如果发现明确、有价值且不与现有工作项重复的改进点，用 create_issue 提出至多 1 个（写清验收标准，指派给合适的智能体并设为 todo）；没有就直接回复「无需新增」。另外，未完成列表里如果有明确与其他工作项重复、或已经不再需要的待规划 / 待办单，用 update_issue 设为 canceled 并在 reason 里写明原因（比如「与 S2T-52 重复」）。`, { source: "issue" });
         p.lead.patrol = { at: now(), sig, taskId: patrolTask.id };
         this.leadLog(p, "持续迭代：开始例行巡检");
       }

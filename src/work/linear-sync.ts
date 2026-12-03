@@ -11,7 +11,7 @@ import { type Issue, type LinearAutoRun, ME, PRIORITY_LABEL, type Project, STATU
 export abstract class WorkLinear extends WorkProjects {
   // ======================= Linear 同步 =======================
   protected canPushLinear(p?: Project): boolean { return !!p?.linear && (p.linear.mode === "two_way" || p.linear.mode === "push"); }
-  protected canImportLinear(p?: Project): boolean { return !!p?.linear && (p.linear.mode === "two_way" || p.linear.mode === "import"); }
+  protected canImportLinear(p?: Project): boolean { return !!p?.linear && this.fromLinear(p) && (p.linear.mode === "two_way" || p.linear.mode === "import"); }
 
   protected async linearStatesFor(teamId: string): Promise<LinearState[]> {
     const hit = this.linearStates.get(teamId);
@@ -32,7 +32,7 @@ export abstract class WorkLinear extends WorkProjects {
     // 同上：绑定团队就是选定 Linear 作为 issue 来源
     if (!p.sync.source || p.sync.source === "manual") p.sync.source = "linear";
     this.linearStates.delete(teamId);
-    this.saveProj(p);
+    this.saveProj(p, { source: p.sync.source === "linear" ? "initial-binding" : undefined });
     this.syncLog(id, "ok", `已绑定 Linear 团队 ${team.name}（${team.key}）`);
     this.emit("project");
   }

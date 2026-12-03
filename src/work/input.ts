@@ -12,7 +12,7 @@ import { DEFAULT_SKILLS } from "../settings.ts";
 import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { WorkActions } from "./actions.ts";
 
-import { FLOW_SKILL, type Issue, deliveryOf, PHASE_LABEL, PRIORITY_LABEL, SINGLE_GUIDE, WAITING_FOR_SOMEONE } from "./core.ts";
+import { FLOW_SKILL, type Issue, deliveryOf, localDeliveryRule, PHASE_LABEL, PRIORITY_LABEL, SINGLE_GUIDE, WAITING_FOR_SOMEONE } from "./core.ts";
 export abstract class WorkInput extends WorkActions {
   /** 写入隔离拦下了越界写入：在工作项里留一条记录（哪次运行、想写哪里） */
   sandboxDenied(task: Task, paths: string[]) {
@@ -73,6 +73,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     // 交付前 Hub 在工作目录里跑的验证命令：告诉智能体，让它汇报前自己先跑同一条
     const dv = deliveryOf(p), verify = dv.testCmd?.trim();
     if (verify && (dv.precheck !== false || dv.ci === "local")) parts.push(`## 验证命令\n你汇报 report_phase(phase="do") 后，Hub 会在工作目录里执行：\n\`\`\`\n${verify}\n\`\`\`\n退出码 0 才算通过。汇报前自己先跑一遍。`);
+    if (dv.mode === "local") parts.push(localDeliveryRule(p));
     return parts.join("\n\n");
   }
 

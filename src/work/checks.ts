@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { sandboxAvailable, sandboxShell, writablePaths } from "../sandbox.ts";
 import { WorkTools } from "./tools.ts";
 
-import { type Issue, MAX_CYCLES, MAX_FIXES, PHASE_LABEL, type Phase, WorkError, baseOf, deliveryOf, now } from "./core.ts";
+import { type Issue, MAX_CYCLES, MAX_FIXES, PHASE_LABEL, type Phase, WorkError, baseOf, deliveryOf, needsLocalVerification, now } from "./core.ts";
 export abstract class WorkChecks extends WorkTools {
   /** 等测试结果并据此推进：通过进入评审，不通过带着完整失败记录退回执行 */
   protected async awaitTest(task: Task, issueId: number, qaRun: string, prMsg: string, key: string, signal: AbortSignal): Promise<string> {
@@ -115,6 +115,7 @@ export abstract class WorkChecks extends WorkTools {
     if (input.result === "blocked") {
       if (input.phase !== "do" || i.status !== "in_progress" || i.phase !== "do" || this.activeRun(i.id)?.id !== task.id) throw new WorkError("只有当前执行运行可以上报人工阻塞");
       const reason = input.note.trim();
+      if (deliveryOf(this.proj(i.projectId)!).mode === "local" && needsLocalVerification(reason)) throw new WorkError("不登记人工阻塞。请在配置的本地仓库按目标分支逐文件对照并运行专项测试；不要合并回填分支、rebase 或推送。若缺实现，只交付本地缺失部分；另有真实本地阻塞时单独报告。");
       if (!reason) throw new WorkError("请说明阻塞原因和需要人工执行的动作");
       i.humanBlock = { at: now(), reason: reason.slice(0, 1500) };
       const active = i.phases.findLast((r) => r.result === "active");

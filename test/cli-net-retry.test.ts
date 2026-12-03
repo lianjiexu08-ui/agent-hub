@@ -14,7 +14,7 @@ const NET = "Request timed out.: Connect Timeout Error (attempted address: gw:44
 
 function setup(fail: (n: number) => string | null) {
   const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "dev", description: "d", runtime: "pi", cliModel: "gw/m1" }));
+  store.upsertAgent(AgentSchema.parse({ name: "dev", description: "d", runtime: "pi", cliModel: "gw/m1", allowedModels: [{runtime:"claude-code",model:""}] }));
   const runtime = new Runtime(store, simulatedLLM(), { maxConcurrency: 2, maxDepth: 1, maxHops: 1 });
   const used: string[] = [];
   const waits: number[] = [];

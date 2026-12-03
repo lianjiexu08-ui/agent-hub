@@ -6,7 +6,7 @@ import { classify, sameWait, type Facts, type Wait } from "../handoff.ts";
 import type { HandoffRow } from "../db.ts";
 import { WorkRetro } from "./retro.ts";
 
-import { type Issue, MAX_CYCLES, PHASE_LABEL, TERMINAL, baseOf, deliveryOf, now, reworkCount } from "./core.ts";
+import { type Issue, MAX_CYCLES, PHASE_LABEL, TERMINAL, baseOf, deliveryOf, localDeliveryRule, needsLocalVerification, now, reworkCount } from "./core.ts";
 export abstract class WorkHandoff extends WorkRetro {
   // ======================= 交接记录：每张单「现在在等谁」 =======================
   protected facts(i: Issue): Facts {
@@ -72,7 +72,7 @@ export abstract class WorkHandoff extends WorkRetro {
     this.waitCache = null;
     this.addComment(i.id, "system", "system", `等待超时，已请 ${agent} 核查：${h.reason}（不重复派单）`);
     const recent = this.comments(i.id).slice(-5).map(c => c.body.slice(0, 400)).join("\n");
-    const r = await this.runtime.callAgent(agent, `只读跟进 ${this.key(i)}「${i.title}」。当前：${h.reason}；从 ${h.at} 起等待。记录：\n${recent}\n给出已有进展和下一步，不改工作项、不启动运行、不跳过验收。没有证据时明确说未知。`, { timeoutMs: 120000, priority: 1 });
+    const r = await this.runtime.callAgent(agent, `只读跟进 ${this.key(i)}「${i.title}」。当前：${h.reason}；从 ${h.at} 起等待。记录：\n${recent}\n给出已有进展和下一步，不改工作项、不启动运行、不跳过验收。没有证据时明确说未知。`, { timeoutMs: 120000, priority: 1, collaboration: { issueId: i.id, activity: "超时跟进" } });
     if (this.store.handoffOpen(i.id)?.id !== h.id) return;
     this.addComment(i.id, agent, "lead", `超时跟进：${r.status === "completed" ? (r.result || "未返回说明").slice(-1200) : "核查未完成，下次巡检重查"}`);
     this.emit("issue");
@@ -191,37 +191,44 @@ export abstract class WorkHandoff extends WorkRetro {
     const empty = h.code === "no-pr" && i.assignee && this.workspace.enabledFor(p, this.store.getAgent(i.assignee) ?? undefined)
       ? await this.workspace.noDiff(p, this.hubKey(i)).then((d) => (d && d.clean && d.ahead === 0 ? d : null)).catch(() => null) : null;
     const leadRetries = (i.reworkLog ?? []).filter((e) => e.kind === "no-pr" && e.reset && e.by === L.agent).length;
+    const eligibleForCoverage = (x: Issue) => deliveryOf(p).mode === "local" && x.status === "in_review" && x.lifecycleDone && this.pageQaSkipped(x) && x.pr?.local === "local" && x.pr.state === "open" && x.pr.files === 0 && x.pr.checks === "passing" && !["failing", "pending", "unknown"].includes(x.pr.ci?.state ?? "") && (!x.pr.guard || x.pr.guard === "独立评审没有放行") && !this.activeRun(x.id);
+    const covered = eligibleForCoverage(i) ? await this.workspace.localCoverage(p, this.hubKey(i)) : null;
     const canClose = !!empty;
     const canRetry = ["stuck", "run-failed", "no-pr", "stopped"].includes(h.code) && !!i.assignee && !roundsOut && !(h.code === "no-pr" && (empty || leadRetries >= 2));
     // 全流程无人值守：有可执行的选项就不给「等人」（负责人拿不准时会一律选它，最后还是落到人身上）
     const actionable = [canMerge ? "合并" : "", canReturn ? "退回" : "", canRetry ? "重试" : "", canMore ? "再给一轮" : "", canClose ? "关闭" : ""].filter(Boolean);
-    const choices = [...actionable, "阻塞"]; // 只有负责人明确说明缺少的外部条件时才升级给人，不以失败或超时自动阻塞。
+    const choices = [...actionable, ...(covered ? ["本地已覆盖"] : []), "阻塞"]; // 只有负责人明确说明缺少的外部条件时才升级给人，不以失败或超时自动阻塞。
     this.addComment(i.id, "system", "system", `🧭 ${h.reason.replace(/^交给负责人决定：/, "")}。交给 ${L.agent} 决定`);
     this.emit("issue");
     const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
     const recent = this.comments(i.id).slice(-8).map((c) => `[${c.author}] ${c.body.slice(0, 600)}`).join("\n\n");
     const input = [
+      localDeliveryRule(p),
       `你是项目「${p.name}」的负责人。${key}「${i.title}」停住了：${h.reason.replace(/^交给负责人决定：/, "")}。由你决定下一步。`,
-      i.pr ? `PR #${i.pr.number}（分支 ${i.pr.branch}）。${dir ? `代码在 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD --stat\` 看改动范围，需要时再看具体文件。` : ""}只读，不要修改、提交或推送。` : "",
+      covered ? `本地基线 ${covered.base}@${covered.target} 已包含工作分支 ${covered.head}，工作区干净。零 diff 不证明需求已完成。只读核验需求逐项对应的本地文件和在该基线通过的测试；若均有证据，写明文件、测试结果及完整目标 SHA ${covered.target}，最后一行「决定：本地已覆盖」。无证据不要选，不得用远端 PR 代替。` : "",
+      i.pr ? `${i.pr.local === "local" ? "本地交付" : `PR #${i.pr.number}`} （分支 ${i.pr.branch}）。${dir ? `代码在 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD --stat\` 看改动范围，需要时再看具体文件。` : ""}只读，不要修改、提交或推送。` : "",
       `需求与验收标准：\n${i.description.slice(0, 3000)}`,
-      (() => { const dv = deliveryOf(p); const ci = i.pr?.ci; return `这个项目的合并门禁：${dv.ci === "local" ? `只用本地验证（\`${dv.testCmd ?? ""}\`），GitHub CI 不作为门禁` : "GitHub CI（跑不起来时有本地验证命令就改用本地验证）"}。${ci ? `当前结果：${ci.source === "local" ? "本地验证" : "GitHub CI"} ${ci.state === "passing" ? "通过" : ci.state}${ci.sha ? `（提交 ${ci.sha.slice(0, 7)}）` : ""}。` : ""}判断能否合并时以门禁为准；验收标准里另有对 CI 的要求时，单独说明。`; })(),
+      (() => { const dv = deliveryOf(p); const ci = i.pr?.ci; return `这个项目的合并门禁：${dv.mode === "local" || dv.ci === "local" ? `只用本地验证（${dv.testCmd || "按项目验收项核验"}），GitHub CI 不作为门禁` : "GitHub CI（跑不起来时有本地验证命令就改用本地验证）"}。${ci ? `当前结果：${ci.source === "local" ? "本地验证" : "GitHub CI"} ${ci.state === "passing" ? "通过" : ci.state}${ci.sha ? `（提交 ${ci.sha.slice(0, 7)}）` : ""}。` : ""}判断能否合并时以门禁为准；验收标准里另有对 CI 的要求时，单独说明。`; })(),
       `最近的记录：\n${recent}`,
       `可选的决定：${choices.map((c) => `「${c}」`).join("、")}。${choices.includes("再给一轮") ? "\n- 再给一轮：3 轮已用完；离通过已经很近（只差一两条、方向是对的）时追加一轮，从现在的代码接着改，不从头来。写清这一轮只需要解决什么。" : ""}\n- 合并：你确认这次改动符合需求、风险可接受，代替人放行（测试和 CI 仍然必须通过）。\n- 退回：有必须修改的问题，写清楚要改什么，交回开发。\n- 重试：问题是偶发的或已经解除，让智能体从中断处接着做。${canClose ? `\n- 关闭：分支相对主干没有任何改动（${empty!.base} 之后 0 个提交、工作区干净），开不出 PR。需求已经由别的单交付、这是重复单、或本来就不用改代码时选它，写清楚由哪张单 / 哪个提交交付，按无代码交付完成。还需要改代码的选「退回」并写清要改什么。` : ""}`,
       `仅当已有证据表明需要授权或必须由人执行的外部操作时选「阻塞」，在最后一行之前具体写明原因和人工动作。评审、排队、临时故障不要转给人。必须在这些选项里选一个；拿不准时选风险最小的那个（能重试先重试，其次退回，最后才合并）。最后一行必须是「决定：${choices.join(" / ")}」之一，例如「决定：${choices[0]}」。`,
     ].filter(Boolean).join("\n\n");
-    const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 20 * 60_000, priority: 1 }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
+    const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 20 * 60_000, priority: 1, collaboration: { issueId: i.id, activity: "负责人决策" } }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
     const text = (r.result ?? "").trim();
-    const said = /决定[:：]\s*(合并|退回|重试|再给一轮|关闭|阻塞|等人)/.exec(text.split("\n").filter((l) => l.trim()).at(-1) ?? "")?.[1];
+    const said = /决定[:：]\s*(合并|退回|重试|再给一轮|关闭|本地已覆盖|阻塞|等人)/.exec(text.split("\n").filter((l) => l.trim()).at(-1) ?? "")?.[1];
     // 没给出能执行的决定：按保守默认（重试 → 退回），不交给人；只有「合并」可选时不替它合并，下次巡检再问
     const fallback = choices.includes("重试") ? "重试" : choices.includes("再给一轮") ? "再给一轮" : choices.includes("退回") ? "退回" : undefined;
     const blockReason = text.split("\n").slice(0, -1).join("\n").trim().slice(-1500);
-    const pick = said && choices.includes(said) && (said !== "阻塞" || (r.status === "completed" && blockReason)) ? said : fallback;
+    const remoteBlock = said === "阻塞" && deliveryOf(p).mode === "local" && needsLocalVerification(blockReason);
+    const invalidCoverage = said === "本地已覆盖" && (!covered || r.status !== "completed" || !blockReason.includes(covered.target));
+    const pick = remoteBlock || invalidCoverage ? undefined : said && choices.includes(said) && (said !== "阻塞" || (r.status === "completed" && blockReason)) ? said : fallback;
     const cur = this.getIssue(i.id)!;
     // 等负责人的这段时间里人已经处理了（状态变了）：不再动
     const now0 = classify(this.facts(cur));
     if (now0.code !== h.code || now0.rescue !== "lead") { this.addComment(cur.id, "system", "system", "🧭 负责人给出决定前这张单已经有了新进展，决定作废"); return false; }
     if (!pick) {
       // 只剩「合并」可选、负责人又没放行：不替它合并，也不交给人；下次巡检再问一次
+      if (remoteBlock) this.addComment(cur.id, "system", "system", localDeliveryRule(p));
       this.addComment(cur.id, L.agent, "lead", `🧭 负责人没有给出「${choices.join(" / ")}」的决定（${(r as { error?: string }).error ?? "最后一行不是「决定：…」"}），下次巡检再看\n\n${text.slice(-2000)}`);
       const open = this.store.handoffOpen(i.id);
       if (open?.code === h.code && open.rescue === "lead") { this.store.handoffPatch(open.id, { handled: 0, due: new Date(Date.now() + 5 * 60000).toISOString() }); this.waitCache = null; }
@@ -232,7 +239,16 @@ export abstract class WorkHandoff extends WorkRetro {
     this.leadLog(p, `${key} 等人 ${mins} 分钟无回应，代为决定：${pick}${byDefault ? "（负责人没给出可执行的决定，按默认）" : ""}`);
     this.addComment(cur.id, L.agent, "lead", `🧭 代为决定：${pick}${byDefault ? `（负责人没给出可执行的决定${r.status !== "completed" ? `：${((r as { error?: string }).error ?? "").slice(0, 120)}` : ""}，按默认处理）` : ""}\n\n${text.slice(-4000)}`);
     cur.stuck = null;
-    if (pick === "阻塞") {
+    if (pick === "本地已覆盖" && covered) {
+      const latest = eligibleForCoverage(cur) ? await this.workspace.localCoverage(p, this.hubKey(cur)) : null;
+      const fresh = this.getIssue(cur.id);
+      if (!latest || latest.target !== covered.target || latest.head !== covered.head || !fresh || fresh.updatedAt !== cur.updatedAt || !eligibleForCoverage(fresh)) {
+        this.addComment(cur.id, "system", "system", "本地核验期间工作项或分支已变化，保留当前状态，不结单"); return false;
+      }
+      // 这是已经存在于基线的改动，不伪造一次 PR 合并或发布记录。
+      fresh.pr = null; fresh.stuck = null;
+      await this.closeNoCode(fresh, latest, `负责人已验收本地 ${latest.base}@${latest.target}，工作分支 ${latest.head} 已包含，不重复合并。\n${blockReason}`);
+    } else if (pick === "阻塞") {
       cur.humanBlock = { at: now(), reason: blockReason };
       this.save(cur); this.track(cur.id); this.emit("issue");
     } else if (pick === "合并") {
@@ -284,6 +300,7 @@ export abstract class WorkHandoff extends WorkRetro {
     this.emit("issue");
     const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
     const input = [
+      localDeliveryRule(p),
       `你是项目「${p.name}」的负责人。${key}「${i.title}」的${stage}补验了 2 次，没有发现缺陷，但下面这些用例仍然没验完。没有人会接手，由你裁定。`,
       `验收记录：\n${(this.qa?.failureReport?.(runId, this.shotDir) ?? note).slice(0, 6000)}`,
       `需求与验收标准：\n${i.description.slice(0, 3000)}`,
@@ -297,7 +314,7 @@ export abstract class WorkHandoff extends WorkRetro {
         "最后一行必须是「决定：放行」或「决定：退回」。",
       ].join("\n"),
     ].filter(Boolean).join("\n\n");
-    const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 20 * 60_000, priority: 1 })
+    const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 20 * 60_000, priority: 1, collaboration: { issueId: i.id, activity: "验收裁定" } })
       .catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
     const text = (r.result ?? "").trim();
     const lines = text.split("\n").filter((l) => l.trim());
@@ -348,6 +365,7 @@ export abstract class WorkHandoff extends WorkRetro {
     this.emit("issue");
     const recent = this.comments(i.id).filter((c) => c.kind !== "system").slice(-8).map((c) => `[${c.author}] ${c.body.slice(0, 800)}`).join("\n\n");
     const input = [
+      localDeliveryRule(p),
       `你是项目「${p.name}」的负责人。${asker} 在做 ${key}「${i.title}」时需要你拍板：`,
       question,
       `需求与验收标准：\n${i.description.slice(0, 3000)}`,
@@ -359,7 +377,7 @@ export abstract class WorkHandoff extends WorkRetro {
         "- 不要回答「等人」「请人确认」：没有人会回复。",
       ].join("\n"),
     ].join("\n\n");
-    const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 15 * 60_000, priority: 1 })
+    const r = await this.op(i.id, "lead-decide", () => this.runtime.callAgent(L.agent, input, { timeoutMs: 15 * 60_000, priority: 1, collaboration: { issueId: i.id, activity: "答复开发" } })
       .catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message })));
     const answerRaw = (r.result ?? "").trim();
     const answer = answerRaw || `负责人没能给出答复（${(r as { error?: string }).error ?? "空回复"}）：按最保守、不阻塞流程的做法自行决定，把假设写进 comment_issue，然后继续。`;

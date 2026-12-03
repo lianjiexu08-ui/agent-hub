@@ -4,14 +4,14 @@
  */
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { GitHub } from "./github.ts";
 
 interface Proj { id: string; repo: { fullName: string; defaultBranch?: string } | null; delivery?: { baseBranch?: string; mode?: string; localPath?: string } }
 /** 基线分支：项目交付策略里填的优先 */
 const baseOfP = (p: Proj) => p.delivery?.baseBranch || p.repo!.defaultBranch || "main";
 /** 本地交付：基线从本机仓库取（它可能有还没推上去的提交），否则从远端取 */
-const isLocal = (p: Proj) => p.delivery?.mode === "local" && !!p.delivery?.localPath;
+const isLocal = (p: Proj) => p.delivery?.mode === "local";
 
 /** Hub 运行时写进工作目录的配置文件（含任务令牌）：提交时排除 */
 export const HUB_FILES = [".gemini/settings.json", ".pi/mcp.json"];
@@ -101,7 +101,7 @@ export class Workspace {
    * - 内置循环只有在开启文件/命令类工具时才需要，否则不该在服务器上开目录
    */
   enabledFor(p: Proj | undefined, agent: { runtime?: string; builtinTools?: string[] } | undefined): boolean {
-    if (!p?.repo || !this.token() || !agent) return false;
+    if (!p?.repo || (!isLocal(p) && !this.token()) || !agent) return false;
     if (agent.runtime && agent.runtime !== "builtin") return true;
     return (agent.builtinTools ?? []).some((t) => WORKSPACE_TOOLS.includes(t));
   }
@@ -115,16 +115,24 @@ export class Workspace {
     const base = baseOfP(p);
     if (!existsSync(join(repo, ".git"))) {
       mkdirSync(join(this.root, "repos"), { recursive: true });
-      await git(["clone", "--no-tags", this.url(p), repo], this.root);
+      await git(["clone", "--no-tags", this.baseSrc(p), repo], this.root);
     }
     // 基线来源：本地交付从本机仓库取（含未推送的提交），否则取远端
     await git(["fetch", this.baseSrc(p), `+refs/heads/${base}:refs/remotes/origin/${base}`], repo);
     // 本地交付模式下，把共享仓库的 refs/heads/<base> 固化为 origin/<base> 的符号引用：
     // 主干只有一个来源（origin/<base>，由 Hub 从本地主仓拉取），杜绝第二个可被手工改动的本地 <base>
     // （OPS-464：agent 手动「Merge branch 'dev'」用的就是这个无人维护的 refs/heads/dev）。
-    if (isLocal(p)) await git(["symbolic-ref", `refs/heads/${base}`, `refs/remotes/origin/${base}`], repo).catch(() => {});
+    if (isLocal(p)) {
+      // 从本地主仓克隆时 HEAD 通常就在 base；先脱离它，否则 HEAD 会间接指向 refs/remotes，git worktree add 将失败。
+      if ([`refs/heads/${base}`, `refs/remotes/origin/${base}`].includes(await git(["symbolic-ref", "-q", "HEAD"], repo).catch(() => ""))) await git(["checkout", "--detach", `origin/${base}`], repo);
+      await git(["symbolic-ref", `refs/heads/${base}`, `refs/remotes/origin/${base}`], repo);
+    }
     // 共享仓库的 origin 也指向本地主仓：否则任何人 `git fetch origin` 都会用 GitHub 的 <base> 覆盖 origin/<base>（OPS-464 复现过）
-    if (isLocal(p)) await git(["remote", "set-url", "origin", p.delivery!.localPath!], repo).catch(() => {});
+    if (isLocal(p)) {
+      await git(["remote", "set-url", "origin", this.baseSrc(p)], repo);
+      // 历史仓库可能有独立的 pushurl，覆盖旧值，避免默认 push 向远端写入。
+      await git(["config", "--replace-all", "remote.origin.pushurl", this.baseSrc(p)], repo);
+    }
     const dir = this.dir(p, key);
     // 目录在、却不是 git 工作区（被回收后只剩 Hub 写进去的 .claude / .pi）：清掉重建，不能在里面接着干活
     if (existsSync(dir) && !existsSync(join(dir, ".git"))) {
@@ -182,6 +190,7 @@ export class Workspace {
    * 远端没被别人改过就推上去（包括覆盖智能体自己推的旧提交），推送期间被改了才拒绝。
    */
   private async pushBranch(p: Proj, dir: string, branch: string) {
+    if (isLocal(p)) throw new Error("本地交付禁止推送远端分支");
     const remote = (await git(["ls-remote", this.url(p), `refs/heads/${branch}`], dir).catch(() => "")).split(/\s/)[0] ?? "";
     await git(["push", `--force-with-lease=refs/heads/${branch}:${remote}`, this.url(p), `HEAD:refs/heads/${branch}`], dir);
   }
@@ -198,8 +207,8 @@ export class Workspace {
     const dir = this.dir(p, key);
     if (!existsSync(join(dir, ".git"))) return null;
     const base = baseOfP(p);
-    // 基线取到最新，保证 rev-list 比较的是当前主干（失败不致命：提交都推不上去，比较自然也不会成立）
-    await git(["fetch", this.baseSrc(p), `+refs/heads/${base}:refs/remotes/origin/${base}`], dir).catch(() => {});
+    // 不能拿旧的 origin/<base> 证明已交付：基线读不到就返回无法判定。
+    try { await git(["fetch", this.baseSrc(p), `+refs/heads/${base}:refs/remotes/origin/${base}`], dir); } catch { return null; }
     const status = await git(["status", "--porcelain"], dir).catch(() => null);
     if (status === null) return null;
     const aheadStr = await git(["rev-list", "--count", `origin/${base}..HEAD`], dir).catch(() => null);
@@ -210,7 +219,26 @@ export class Workspace {
     return { clean: meaningful.length === 0, ahead, base, status: status.trim() };
   }
 
-  private baseSrc(p: Proj) { return isLocal(p) ? p.delivery!.localPath! : this.url(p); }
+  /** 零差异不证明需求完成；这里只给负责人提供可复验的本地提交证据。 */
+  async localCoverage(p: Proj, key: string) {
+    if (!isLocal(p)) return null;
+    try {
+      const path = this.baseSrc(p), dir = this.dir(p, key), base = baseOfP(p);
+      if (await git(["branch", "--show-current"], path) !== base || await git(["branch", "--show-current"], dir) !== `agent/${key.toLowerCase()}`) return null;
+      const diff = await this.noDiff(p, key);
+      if (!diff?.clean || diff.ahead !== 0) return null;
+      const target = await git(["rev-parse", `refs/heads/${base}`], path), head = await git(["rev-parse", "HEAD"], dir);
+      await git(["merge-base", "--is-ancestor", head, target], dir);
+      return { ...diff, target, head };
+    } catch { return null; }
+  }
+
+  private baseSrc(p: Proj) {
+    if (!isLocal(p)) return this.url(p);
+    const path = p.delivery?.localPath;
+    if (!path || !isAbsolute(path) || !existsSync(join(path, ".git"))) throw new Error("本地交付需要有效的本地仓库绝对路径，不会回退到远端仓库");
+    return path;
+  }
 
   /**
    * 本地交付：把工作项分支合进本机仓库的基线分支（例如本地起着 nuxt dev 的那份代码，合进去即热加载）。
@@ -253,6 +281,7 @@ export class Workspace {
   /** 回滚已合并的 PR：基于合并提交创建 revert PR 并合并，返回新 PR 编号 */
   revert(p: Proj, prNumber: number, gh: GitHub): Promise<number> { return this.withRepo(p, () => this.revertUnlocked(p, prNumber, gh)); }
   private async revertUnlocked(p: Proj, prNumber: number, gh: GitHub): Promise<number> {
+    if (isLocal(p)) throw new Error("本地交付禁止创建远端回滚 PR");
     const key = `revert-${prNumber}`;
     try { return await this.revertIn(p, prNumber, gh, key); }
     finally { await this.removeUnlocked(p, key).catch(() => {}); }

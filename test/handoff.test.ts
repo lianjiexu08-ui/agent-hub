@@ -140,6 +140,27 @@ test("总开关关掉：只记录，不处理", async () => {
   assert.equal(s.work.view(s.work.find(v.key)).wait?.code, "orphan-start");
 });
 
+test("协作运行按实际工单展示，不占开发名额，也不触发开发收尾", async () => {
+  const s = setup(); const v = await s.work.create({ projectId:s.p.id,title:'协作记录',status:'backlog' });
+  const other = await s.work.create({ projectId:s.p.id,title:'另一张单',status:'backlog' });
+  const job = s.runtime.callAgent('project-lead','分析', {collaboration:{issueId:v.id,activity:'负责人决策'}});
+  const d = s.work.detail(v.key); assert.equal(d.collaborations.length,1); assert.equal(d.collaborations[0].activity,'负责人决策');
+  assert.equal(s.store.getTask(d.collaborations[0].id)?.issueId,null); assert.equal(d.activeRuns,0); assert.equal(s.work.detail(other.key).collaborations.length,0);
+  const result=await job; assert.equal(result.taskId,d.collaborations[0].id); assert.equal(s.work.detail(v.key).collaborations.length,0);assert.equal(s.work.find(v.key).status,'backlog');
+});
+
+test("本地零差异须由负责人核验目标提交；不调用合并，不伪造 PR", async () => {
+  const s = setup();
+  s.store.docPut('projects',s.p.id,{...s.store.docGet('projects',s.p.id)!,repo:{fullName:'fixture/app',defaultBranch:'dev'},delivery:{mode:'local',baseBranch:'dev',localPath:'/fixture'}});
+  const v = await s.work.create({projectId:s.p.id,title:'后端计算',status:'backlog'});
+  const i = s.work.find(v.key); Object.assign(i,{status:'in_review',lifecycleDone:true,assignee:'developer',pr:{number:0,branch:'agent/ho-1',local:'local',state:'open',files:0,checks:'passing',reviewed:true,guard:'独立评审没有放行'}});s.store.docPut('issues',i.id,i);
+  const target='a'.repeat(40); s.work['workspace'].localCoverage=async()=>({clean:true,ahead:0,status:'',target,head:'b'.repeat(40),base:'dev'});
+  s.work['merge']=async()=>assert.fail('不应合并');s.work['recycle']=()=>{};
+  s.runtime.callAgent=async(_a,q)=>{assert.match(q,/零 diff 不证明需求已完成/);return {status:'completed',result:`核验本地 ${target}：逐项检查与测试通过。\n决定：本地已覆盖`,error:null,taskId:'t',timedOut:false};};
+  await s.work.watch();expire(s,i.id);await s.work.watch();
+  assert.equal(s.work.find(v.key).status,'done',s.work.detail(v.key).activity.map(c=>c.body).join('\n'));assert.equal(s.work.find(v.key).pr,null);
+});
+
 test("等人超时：交给负责人代为决定；不再给「等人」选项，负责人拿不准时按保守默认（退回），不交给人", async () => {
   const s = setup();
   const v = await s.work.create({ projectId: s.p.id, title: "批量导入", status: "backlog" });

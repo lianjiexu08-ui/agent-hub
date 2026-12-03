@@ -100,6 +100,8 @@ export class Store {
     if (!cols.some((c) => c.name === "issue_id")) this.db.exec(`ALTER TABLE tasks ADD COLUMN issue_id INTEGER`);
     if (!cols.some((c) => c.name === "priority")) this.db.exec(`ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`);
     // 每次运行实际用的底座和模型（兜底、升级后可能与智能体配置不同）
+    if (!cols.some((c) => c.name === "collaboration")) this.db.exec(`ALTER TABLE tasks ADD COLUMN collaboration TEXT`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_active_collaborations ON tasks(status) WHERE collaboration IS NOT NULL AND status IN ('running','pending')`);
     if (!cols.some((c) => c.name === "route")) this.db.exec(`ALTER TABLE tasks ADD COLUMN route TEXT`);
     if (!cols.some((c) => c.name === "runtime")) this.db.exec(`ALTER TABLE tasks ADD COLUMN runtime TEXT`);
     if (!cols.some((c) => c.name === "model")) {
@@ -243,10 +245,10 @@ export class Store {
     const ts = now();
     this.db
       .prepare(
-        `INSERT INTO tasks(id, agent, input, status, result, error, parent_id, root_id, depth, hops, source, issue_id, priority, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks(id, agent, input, status, result, error, parent_id, root_id, depth, hops, source, issue_id, priority, created_at, updated_at, collaboration)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(t.id, t.agent, t.input, t.status, t.result, t.error, t.parentId, t.rootId, t.depth, t.hops, t.source, t.issueId, t.priority, ts, ts);
+      .run(t.id, t.agent, t.input, t.status, t.result, t.error, t.parentId, t.rootId, t.depth, t.hops, t.source, t.issueId, t.priority, ts, ts, t.collaboration ? JSON.stringify(t.collaboration) : null);
     return this.getTask(t.id)!;
   }
 
@@ -301,6 +303,9 @@ export class Store {
   }
 
   /** 花销统计用：只取需要的几列（不带提示词和结果正文，几千条也很快） */
+  activeCollaborations() {
+    return this.db.prepare(`SELECT id, agent, status, json_extract(collaboration,'$.issueId') AS issueId, json_extract(collaboration,'$.activity') AS activity FROM tasks WHERE collaboration IS NOT NULL AND status IN ('running','pending') ORDER BY created_at, id`).all() as {id:string;agent:string;status:string;issueId:number;activity:string}[];
+  }
   listTaskCosts(limit: number): { id: string; agent: string; status: string; parentId: string | null; rootId: string; issueId: number | null; cost: number; runtime: string | null; model: string | null; createdAt: string }[] {
     return (this.db.prepare(`SELECT id, agent, status, parent_id, root_id, issue_id, cost, runtime, model, created_at FROM tasks ORDER BY created_at DESC LIMIT ?`).all(limit) as any[])
       .map((r) => ({ id: r.id, agent: r.agent, status: r.status, parentId: r.parent_id, rootId: r.root_id, issueId: r.issue_id ?? null, cost: r.cost ?? 0, runtime: r.runtime ?? null, model: r.model ?? null, createdAt: r.created_at }));
@@ -531,6 +536,7 @@ function rowToTask(r: any): Task {
     outputTokens: r.output_tokens,
     cost: r.cost ?? 0,
     route: r.route ? JSON.parse(r.route) : null,
+    collaboration: r.collaboration ? JSON.parse(r.collaboration) : null,
     runtime: r.runtime ?? null,
     model: r.model ?? null,
     createdAt: r.created_at,

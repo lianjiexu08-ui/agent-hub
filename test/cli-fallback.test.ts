@@ -23,7 +23,7 @@ function setup(fail: (model: string, input: string) => string | null) {
     },
   };
   const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "backend-dev", runtime: "pi", cliModel: "kimi-coding/k3.1-pro" }));
+  store.upsertAgent(AgentSchema.parse({ name: "backend-dev", runtime: "pi", cliModel: "kimi-coding/k3.1-pro", allowedModels: [{runtime:"pi",model:"zai/glm-5.4"},{runtime:"claude-code",model:""}] }));
   const runtime = new Runtime(store, { create: async () => { throw new Error("不应调用内置模型"); } }, { maxConcurrency: 4, maxDepth: 2, maxHops: 2 });
   runtime.cli = cli;
   const notes: string[] = [];
@@ -65,6 +65,13 @@ test("任务本身的错误不换模型；全部不可用时照常失败", async
   const b = await all.runtime.waitFor(all.runtime.submit("backend-dev", "B").id);
   assert.equal(b.status, "failed");
   assert.equal(all.calls.length, 3, "每个候选都试了一次");
+});
+
+test("负责人无备用授权：排队、策略建议与鉴权失败都不能改投全局便宜模型", async () => {
+  const s=setup(()=>"401 Unauthorized"); s.store.upsertAgent(AgentSchema.parse({name:"project-lead",runtime:"claude-code",cliModel:"opus"}));
+  s.cli.overflow=()=>1; s.cli.queued=()=>50; s.runtime.setHooks({agentFor:(_t,a)=>({...a,runtime:"pi",cliModel:"cheap"})});
+  const t=await s.runtime.waitFor(s.runtime.submit("project-lead","判断").id);
+  assert.equal(t.status,"failed"); assert.deepEqual(s.calls.map(c=>c.model),["opus"]);
 });
 
 test("providerDown 识别", () => {

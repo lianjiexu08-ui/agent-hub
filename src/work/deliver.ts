@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { WorkChecks } from "./checks.ts";
 import { devArea } from "../roles.ts";
 
-import { CiAfterSync, type Issue, ME, type Project, WorkError, baseOf, ciReadError, defaultLead, deliveryOf, globMatch, isMergeConflict, now, addRework, reworkCount } from "./core.ts";
+import { CiAfterSync, type Issue, ME, type Project, WorkError, baseOf, ciReadError, defaultLead, deliveryOf, localDeliveryRule, globMatch, isMergeConflict, now, addRework, reworkCount } from "./core.ts";
 export abstract class WorkDeliver extends WorkChecks {
   /** 交付后：项目负责人审核、护栏检查、按合并策略处理 PR、通知 */
   protected afterDeliver(i: Issue) { return this.op(i.id, "deliver", () => this.afterDeliverInner(i)); }
@@ -54,7 +54,7 @@ export abstract class WorkDeliver extends WorkChecks {
     if (ci?.state === "passing") lines.push("✅ CI：全部通过。");
     else if (ci?.state === "unknown") lines.push(`⚠ CI：无法读取（${ci.error}），请自行到 GitHub 确认。`);
     // PR 已经与主干冲突：先解决冲突，再评审 / 合并（否则评审完合并也会失败，评审白做）
-    const conflicted = !!i.pr?.ci?.conflict || (!!i.pr && i.pr.state === "open" && !i.pr.simulated && !i.pr.local && !!p.repo && this.github.available()
+    const conflicted = !!i.pr?.ci?.conflict || (!!i.pr && i.pr.state === "open" && !i.pr.simulated && !i.pr.local && deliveryOf(p).mode !== "local" && !!p.repo && this.github.available()
       && await this.github.pr(p.repo.fullName, i.pr.number).then((r) => r.mergeable === false, () => false));
     if (i.pr && conflicted && await this.fixMergeConflict(i, L.agent)) {
       lines.push(`PR #${i.pr.number} 与主干冲突${i.pr.ci?.conflict ? "，GitHub 不会在冲突的 PR 上运行 CI" : ""}，已安排 ${i.assignee} 合并主干、解决冲突后重新提交（第 ${reworkCount(i, "conflict")} 次）。`);
@@ -233,6 +233,7 @@ export abstract class WorkDeliver extends WorkChecks {
     const p = this.proj(i.projectId);
     const dv = p ? deliveryOf(p) : null;
     const cmd = dv?.testCmd?.trim();
+    if (dv?.mode === "local") return cmd && i.pr ? this.localCi(i, "按本地交付目标验证，不读取 GitHub CI") : null;
     if (i.pr && cmd && dv?.ci === "local") return this.localCi(i, "按项目设置只做本地验证");
     const r = await this.waitGithubCi(i, timeoutMs, everyMs);
     if (r?.infra && cmd) return this.localCi(i, `GitHub CI 没能启动（${r.infra.slice(0, 90)}），改为本地验证`);
@@ -248,7 +249,7 @@ export abstract class WorkDeliver extends WorkChecks {
     this.waitingCi.add(i.id);
     try {
       // 远端分支可能多了提交（比如 GitHub 上把主干合进了 PR）：先快进到远端最新，再验证
-      if (i.pr && !i.pr.local) await this.workspace.runIn(dir, `git fetch -q origin ${i.pr.branch} && git merge -q --ff-only FETCH_HEAD`, 2 * 60_000);
+      if (deliveryOf(p).mode !== "local" && i.pr && !i.pr.local) await this.workspace.runIn(dir, `git fetch -q origin ${i.pr.branch} && git merge -q --ff-only FETCH_HEAD`, 2 * 60_000);
       const head = await this.workspace.runIn(dir, "git rev-parse HEAD", 30_000);
       const sha = head.ok ? head.output.trim() : "";
       // 验收前已经在同一个提交上验证通过：不再跑一遍
@@ -398,8 +399,9 @@ export abstract class WorkDeliver extends WorkChecks {
     this.addComment(i.id, "system", "system", `🔍 ${why}。按设置交给 ${R.agent} 对整个 PR 做资深评审（第 ${reworkCount(i, "senior") + 1} 次），通过后自动合并`);
     this.emit("issue");
     const input = [
-      `请对 ${key}「${i.title}」的 PR #${i.pr.number}（分支 ${i.pr.branch} → ${baseOf(p)}）做一次全面的资深评审。${why.startsWith("单会话") ? `这张单走${why}：开发智能体一个会话做完，Hub 的验证命令已通过，你是合并前唯一的独立检查` : `它被安全护栏拦下：${why}`}。你的结论将代替人工决定是否合并。`,
-      dir ? `代码在本机目录 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD\` 查看全部改动。` : `用 \`gh pr diff ${i.pr.number} -R ${p.repo?.fullName}\` 查看全部改动。`,
+      localDeliveryRule(p),
+      `请对 ${key}「${i.title}」的${i.pr.local === "local" ? "本地交付差异" : ` PR #${i.pr.number}`} （分支 ${i.pr.branch} → ${baseOf(p)}）做一次全面的资深评审。${why.startsWith("单会话") ? `这张单走${why}：开发智能体一个会话做完，Hub 的验证命令已通过，你是合并前唯一的独立检查` : `它被安全护栏拦下：${why}`}。你的结论将代替人工决定是否合并。`,
+      dir ? `代码在本机目录 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD\` 查看全部改动。` : i.pr.local === "local" ? "未取得本地工作目录，请指出缺少本地差异证据；不要用 GitHub PR 代替。" : `用 \`gh pr diff ${i.pr.number} -R ${p.repo?.fullName}\` 查看全部改动。`,
       `需求与验收标准：\n${i.description.slice(0, 4000)}`,
       ...(i.checks?.length ? [[
         "验收标准逐条的检查情况（Hub 已经跑过的附结果）：",
@@ -409,7 +411,7 @@ export abstract class WorkDeliver extends WorkChecks {
       "重点：是否满足需求、正确性与边界、数据库迁移是否可升级 / 回滚且与主干上已有迁移不冲突、鉴权与数据安全、并发与幂等、是否有与需求无关的改动、测试是否覆盖关键路径。只读代码，不要修改、提交或推送。",
       "最后一行必须是「结论：通过」或「结论：需要修改」。需要修改时，在前面逐条列出必须修改的问题（位置、原因、改法）；建议性的问题不要阻塞。",
     ].join("\n\n");
-    const call = (q: string) => this.runtime.callAgent(R.agent, q, { timeoutMs: 40 * 60_000, priority: 1 }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message as string | undefined }));
+    const call = (q: string) => this.runtime.callAgent(R.agent, q, { timeoutMs: 40 * 60_000, priority: 1, collaboration: { issueId: i.id, activity: "独立评审" } }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message as string | undefined }));
     this.seniorRunning.add(i.id);
     let r: Awaited<ReturnType<typeof call>>;
     try { r = await this.seniorCall(call, input); } finally { this.seniorRunning.delete(i.id); }
@@ -485,6 +487,7 @@ export abstract class WorkDeliver extends WorkChecks {
   protected async merge(i: Issue, by: string) {
     if (!i.pr || i.pr.state !== "open") return;
     const p = this.proj(i.projectId)!;
+    if (deliveryOf(p).mode === "local" && i.pr.local !== "local") throw new WorkError("当前只交付本地分支；旧 PR 记录不能触发远端合并，请重新核验本地交付差异");
     let postMerge = false;
     if (i.pr.local === "branch") throw new WorkError(`交付方式是「只推分支」，Hub 不负责合并：请在 GitHub 上处理分支 ${i.pr.branch}`);
     if (i.pr.local === "local") {

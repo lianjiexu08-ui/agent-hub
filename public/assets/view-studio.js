@@ -187,7 +187,7 @@ function agentEditor() {
     section("模型", (d.runtime ?? "builtin") === "builtin" ? "不同智能体可以用不同模型：难题用强模型，高频简单任务用快模型。" : `由 ${rtDef(d.runtime).name} 调用模型。`,
       (d.runtime ?? "builtin") === "builtin"
         ? [modelPicker(d), field("思考强度", select(EFFORTS, d.effort, (v) => { d.effort = v; touch(); }, { style: "max-width:320px" }), "越高越仔细，也越慢、越贵")]
-        : cliModelField(d)),
+        : [cliModelField(d), S.concurrency?.total ? allowedModelField(d) : h("small", {class:"muted"}, "重启新版后端后可设置角色许可模型")] ),
     section("技能", "技能是可复用的专业指令。智能体平时只看到技能名称和「何时使用」，需要时才加载完整指令。", skillChips),
     section("系统提示词", "定义角色、职责、工作方式和输出要求。",
       textIn(d, "system", { multiline: true, class: "prompt-area", placeholder: "你是……负责……" })),

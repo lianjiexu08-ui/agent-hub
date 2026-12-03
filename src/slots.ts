@@ -1,59 +1,49 @@
-/**
- * 按优先级排队的并发槽位：上限可在运行时调整；槽位释放时先唤醒优先级高的等待者，
- * 同优先级按到达顺序。等待期间可被 AbortSignal 取消。
- */
-import { priorityRank } from "./priority.ts";
-
-interface Waiter { rank: number; seq: number; wake: () => void; fail: (e: Error) => void }
-
+/** 分层模型并发：平台可硬预留；底座/模型仍按真实配额调度，竞争时优先未获得两个名额的环节。 */
+import { priorityRank } from './priority.ts';
+export const STAGES = ['execute','coordinate','test','review'] as const;
+export type ModelStage = typeof STAGES[number];
+export function modelStage(agent: string, source?: string, activity?: string): ModelStage {
+  if (activity === '独立评审' || /reviewer/i.test(agent)) return 'review';
+  if (source === 'qa' || /tester|^qa(?:-|$)/i.test(agent)) return 'test';
+  if (activity || /^(project-lead|planner|architect|backlog-scanner)$/.test(agent)) return 'coordinate';
+  return 'execute';
+}
+interface Waiter { rank:number; stage:ModelStage; wake:(release:()=>void)=>void; fail:(e:Error)=>void; signal?:AbortSignal; abort:()=>void }
 export class PrioritySlots {
   private active = 0;
-  private seq = 0;
-  private queue: Waiter[] = [];
-  private limit: () => number;
-  constructor(limit: number | (() => number)) {
-    this.limit = typeof limit === "function" ? limit : () => limit;
+  private counts: Record<ModelStage,number> = {execute:0,coordinate:0,test:0,review:0};
+  private queue:Waiter[]=[];
+  private limit:()=>number;
+  private reserve:()=>number;
+  constructor(limit:number|(()=>number), reserve:()=>number = ()=>0) { this.limit=typeof limit==='function'?limit:()=>limit; this.reserve=reserve; }
+  get running(){return this.active;}
+  get waiting(){return this.queue.length;}
+  get stages(){return Object.fromEntries(STAGES.map(s=>[s,{running:this.counts[s],waiting:this.queue.filter(w=>w.stage===s).length}])) as Record<ModelStage,{running:number;waiting:number}>;}
+  acquire(priority=0, signal?:AbortSignal, stage:ModelStage='execute'):Promise<()=>void> {
+    if(signal?.aborted)return Promise.reject(new Error('已取消'));
+    return new Promise((wake,fail)=>{
+      const w:Waiter={rank:priorityRank(priority),stage,wake,fail,signal,abort:()=>{const j=this.queue.indexOf(w);if(j>=0){this.queue.splice(j,1);fail(new Error('已取消'));this.pump();}}};
+      this.queue.push(w);signal?.addEventListener('abort',w.abort,{once:true});this.pump();
+    });
   }
-  get running() { return this.active; }
-  get waiting() { return this.queue.length; }
-
-  /** 取得一个槽位，返回释放函数（多次调用只释放一次） */
-  async acquire(priority = 0, signal?: AbortSignal): Promise<() => void> {
-    if (signal?.aborted) throw new Error("已取消");
-    if (this.active >= Math.max(1, this.limit()) || this.queue.length) {
-      await new Promise<void>((wake, fail) => {
-        const w: Waiter = { rank: priorityRank(priority), seq: this.seq++, wake, fail };
-        this.queue.push(w);
-        this.queue.sort((a, b) => a.rank - b.rank || a.seq - b.seq);
-        signal?.addEventListener("abort", () => {
-          const i = this.queue.indexOf(w);
-          if (i >= 0) { this.queue.splice(i, 1); fail(new Error("已取消")); }
-        }, { once: true });
-        this.pump();
-      });
-    }
-    this.active++;
-    let done = false;
-    return () => {
-      if (done) return;
-      done = true;
-      this.active--;
-      this.pump();
-    };
+  async run<T>(fn:()=>Promise<T>,priority=0,signal?:AbortSignal,stage:ModelStage='execute'):Promise<T>{
+    const release=await this.acquire(priority,signal,stage);try{if(signal?.aborted)throw Error('已取消');return await fn();}finally{release();}
   }
-
-  async run<T>(fn: () => Promise<T>, priority = 0, signal?: AbortSignal): Promise<T> {
-    const release = await this.acquire(priority, signal);
-    try { return await fn(); } finally { release(); }
-  }
-
-  /** 上限调大后立即唤醒等待者 */
-  pump() {
-    while (this.queue.length && this.active + this.pending < Math.max(1, this.limit())) {
-      const w = this.queue.shift()!;
-      this.pending++;
-      queueMicrotask(() => { this.pending--; w.wake(); });
+  pump(){
+    const limit=Math.max(1,this.limit());const reserved=Math.min(Math.max(0,this.reserve()),Math.floor(limit/STAGES.length));
+    while(this.active<limit && this.queue.length){
+      let best=-1,score=Infinity;
+      for(let j=0;j<this.queue.length;j++){
+        const w=this.queue[j];
+        const keep=reserved ? STAGES.reduce((n,s)=>n+(s===w.stage?0:Math.max(0,reserved-this.counts[s])),0) : 0;
+        if(this.active+1+keep>limit)continue;
+        const rank=Math.min(2,this.counts[w.stage])*10+w.rank;
+        if(rank<score){best=j;score=rank;}
+      }
+      if(best<0)break;
+      const [w]=this.queue.splice(best,1);w.signal?.removeEventListener('abort',w.abort);
+      this.active++;this.counts[w.stage]++;let released=false;
+      w.wake(()=>{if(released)return;released=true;this.active--;this.counts[w.stage]--;this.pump();});
     }
   }
-  private pending = 0;
 }

@@ -87,6 +87,7 @@ export abstract class WorkSentinel extends WorkHandoff {
     const S = this.cfg(), E = S.escalation, a = agent ? this.store.getAgent(agent) : null;
     if (!a || !E?.on || !E.runtime || !S.runtimes[E.runtime]?.template) return null;
     if ((a.runtime ?? "builtin") === E.runtime && (a.cliModel ?? "") === (E.model ?? "")) return null;
+    if (!a.allowedModels?.some(c => c.runtime === E.runtime && c.model === (E.model ?? ""))) return null;
     return { runtime: E.runtime, model: E.model ?? "" };
   }
   /** 运行开始时：已升级的工作项，负责它的智能体换用升级模型（只换底座和模型，角色、提示词、技能不变） */
@@ -113,6 +114,7 @@ export abstract class WorkSentinel extends WorkHandoff {
     const S = this.cfg(), T = S.smallTickets;
     if (!T?.on || !T.runtime || !S.runtimes[T.runtime]?.template) return null;
     if (i.assignee === "frontend-dev" || devArea(i) === "frontend-dev") return null;
+    if (!this.smallAllowed(i)) return null;
     const target = { runtime: T.runtime, model: T.model ?? "" };
     // 没拆过单的：看开工前的难易判断
     if (!i.scope) return i.difficulty?.level === "simple" ? target : null;
@@ -125,10 +127,14 @@ export abstract class WorkSentinel extends WorkHandoff {
    * 简单 = 需求明确、改动集中、能用命令或单测验证、不碰迁移 / 鉴权 / 资金 / 并发 / 跨模块重构、不是页面视觉。
    * 判断失败按普通处理（照旧用智能体自己的模型）
    */
+  private smallAllowed(i: Issue) {
+    const a = i.assignee && this.store.getAgent(i.assignee), t = this.cfg().smallTickets;
+    return !!a && !!t && ((a.runtime === t.runtime && a.cliModel === t.model) || a.allowedModels?.some(c => c.runtime === t.runtime && c.model === t.model));
+  }
   protected async rateDifficulty(i: Issue): Promise<void> {
     const S = this.cfg(), T = S.smallTickets;
     // 「第一次」= 这张单之前没有任何运行（开工时会先进「执行」阶段，所以不能看阶段记录）
-    if (this.simulate || !T?.on || i.scope || i.difficulty || this.runsOf(i.id).length) return;
+    if (this.simulate || !T?.on || !this.smallAllowed(i) || i.scope || i.difficulty || this.runsOf(i.id).length) return;
     if (i.assignee === "frontend-dev" || devArea(i) === "frontend-dev") return;
     const prompt = [
       "判断这张开发工作项的难度，决定交给便宜模型还是强模型做。",

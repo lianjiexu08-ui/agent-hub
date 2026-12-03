@@ -40,7 +40,7 @@ export function buildApi(s: Services) {
       if (ref != null) try { const d = s.work.detail(ref); issue = d.key; title = d.title; } catch { /* 不是工作项编号 */ }
       return { id: r.id, agent: r.agent, runtime: r.runtime, model: r.model, issue_id: r.issue_id, what: runPurpose(r.source, r.input), issue, title, since: r.created_at };
     });
-    const used = [...s.store.listAgents().map((a) => ({ runtime: a.runtime ?? "builtin", model: a.cliModel })), ...S.fallback.chain, S.smallTickets, S.escalation].filter((u) => !!u && (u as { on?: boolean }).on !== false);
+    const used = [...s.store.listAgents().map((a) => ({ runtime: a.runtime ?? "builtin", model: a.cliModel })), ...s.store.listAgents().flatMap(a => a.allowedModels ?? []), S.smallTickets, S.escalation].filter((u) => !!u && (u as { on?: boolean }).on !== false);
     const keyOf = (id: number | null) => { if (id == null) return null; try { return s.work.detail(id).key; } catch { return null; } };
     const procs = findHogs((tid) => { const t = s.store.getTask(tid); return !!t && !["completed", "failed", "cancelled"].includes(t.status); }, 300)
       .sort((a, b) => b.rssMb - a.rssMb).slice(0, 12)
@@ -184,7 +184,8 @@ export function buildApi(s: Services) {
     "runtime.restoreModel": (key) => s.runtime.restoreModel(String(key ?? "")),
     "settings.patch": (p) => {
       settings.patch(p);
-      s.runtime.setConcurrency(settings.get().concurrency.model);
+      const limits = settings.get().concurrency;
+      s.runtime.setConcurrency(limits.model, limits.total, limits.builtinModels, limits.reservePerStage);
       (s.runtime.cli as { pump?: () => void } | null)?.pump?.();
       // 调了预算：因熔断暂停的工作项立即重试（仍超限会继续等）
       if (p?.budget) void work.resumeBudgetHeld().catch(() => {});

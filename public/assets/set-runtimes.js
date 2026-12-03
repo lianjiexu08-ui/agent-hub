@@ -270,20 +270,14 @@ function fallbackBlock() {
   const S = settings.get();
   S.fallback ??= { on: true, chain: [] };
   const F = S.fallback;
-  const toLines = () => F.chain.map((c) => `${c.runtime} ${c.model}`.trim()).join("\n");
-  const chain = h("textarea", { rows: 4, style: "max-width:420px;font-family:var(--mono, monospace);font-size:12.5px", placeholder: "每行：底座 模型（模型留空 = 该 CLI 默认）\npi kimi-coding/k3.1-pro\nclaude-code sonnet" });
-  chain.value = toLines();
-  chain.onchange = () => {
-    F.chain = chain.value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => { const [runtime, ...m] = l.split(/\s+/); return { runtime, model: m.join(" ") }; });
-    settings.patch(); toast("兜底顺序已保存", "ok");
-  };
+  // 不再用平台兜底链授权角色模型。
   const downRaw = S_STATE_DOWN() ?? [];
   return h("div", { style: "margin:16px 0 6px" },
     h("div", { style: "display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px" },
       h("b", { style: "font-size:13px" }, "兜底换模型"),
-      h("span", { class: "muted", style: "font-size:12.5px" }, "智能体的模型用不了（额度用完、并发超限、鉴权失败、厂商故障）时，按下面的顺序换成下一个能用的继续这一步，并在工作项里留言")),
+      h("span", { class: "muted", style: "font-size:12.5px" }, "智能体的模型用不了（额度用完、并发超限、鉴权失败、厂商故障）时，只在该智能体明确许可的模型内切换，并在工作项里留言")),
     h("div", { class: "checks" }, checkboxP(F.on, (on) => { F.on = on; settings.patch(); }, "开启兜底", "关闭后模型用不了就直接失败，等额度恢复后再续跑")),
-    field("兜底顺序", chain, "从上到下依次尝试，跳过智能体自己正在用的那个和本机没有的模型。用不了的模型会被记下，所有智能体兜底时都会避开：额度用完按恢复时间；网络 / 服务端故障先避开 3 分钟，一小时内反复出现则避开 1 小时；未配置、未登录、模型不存在、Key 无效避开 24 小时"),
+    h("p", { class: "muted" }, "在智能体的模型设置中添加许可模型；没有添加时只使用主模型。设置并发不会授权任何角色使用该模型。"),
     field("排队溢出", h("div", { class: "row" }, (() => { const el = h("input", { type: "number", min: 0, max: 50, style: "width:70px", onchange: (e) => { F.overflow = Math.max(0, Number(e.target.value) || 0); settings.patch(); } }); el.value = F.overflow ?? 2; return el; })(), h("span", { class: "muted", style: "font-size:12.5px" }, "个任务在排队时，新任务改用有空位的兜底模型（0 = 不溢出，一直排队等自己的模型）")), "并发很小的订阅（如 Kimi）排起长队时，别让任务干等"),
     downRaw.length ? field("正在避开的模型", h("table", { class: "map-table" },
       h("tr", {}, h("th", {}, "底座 · 模型"), h("th", {}, "原因"), h("th", {}, "避开到"), h("th", {}, "")),
@@ -307,6 +301,21 @@ function runtimePicker(d) {
   }));
   return wrap;
 }
+function allowedModelField(d) {
+  const box = h("div", {}), rts = Object.keys(settings.get().runtimes || {});
+  let rt = d.runtime, serial = 0;
+  async function draw() {
+    const token = ++serial, choices = d.allowedModels ?? [];
+    const which = select(rts.map(k => [k, rtDef(k).short]), rt, v => { rt=v; draw(); }, {"aria-label":"备用运行底座"});
+    fill(box, which, " 正在读取模型目录…");
+    const data = await api(`/runtimes/${encodeURIComponent(rt)}/models`).catch(() => ({models:[]}));
+    if (token !== serial) return;
+    const options = (data.models ?? []).filter(m => !(d.runtime===rt && d.cliModel===m.id) && !choices.some(c => c.runtime===rt && c.model===m.id));
+    const picker = select([["","选择许可模型"],...options.map(m=>[m.id,m.id])],"", v=>{ if (!v) return; d.allowedModels=[...choices,{runtime:rt,model:v}]; touch(); draw(); }, {"aria-label":"添加许可模型"});
+    fill(box, h("div",{class:"row"},which,picker), choices.map((c,k)=>h("div",{class:"row"}, `${k+1}. ${c.runtime} · ${c.model || 'CLI 默认'}`, h("button",{onclick:()=>{ d.allowedModels=choices.filter((_,j)=>j!==k);touch();draw(); }},"移除"))));
+  }
+  draw(); return field("许可的备用模型",box,"留空 = 只用主模型；排队不会借用其他角色的模型。请只添加能胜任本角色的模型。");
+}
 function cliModelField(d) {
   const r = rtDef(d.runtime);
   const el = h("input", { placeholder: r.modelHint, oninput: (e) => { d.cliModel = e.target.value; touch(); } });
@@ -314,7 +323,7 @@ function cliModelField(d) {
   const prob = (S.modelProblems ?? []).find((x) => x.agent === d.name && x.model === d.cliModel);
   return field("模型", h("div", {}, el,
       prob ? h("div", { class: "callout warn", style: "margin-top:6px" }, h("div", {}, h("b", {}, `本机的 ${rtDef(d.runtime).short} 没有 ${d.cliModel} 这个模型。`),
-        h("div", { class: "muted", style: "font-size:12.5px;margin-top:2px" }, "运行时会直接跳到兜底模型；从下面检测到的模型里点一个即可修正。"))) : null,
+        h("div", { class: "muted", style: "font-size:12.5px;margin-top:2px" }, "只有明确许可的备用模型可用于兜底；从下面检测到的模型里点一个即可修正。"))) : null,
       modelChips(d, d.runtime, (id) => { el.value = id; })),
     `由 ${r.name} 调用，${r.auth}。留空用该 CLI 的默认模型；也可以直接填模型名。`);
 }

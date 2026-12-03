@@ -27,7 +27,7 @@ function setup(opt: { agent?: Record<string, unknown>; fail?: boolean; escalatio
     },
   };
   const store = new Store(":memory:");
-  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "dev", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro", ...opt.agent }));
+  store.upsertAgent(AgentSchema.parse({ name: "developer", description: "dev", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro", allowedModels: [{runtime:"claude-code", model:""},{runtime:"claude-code", model:"opus"},{runtime:"pi", model:"deepseek/deepseek-v4-pro"}], ...opt.agent }));
   const settings = new Settings(store);
   if (opt.escalation) settings.patch({ escalation: opt.escalation as never });
   if (opt.small) settings.patch({ smallTickets: opt.small as never });

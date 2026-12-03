@@ -200,6 +200,8 @@ async function renderBoard() {
   const running = runningIds?.size ?? null;
   if (paint !== boardPaint) return;
   const q = ui.q.trim().toLowerCase();
+  const collabCounts = new Map();
+  for (const i of all) for (const r of i.collaborations ?? []) if (r.status === "running") collabCounts.set(r.agent, (collabCounts.get(r.agent) ?? 0) + 1);
   const visible = all.filter((i) =>
     (!q || `${i.key} ${i.title} ${i.description} ${i.labels.join(" ")}`.toLowerCase().includes(q)) &&
     (!ui.assignee || (ui.assignee === "__none" ? !i.assignee : i.assignee === ui.assignee)));
@@ -224,6 +226,7 @@ async function renderBoard() {
       h("div", { class: "bcol-head", title: s.id === "in_progress" ? "本项目有关联任务正在运行的工作项" : s.id === "in_review" ? "开发、检查、评审、合并都走完了，交给人：你在 Hub 里最终验收，或测试同学在 Linear 上提测" : "" },
         virtual(s) ? h("span", { class: "muted" }, s.id === "human-block" ? "!" : "◷") : sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, items.length),
         s.id === "in_progress" ? h("a", { class: "slot-chip", href: "#view=settings&tab=capacity", title: "全平台实际运行的工作项 / 并行工作项上限。排队不计入，同一张单只算一次。点击配置上限。" }, h("b", {}, running === null ? "运行数读取失败" : `运行中 ${running}/${cap > 0 ? cap : "不限"}`)) : (() => { const n = items.reduce((k, i) => k + (i.activeRuns || 0), 0); return n ? h("span", { class: "live", style: "font-size:11.5px;font-weight:500", title: `这一列有 ${n} 个智能体正在运行（开发、评审、验收…）` }, `运行中 ${n}`) : null; })(),
+        s.id === "flow-wait" && collabCounts.size ? h("small", { class: "muted", title: "本项目已关联工单的运行中协作，按任务数统计；包括在其他列的协作" }, `项目协作：${[...collabCounts].map(([agent,n]) => `${agent} ${n}`).join(" · ")}`) : null,
         s.id === "flow-wait" && items.some(qaQueued) ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "已合并、排队等合并后页面验收（共用 8100，一个一个来），不算在进行中" }, `排队验收 ${items.filter(qaQueued).length}`) : null,
         s.id === "in_review" && items.length ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "等你：在 Hub 里做最终验收；其余：等测试同学在 Linear 上提测（Done = 完成，打回 = 退回智能体）" }, `需你处理 ${mine}`) : null,
         s.id === "backlog" ? scanHead(scan, items.length) : null,
@@ -255,6 +258,9 @@ function waitLine(w, opts = {}) {
   return h("div", { class: "iwait" + (w.to === "human" ? " human" : orphan ? " orphan" : ""), title: `${who}：${w.reason}${dueText}`, style: opts.style ?? "" },
     h("b", {}, who), h("span", { class: "act" }, w.reason), h("span", { class: "el", "data-since": w.since }, elapsed(w.since)), dueText ? h("span", { class: "muted" }, dueText) : null);
 }
+function collaborationLines(i) {
+  return (i.collaborations ?? []).map(r => h("a", { class: "iwait link", href: `#task=${r.id}`, title: "查看协作运行记录（不占工作项槽位）", onclick: e => { e.stopPropagation(); if (ui.openKey) closeDrawer(); } }, h("b", {}, r.agent), h("span", {}, `${r.activity} · ${r.status === "running" ? "运行中" : "排队中"}`)));
+}
 function issueCard(i, follow = null) {
   return h("div", {
       class: `icard${i.live?.tone === "run" ? " running" : ""}${i.status === "done" ? " done" : ""}${ui.openKey === i.key ? " sel" : ""}`,
@@ -266,7 +272,7 @@ function issueCard(i, follow = null) {
     h("div", { class: "icard-top" }, prio(i.priority), h("span", { class: "ikey" }, i.key),
       h("span", { style: "margin-left:auto" }, avatar(i.assignee))),
     h("div", { class: "ititle" }, i.title),
-    deliveryLine(i),
+    deliveryLine(i), collaborationLines(i),
     scanMark(i),
     follow ? h("div", { class: "iwait" }, h("b", {}, follow.lead ? `跟进负责人：${follow.lead}` : "未启用项目负责人"), h("span", {}, i.wait?.code === "hub-lead-decide" ? "正在决策" : i.wait?.nextAction === "lead" ? "下一步：负责人决策" : i.wait?.code?.startsWith("orphan") ? "下一步：Hub 恢复运行" : "下一步：等当前步骤返回"), i.wait?.due ? h("small", {}, `检查期限 ${new Date(i.wait.due).toLocaleTimeString()}`) : null) : null,
     i.now && i.wait?.to === "agent" ? h("div", { class: "inow", title: `${i.now.who}${i.now.step ? ` · ${i.now.step}` : ""}\n${i.now.action}` },
@@ -335,7 +341,7 @@ async function renderDrawer(force = false) {
   if (d.key !== ui.openKey) return; // 请求返回前已经切到别的单
   // 指纹只取「会改变界面结构」的字段：相对时间每秒都在变，不能拿来判断
   const sig = JSON.stringify([
-    d.id, d.humanBlock, d.status, d.phase, d.cycle, d.assignee, d.priority, d.labels, d.activeRuns,
+    d.id, d.collaborations, d.humanBlock, d.status, d.phase, d.cycle, d.assignee, d.priority, d.labels, d.activeRuns,
     d.lastRun?.status, d.lastRun?.id, d.pr?.state, d.pr?.checks, d.comments, d.now?.who, d.now?.action, d.now?.step, d.live?.text,
     (d.activity ?? []).length, (d.deps ?? []).map((x) => x.met), d.github?.state, d.linear?.syncedAt,
   ]);
@@ -424,7 +430,7 @@ async function renderDrawer(force = false) {
       h("button", { class: "danger", title: "删除", onclick: async () => { if (confirm(`删除 ${d.key}？`)) { await issuesApi.remove(d.key).catch(fail); closeDrawer(); } } }, "删除"),
       h("button", { title: "关闭（Esc）", onclick: closeDrawer }, "✕")),
     titleIn,
-    deliveryLine(d),
+    deliveryLine(d), collaborationLines(d),
     d.multica ? h("div", { class: "dr-goal" }, `Multica ${d.multica.identifier} · 最近同步状态 ${d.multica.status}`) : null,
     (() => {
       const r = d.runList?.find((r) => r.status === "pending" || r.status === "running") ?? d.runList?.[0];

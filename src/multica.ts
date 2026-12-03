@@ -21,13 +21,21 @@ async function request(c: MulticaConnection, path: string, body?: object) {
   if (body) return null;
   try { return await res.json(); } catch { throw new Error("Multica API 未返回 JSON，请检查 API 地址"); }
 }
+/**
+ * CLI 调用失败的说法：没配 HTTP 直连时 CLI 是唯一通路，缺 CLI 要指回「去设置里连 Multica」，
+ * 而不是让人上服务器装 CLI（装 CLI 还要配登录，比填一次地址和 Token 麻烦得多）。
+ */
+export const cliErrorText = (e: unknown, connected: boolean) =>
+  (e as NodeJS.ErrnoException)?.code !== "ENOENT" ? "Multica CLI 请求失败：请检查登录、工作区权限和网络"
+    : connected ? "Hub 服务器未安装 multica CLI"
+    : "还没有连接 Multica：到「设置 → 集成与通知 → Multica」填实例地址和 Token（Hub 服务器上也没有 multica CLI 可以兜底）";
 export class Multica {
   private readonly connection: () => MulticaConnection | null;
   constructor(connection: () => MulticaConnection | null = () => null) { this.connection = connection; }
   /** 兼容已有 CLI 绑定。 */
   async command(args: string[]) {
     try { return (await exec("multica", args, { timeout: 30000, maxBuffer: 12 * 1024 * 1024 })).stdout; }
-    catch (e) { throw new Error((e as NodeJS.ErrnoException).code === "ENOENT" ? "Hub 服务器未安装 multica CLI" : "Multica CLI 请求失败：请检查登录、工作区权限和网络"); }
+    catch (e) { throw new Error(cliErrorText(e, !!this.connection())); }
   }
   async directory(workspace?: string): Promise<{ id: string; name: string }[]> {
     if (workspace !== undefined && !validMulticaId(workspace)) throw new Error("无效的 Multica 工作区 UUID");
@@ -52,8 +60,9 @@ export class Multica {
     const rows = Array.isArray(raw) ? raw : raw?.[`${kind}s`];
     if (!Array.isArray(rows)) throw new Error(`无法识别 multica ${kind} list 的响应，请检查 CLI 版本或手动填写 UUID`);
     return rows.map((r) => {
-      if (!validMulticaId(r?.id) || typeof r.name !== "string" || (workspace && r.workspace_id && r.workspace_id !== workspace)) throw new Error("Multica 返回了无效的目录项");
-      return { id: r.id, name: r.name };
+      const name = kind === "project" ? r?.title ?? r?.name : r?.name;
+      if (!validMulticaId(r?.id) || typeof name !== "string" || (workspace && r.workspace_id && r.workspace_id !== workspace)) throw new Error("Multica 返回了无效的目录项");
+      return { id: r.id, name };
     });
   }
   async list(b: MulticaBinding) {

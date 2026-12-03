@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fromMultica, Multica } from "../src/multica.ts";
+import { cliErrorText, fromMultica, Multica } from "../src/multica.ts";
 import { setupWork } from "./helpers.ts";
 
 const id = (n: number) => `00000000-0000-4000-b000-${String(n).padStart(12, "0")}`;
@@ -20,7 +20,7 @@ test("HTTP 项目链接、凭据校验、空间与分页项目及只读任务均
     if (u.pathname === '/api/workspaces') return res.end(JSON.stringify([{id:id(1), name:'研发'}]));
     if (u.searchParams.get('workspace_id') === id(1)) {
       const offset = Number(u.searchParams.get('offset'));
-      if (u.pathname === '/api/projects') return res.end(JSON.stringify({ projects:[{id:id(2+offset), name:'项目'}], total:2 }));
+      if (u.pathname === '/api/projects') return res.end(JSON.stringify({ projects:[{id:id(2+offset), workspace_id:id(1), title:`项目${offset}`} ], total:2 }));
       if (u.pathname === '/api/issues' && u.searchParams.get('project_id') === id(2)) return res.end(JSON.stringify({issues:[issue(4)]}));
     }
     res.writeHead(404); res.end();
@@ -31,11 +31,21 @@ test("HTTP 项目链接、凭据校验、空间与分页项目及只读任务均
   assert.equal(await settings.connectMultica(`${origin}/cloudrouter/projects/${id(2)}`, 'demo-secret'), 1);
   await assert.rejects(settings.connectMultica(origin,'wrong'), /Token 无效/);
   assert.equal(settings.multicaConnection()?.origin,origin);
-  assert.equal((await work.multicaClient.directory(id(1))).length,2);
+  assert.deepEqual((await work.multicaClient.directory(id(1))).map(p => p.name), ['项目0', '项目1']);
   assert.deepEqual(await work.multicaClient.list(binding), [issue(4)]);
   assert.ok(!JSON.stringify(settings.get()).includes('demo-secret'));
   await assert.rejects(work.multicaClient.setStatus(binding, id(4), 'done'), /不能写回/);
   settings.disconnectMultica(); assert.equal(settings.multicaConnection(),null);
+});
+
+test("没连 HTTP 直连、服务器又没有 CLI：报错指向去哪配，不是让人去装 CLI", () => {
+  const miss = Object.assign(new Error("spawn multica ENOENT"), { code: "ENOENT" });
+  assert.match(cliErrorText(miss, false), /还没有连接 Multica：到「设置 → 集成与通知 → Multica」/);
+  // 配了直连却仍回落到 CLI（写回状态等 CLI 专属路径）：这时确实是服务器缺 CLI
+  assert.equal(cliErrorText(miss, true), "Hub 服务器未安装 multica CLI");
+  // 装了 CLI 但调用失败（没登录、没权限、网络不通）：两种情况说法一致
+  const failed = Object.assign(new Error("exit 1"), { code: 1 });
+  for (const connected of [true, false]) assert.match(cliErrorText(failed, connected), /请检查登录、工作区权限和网络/);
 });
 
 test("目录选择显式限定工作区，不切换默认空间，只返回关联所需的名称和 ID", async () => {
@@ -64,6 +74,17 @@ test("CLI 使用绑定的 UUID 和实际页长分页；拒绝跨项目或重复�
   cli.command = async (a) => { assert.deepEqual(a, ["issue", "status", id(3), "cancelled", "--workspace-id", binding.workspace]); return ""; };
   await cli.setStatus({ ...binding, writeBack: true }, id(3), "canceled");
 });
+test("后台持有旧项目快照时写回，不回滚用户刚选的来源和 Multica 绑定", () => {
+  const {work} = setupWork({simulate:true});
+  const p = work.saveProject({name:'切换',key:'MC',sync:{source:'linear'}});
+  const stale = work.proj(p.id)!;
+  work.saveProject({name:p.name,key:p.key,sync:{source:'multica'},multica:binding},p.id);
+  work['saveProj'](stale);
+  assert.equal(work.proj(p.id)?.sync.source,'multica'); assert.deepEqual(work.proj(p.id)?.multica,binding);
+  work.saveProject({name:p.name,key:p.key,sync:{source:'linear'}},p.id);
+  assert.equal(work.proj(p.id)?.sync.source,'linear');
+});
+
 test("只读同步：重复导入去重，未知状态不新建，不撤销本地变更，不写回", async () => {
   const { work, p } = setup(); let status = "todo";
   work.multicaClient.list = async () => [issue(3, status), issue(4, "custom")];

@@ -17,14 +17,14 @@ import { buildExternalTools, type ExternalTools, type ToolHandler, type ToolOutp
 import type { Agent, BusMessage, HubEvent, RunRoute, Task, TaskSource } from "./types.ts";
 import { costOf } from "./pricing.ts";
 import { priorityRank } from "./priority.ts";
-import { PrioritySlots } from "./slots.ts";
+import { modelStage, type ModelStage, PrioritySlots } from "./slots.ts";
 import { builtinReceipt, recordReceipt } from "./receipt.ts";
 import { backoffMs, CLI_RETRY_MS, downKind, downUntil, isTransientError, providerDown, retryInPlace, sleep } from "./transient.ts";
 
 /** 非内置运行底座（Claude Code 等 CLI）的执行器 */
 export interface CliExecutor {
   /** 取得该运行底座的一个进程槽位（超过并发上限时按优先级排队） */
-  acquire?(runtime: string, priority: number, signal: AbortSignal, model?: string, onWait?: (reason: string | null) => void): Promise<() => void>;
+  acquire?(runtime: string, priority: number, signal: AbortSignal, model?: string, onWait?: (reason: string | null) => void, stage?: ModelStage): Promise<() => void>;
   /** 这个底座 + 模型现在是否已经满载（再来的任务要排队） */
   busy?(runtime: string, model: string): boolean;
   /** 本机这个底座能不能用这个模型（检测过的模型清单里没有 = 不能用） */
@@ -87,6 +87,9 @@ export class Runtime {
   readonly events = new EventEmitter();
   private sem: PrioritySlots;
   private modelLimit: number;
+  private totalLimit = Infinity;
+  private reservePerStage = 0;
+  readonly totalSlots = new PrioritySlots(() => this.totalLimit, () => this.reservePerStage);
   private controllers = new Map<string, AbortController>();
   private store: Store;
   private llm: LLM;
@@ -141,12 +144,22 @@ export class Runtime {
   }
 
   /** 调整内置运行底座同时在途的模型请求数（设置里修改后立即生效） */
-  setConcurrency(n: number) {
+  private builtinLimits: Record<string,number> = {};
+  private builtinSlots = new Map<string,PrioritySlots>();
+  private builtinRequest<T>(model: string, call: () => Promise<T>, priority: number, signal: AbortSignal, stage: ModelStage = 'coordinate') {
+    let slots = this.builtinSlots.get(model);
+    if (!slots) { slots = new PrioritySlots(() => this.builtinLimits[model] ?? Infinity); this.builtinSlots.set(model,slots); }
+    return this.totalSlots.run(() => slots.run(() => this.sem.run(call, priority, signal, stage), priority, signal, stage), priority, signal, stage);
+  }
+  setConcurrency(n: number, total?: number, builtinLimits?: Record<string,number>, reservePerStage = 0) {
+    this.reservePerStage = reservePerStage;
+    this.builtinLimits = builtinLimits ?? {}; for (const slot of this.builtinSlots.values()) slot.pump();
+    if (total !== undefined) { this.totalLimit = Math.max(1, total); this.totalSlots.pump(); }
     this.modelLimit = Math.max(1, Math.floor(n) || 1);
     this.sem.pump();
   }
   concurrency() {
-    return { model: { limit: this.modelLimit, running: this.sem.running, waiting: this.sem.waiting } };
+    return { total: { limit: this.totalLimit, reservePerStage: Math.min(this.reservePerStage, Math.floor(this.totalLimit / 4)), stages: this.totalSlots.stages, running: this.totalSlots.running, waiting: this.totalSlots.waiting }, model: { limit: this.modelLimit, running: this.sem.running, waiting: this.sem.waiting } };
   }
 
   setHooks(h: RuntimeHooks) {
@@ -159,7 +172,8 @@ export class Runtime {
   }
   /** 不占智能体槽位的一次性模型调用（判断难易之类的小问题）：返回文本 */
   async quickAsk(model: string, prompt: string, timeoutMs = 30_000): Promise<string> {
-    const res = await this.llm.create({ model, max_tokens: 400, messages: [{ role: "user", content: prompt }] } as never, { signal: AbortSignal.timeout(timeoutMs) });
+    const signal = AbortSignal.timeout(timeoutMs);
+    const res = await this.builtinRequest(model, () => this.llm.create({ model, max_tokens: 400, messages: [{ role: "user", content: prompt }] } as never, { signal }), 0, signal);
     return (res.content as { type: string; text?: string }[]).filter((b) => b.type === "text").map((b) => b.text ?? "").join("\n");
   }
 
@@ -208,7 +222,7 @@ export class Runtime {
   submit(
     agentName: string,
     input: string,
-    meta: { parent?: Task; source?: TaskSource; hops?: number; issueId?: number | null; priority?: number } = {},
+    meta: { parent?: Task; source?: TaskSource; hops?: number; issueId?: number | null; priority?: number; collaboration?: Task["collaboration"] } = {},
   ): Task {
     if (!this.store.getAgent(agentName)) throw new Error(`unknown agent: ${agentName}`);
     const id = randomUUID();
@@ -225,6 +239,7 @@ export class Runtime {
       hops: meta.hops ?? 0,
       source: meta.source ?? "api",
       issueId: meta.issueId ?? null,
+      collaboration: meta.collaboration,
       priority: meta.priority ?? meta.parent?.priority ?? 0,
     });
     this.emitTask(task);
@@ -285,8 +300,10 @@ export class Runtime {
   /** 人工恢复一个被避开的模型（比如刚配好了供应商） */
   restoreModel(key: string) { this.down.delete(key); this.downInfo.delete(key); this.saveDown(); }
   /** 这个智能体这次该用哪个底座和模型：自己的不可用时，取兜底链里第一个可用的 */
-  private routeCli(agent: Agent, tried: Set<string> = new Set()): Agent | null {
-    const cands = [{ runtime: agent.runtime, model: agent.cliModel }, ...(this.cli?.fallbacks?.(agent) ?? [])];
+  private routeCli(agent: Agent, tried: Set<string> = new Set(), base = agent): Agent | null {
+    const approved = [{ runtime: base.runtime, model: base.cliModel }, ...(base.allowedModels ?? [])];
+    const extras = this.cli?.fallbacks?.(base) ?? approved;
+    const cands = [{ runtime: agent.runtime, model: agent.cliModel }, ...extras.filter(c => approved.some(a => a.runtime === c.runtime && a.model === c.model))].filter((c, i, list) => list.findIndex(x => x.runtime === c.runtime && x.model === c.model) === i);
     // 本机不可用的模型（包括智能体自己配的）直接跳过：去撞只会得到「未登录供应商」
     const usable = cands.filter((c) => !tried.has(`${c.runtime}|${c.model}`) && !this.isDown(c.runtime, c.model) && (this.cli?.available?.(c.runtime, c.model) ?? true));
     // 自己的模型能用就用（满了就排队）；已经在兜底时，优先挑现在有空位的，都满了才排第一个的队
@@ -314,9 +331,9 @@ export class Runtime {
     finally { await h.reacquire().catch(() => {}); } // 拿回时被取消：任务本身也已取消，交给原有流程收尾
   }
 
-  async callAgent(agentName: string, input: string, opts: { timeoutMs?: number; priority?: number } = {}): Promise<{ taskId: string; status: string; result: string | null; error: string | null; timedOut: boolean }> {
+  async callAgent(agentName: string, input: string, opts: { timeoutMs?: number; priority?: number; collaboration?: Task["collaboration"] } = {}): Promise<{ taskId: string; status: string; result: string | null; error: string | null; timedOut: boolean }> {
     if (!this.store.getAgent(agentName)) throw new Error(`智能体 ${agentName} 不存在`);
-    const task = this.submit(agentName, input, { source: "api", hops: 0, priority: opts.priority ?? 2 });
+    const task = this.submit(agentName, input, { source: "api", hops: 0, priority: opts.priority ?? 2, collaboration: opts.collaboration });
     const done = await this.waitFor(task.id, opts.timeoutMs ?? 120_000);
     const timedOut = !TERMINAL.has(done.status);
     return { taskId: task.id, status: done.status, result: done.result ?? null, error: done.error ?? null, timedOut };
@@ -430,13 +447,18 @@ export class Runtime {
   private async execute(id: string) {
     const task = this.store.getTask(id);
     if (!task || task.status !== "pending") return;
+    const stage = modelStage(task.agent, task.source, task.collaboration?.activity);
     const base = this.store.getAgent(task.agent);
     if (!base) return this.finish(id, { status: "failed", error: `agent ${task.agent} was deleted` });
     const target = (a: Agent) => ({ runtime: a.runtime || "builtin", model: a.runtime && a.runtime !== "builtin" ? a.cliModel || "" : a.model });
     const route: RunRoute = task.route ?? { host: hostname(), configured: target(base), steps: [] };
     const step = (a: Agent, reason: string) => route.steps.push({ at: new Date().toISOString(), ...target(a), reason });
     let policy = "";
-    const agent = this.hooks.agentFor?.(task, base, (why) => { policy = why; }) ?? base;
+    const proposed = this.hooks.agentFor?.(task, base, (why) => { policy = why; }) ?? base;
+    const permitted = [target(base), ...(base.allowedModels ?? [])].some(c => c.runtime === target(proposed).runtime && c.model === target(proposed).model);
+    const configuredRole = base;
+    const agent = permitted ? proposed : configuredRole;
+    if (!permitted) policy = "角色未授权策略模型，保留主模型";
 
     const controller = new AbortController();
     this.controllers.set(id, controller);
@@ -457,11 +479,11 @@ export class Runtime {
       if (this.forceBuiltin && agent.runtime !== "builtin") step({ ...agent, runtime: "builtin" }, "演示模式：由内置模拟器执行");
     }
     if (!adopt && viaCli) {
-      const routed = this.routeCli(agent);
+      const routed = this.routeCli(agent, new Set(), base);
       // 自己的模型本机不可用、兜底里也没有能用的：直接说清楚，不去撞一个注定失败的运行
-      if (!routed && !(this.cli?.available?.(agent.runtime, agent.cliModel) ?? true)) {
+      if (!routed) {
         this.store.updateTask(id, { route });
-        return this.finish(id, { status: "failed", error: `${agent.name} 配置的模型 ${agent.runtime} · ${agent.cliModel} 在本机不可用（底座里没有这个模型），兜底顺序里也没有能用的模型。请在「智能体与工具」里改它的模型，或在设置里配置兜底` });
+        return this.finish(id, { status: "failed", error: `${agent.name} 配置的模型 ${agent.runtime} · ${agent.cliModel} 在本机不可用或正处于避让期，角色没有其他可用的授权模型。请检查主模型或配置角色许可模型` });
       }
       eff = routed ?? agent;
       if (eff.runtime !== agent.runtime || eff.cliModel !== agent.cliModel) {
@@ -476,7 +498,7 @@ export class Runtime {
       this.emitTask(this.store.updateTask(id, { runtime: eff.runtime, model: eff.cliModel }));
       try {
         for (;;) {
-          releaseCli = await this.cli.acquire(eff.runtime, adopt ? 1 : task.priority, controller.signal, eff.cliModel, slotWait);
+          releaseCli = await this.cli.acquire(eff.runtime, adopt ? 1 : task.priority, controller.signal, eff.cliModel, slotWait, stage);
           if (adopt || !this.memoryGate?.()) break;
           releaseCli(); releaseCli = null;
           await this.awaitMemory(id, controller.signal);
@@ -489,7 +511,7 @@ export class Runtime {
       this.slotHandles.set(id, {
         release: () => { const r = releaseCli; releaseCli = null; r?.(); },
         // 拿回槽位用最高优先级：手上的活做了一半，应先于新任务收尾
-        reacquire: async () => { if (!releaseCli) releaseCli = await cli.acquire!(eff.runtime, 1, controller.signal, eff.cliModel, slotWait); },
+        reacquire: async () => { if (!releaseCli) releaseCli = await cli.acquire!(eff.runtime, 1, controller.signal, eff.cliModel, slotWait, stage); },
       });
     }
     this.emitTask(this.store.updateTask(id, { status: "running", runtime: viaCli ? eff.runtime : "builtin", model: viaCli ? eff.cliModel ?? "" : agent.model }));
@@ -541,7 +563,7 @@ export class Runtime {
             releaseCli?.(); releaseCli = null;
             do {
               await this.awaitMemory(id, controller.signal);
-              releaseCli = await cliRunner.acquire?.(eff.runtime, 1, controller.signal, eff.cliModel, slotWait) ?? null;
+              releaseCli = await cliRunner.acquire?.(eff.runtime, 1, controller.signal, eff.cliModel, slotWait, stage) ?? null;
               if (!this.memoryGate()) break;
               releaseCli?.(); releaseCli = null;
             } while (true);
@@ -570,7 +592,7 @@ export class Runtime {
             }
             this.markDown(`${eff.runtime}|${eff.cliModel}`, msg);
             failures.push(`${eff.runtime}${eff.cliModel ? ` · ${eff.cliModel}` : "（默认模型）"}：${downKind(msg)}（${msg.slice(0, 120)}）`);
-            const next = this.routeCli(agent, tried);
+            const next = this.routeCli(agent, tried, configuredRole);
             if (!next) throw new Error(`${agent.name} 没有可用的模型，依次试过：\n${failures.map((f) => `- ${f}`).join("\n")}\n这些模型已记为不可用，其他智能体兜底时也会避开；配好后可在「设置 → 兜底换模型」里手动恢复。`);
             // 换模型：放掉原来的槽位，按新底座 / 厂商重新排队
             releaseCli?.(); releaseCli = null;
@@ -580,7 +602,7 @@ export class Runtime {
             this.store.updateTask(id, { runtime: eff.runtime, model: eff.cliModel ?? "", route });
             this.hooks.fallback?.(this.store.getTask(id)!, from, `${eff.runtime}${eff.cliModel ? ` ${eff.cliModel}` : ""}`, msg);
             netRetry = 0;
-            releaseCli = await this.cli.acquire?.(eff.runtime, 1, controller.signal, eff.cliModel, slotWait) ?? null;
+            releaseCli = await this.cli.acquire?.(eff.runtime, 1, controller.signal, eff.cliModel, slotWait, stage) ?? null;
             if (controller.signal.aborted) return;
           }
         }
@@ -660,11 +682,8 @@ export class Runtime {
           ...(tools.length ? { tools } : {}),
           output_config: { effort: agent.effort },
           cache_control: { type: "ephemeral" },
-          // 安全分类器拒答时由服务端自动切换到回退模型
-          betas: ["server-side-fallback-2026-07-01"],
-          fallbacks: "default",
         };
-        const response = await this.sem.run(() => this.createWithRetry(id, () => this.createTolerant(params, controller.signal), controller.signal), task.priority, controller.signal).finally(() => clearInterval(beat));
+        const response = await this.builtinRequest(agent.model, () => this.createWithRetry(id, () => this.createTolerant(params, controller.signal), controller.signal), task.priority, controller.signal, stage).finally(() => clearInterval(beat));
 
         inputTokens +=
           response.usage.input_tokens +

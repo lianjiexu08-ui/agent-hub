@@ -29,7 +29,7 @@ import { machineMemory, memoryState } from "../host-health.ts";
 import { type Onboard } from "../onboard.ts";
 import { randomUUID } from "node:crypto";
 export * from "./model.ts";
-import { ME, PHASE_LABEL, PRIORITY_LABEL, STATUS_LABEL, TERMINAL, WorkError, deliveryOf, flowOf, modelLabel, now, resumePoint, reworkTotal } from "./model.ts";
+import { ME, PHASE_LABEL, PRIORITY_LABEL, STATUS_LABEL, TERMINAL, WorkError, deliveryOf, requestsRemoteDelivery, flowOf, modelLabel, now, resumePoint, reworkTotal } from "./model.ts";
 import type      { Comment, Hold, Issue, Phase, Project, QAPort} from "./model.ts";
 
 /**
@@ -250,11 +250,18 @@ export abstract class WorkCore {
     if (!this.pin.projs.has(id)) this.pin.projs.set(id, this.store.docGet<Project>("projects", id));
     return this.pin.projs.get(id);
   }
-  protected saveProj(p: Project) {
+  protected saveProj(p: Project, change: { source?: "explicit" | "initial-binding"; binding?: boolean } = {}) {
     // 编号只增不减：很多地方先读出项目、await 一阵再整对象写回，期间别处新建的单已经把计数器往前推了，
     // 直接写回会把它退回去，后面的单拿到重复编号、共用工作树和分支（OPS-503：一个编号上挂了 20 张单）
     const cur = this.store.docGet<Project>("projects", p.id);
-    if (cur && cur.nextNumber > p.nextNumber) p.nextNumber = cur.nextNumber;
+    if (cur) {
+      p.nextNumber = Math.max(cur.nextNumber, p.nextNumber);
+      // 后台巡检、学习或同步可能持有切换来源前的快照。它们不拥有来源与绑定字段。
+      if (!change.source || (change.source === "initial-binding" && cur.sync.source && cur.sync.source !== "manual")) {
+        p.sync = { ...p.sync, source: cur.sync.source };
+      }
+      if (!change.binding) p.multica = cur.multica;
+    }
     this.store.docPut("projects", p.id, p);
     if (this.pin) this.pin.projs.delete(p.id);
   }
@@ -350,6 +357,19 @@ export abstract class WorkCore {
     this.pin?.runs.set(issueId, runs);
     return runs;
   }
+  private collaborationVersion = -1;
+  private collaborations = new Map<number, ReturnType<Store["activeCollaborations"]>>();
+  private collaborationsOf(id: number) {
+    if (this.collaborationVersion !== this.store.taskVersion) {
+      this.collaborations.clear();
+      for (const r of this.store.activeCollaborations()) {
+        const rows = this.collaborations.get(r.issueId) ?? [];
+        rows.push(r); this.collaborations.set(r.issueId, rows);
+      }
+      this.collaborationVersion = this.store.taskVersion;
+    }
+    return this.collaborations.get(id) ?? [];
+  }
   protected activeRun(issueId: number): Task | undefined { return this.runsOf(issueId).find((t) => !TERMINAL.has(t.status)); }
 
   /**
@@ -375,6 +395,7 @@ export abstract class WorkCore {
       live: this.liveOf(i, runs, deps),
       /** 正在进行时：此刻具体在做的那一步（会随运行刷新） */
       now: this.liveDetail(i, runs),
+      collaborations: this.collaborationsOf(i.id),
       description: full ? body : body.slice(0, 600),
       descriptionTruncated: !full && body.length > 600,
       descriptionLength: body.length,
@@ -471,6 +492,7 @@ export abstract class WorkCore {
     const p = this.proj(input.projectId);
     if (!p) throw new WorkError("请先选择项目");
     if (!input.title?.trim()) throw new WorkError("标题不能为空");
+    if (actor !== ME && deliveryOf(p).mode === "local" && requestsRemoteDelivery(input.title)) throw new WorkError("本地交付不派发远端发布单，请按本地基线验收；发布需求须另行授权");
     const i = this.newIssue(p, {
       title: input.title.trim(), description: input.description ?? "", priority: input.priority ?? 0, labels: input.labels ?? [],
       assignee: this.checkAssignee(input.assignee), parentId: input.parent ? this.find(input.parent).id : null, createdBy: actor,

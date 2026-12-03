@@ -72,7 +72,7 @@ export interface GlobalSettings {
   /** max：这个底座同时运行的进程数；providers：按模型厂商（模型名「/」前的部分，如 kimi-coding）单独限制并发 */
   runtimes: Record<string, { template: string; max: number; providers?: Record<string, number>; modelLimits?: Record<string, number> }>;
   /** 内置运行底座同时在途的模型请求数 */
-  concurrency: { model: number; /** 同时进行中的工作项上限：每张单都会拉起开发服务与测试，开太多会把机器拖垮 */ issues: number };
+  concurrency: { reservePerStage?: number; builtinModels?: Record<string,number>; total?: number; model: number; /** 同时进行中的工作项上限：每张单都会拉起开发服务与测试，开太多会把机器拖垮 */ issues: number };
   /**
    * CLI 底座的兜底：智能体配置的模型用不了（额度用完、并发超限、鉴权失败、厂商故障）时，按顺序换成下一个能用的底座和模型重跑这一步。
    * model 为空表示用该 CLI 的默认模型。
@@ -166,12 +166,19 @@ export class Settings {
   get(): GlobalSettings {
     const d = defaults();
     const s = this.store.docGet<GlobalSettings>("settings", "global") ?? d;
-    return { ...d, ...s, notify: { ...d.notify, ...s.notify }, guard: { ...d.guard, ...s.guard }, budget: { ...d.budget, ...s.budget }, qa: { ...d.qa, ...s.qa }, runtimes: { ...d.runtimes, ...s.runtimes }, concurrency: { ...d.concurrency, ...s.concurrency }, fallback: { ...d.fallback, ...s.fallback }, escalation: { ...d.escalation, ...s.escalation }, smallTickets: { ...d.smallTickets, ...s.smallTickets } };
+    return { ...d, ...s, notify: { ...d.notify, ...s.notify }, guard: { ...d.guard, ...s.guard }, budget: { ...d.budget, ...s.budget }, qa: { ...d.qa, ...s.qa }, runtimes: { ...d.runtimes, ...s.runtimes }, concurrency: { reservePerStage: 2, total: (s.concurrency?.model ?? d.concurrency.model) + Object.values({ ...d.runtimes, ...s.runtimes }).reduce((n,r) => n + r.max, 0), ...d.concurrency, ...s.concurrency }, fallback: { ...d.fallback, ...s.fallback }, escalation: { ...d.escalation, ...s.escalation }, smallTickets: { ...d.smallTickets, ...s.smallTickets } };
   }
   private put(s: GlobalSettings) { this.store.docPut("settings", "global", { id: "global", ...s }); }
   /** 允许前端修改的部分（不含密钥） */
   patch(p: Partial<Pick<GlobalSettings, "defaultModel" | "defaultEffort" | "runtimes" | "budget" | "cliPrices" | "guard" | "notify" | "qa" | "models" | "concurrency" | "assistantModel" | "fallback" | "escalation" | "smallTickets" | "paused" | "memoryPolicy">>) {
     const s = this.get();
+    if (p.concurrency?.builtinModels && Object.values(p.concurrency.builtinModels).some(n => !Number.isSafeInteger(n) || n < 1)) throw new Error("模型并发必须为正整数");
+    if (p.concurrency && (p.concurrency.total !== undefined || p.concurrency.reservePerStage !== undefined)) {
+      const r = p.concurrency.reservePerStage ?? s.concurrency.reservePerStage ?? 2;
+      const total = p.concurrency.total ?? s.concurrency.total!;
+      if (!Number.isSafeInteger(r) || r < 0 || total < r * 4) throw new Error("模型总并发必须能容纳四个环节的预留数（每环节 2 个时至少 8）");
+    }
+    if (p.concurrency?.total !== undefined && (!Number.isSafeInteger(p.concurrency.total) || p.concurrency.total < 1)) throw new Error("模型总并发必须为正整数");
     if (p.memoryPolicy !== undefined) s.memoryPolicy = validateMemory(p.memoryPolicy);
     for (const k of ["defaultModel", "defaultEffort", "models", "assistantModel", "paused"] as const) if (p[k] !== undefined) (s as any)[k] = p[k];
     for (const k of ["runtimes", "budget", "guard", "notify", "qa", "concurrency", "fallback", "escalation", "smallTickets", "cliPrices"] as const) if (p[k]) (s as any)[k] = { ...(s as any)[k], ...p[k] };

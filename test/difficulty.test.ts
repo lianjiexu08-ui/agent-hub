@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { setupWork } from "./helpers.ts";
 
 async function setup(answer: string | Error) {
-  const s = setupWork({ agents: [{ name: "developer", description: "dev", runtime: "claude-code", cliModel: "opus" }], simulate: true });
+  const s = setupWork({ agents: [{ name: "developer", description: "dev", runtime: "claude-code", cliModel: "opus", allowedModels: [{runtime:"pi",model:"ds/flash"}] }], simulate: true });
   s.settings.patch({ smallTickets: { on: true, runtime: "pi", model: "ds/flash", maxLines: 300 } });
   (s.work as unknown as { simulate: boolean }).simulate = false;
   let asked = 0;

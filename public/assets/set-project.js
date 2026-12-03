@@ -10,7 +10,11 @@ function renderProjectPage() {
   const dirty = () => JSON.stringify(d) !== pg.orig;
   const bar = h("div", { class: "savebar" + (dirty() ? "" : " clean"), id: "pgSave" }, h("span", { class: "hint" }, "有未保存的修改"),
     h("button", { onclick: () => { pg.draft = null; renderProjectPage(); } }, "放弃修改"),
-    h("button", { class: "primary", onclick: async () => { try { await issuesApi.saveProject(d, p.id); pg.draft = null; renderProjectPage(); renderProjectSwitch(); renderBoard(); toast("项目设置已保存", "ok"); } catch (e) { fail(e); } } }, "保存"));
+    h("button", { class: "primary", onclick: async () => { try { const original = JSON.parse(pg.orig);
+        // 修改其他设置时不回写旧草稿里的来源或绑定。
+        const patch = { ...d, sync: Object.fromEntries(Object.entries(d.sync).filter(([k,v]) => original.sync[k] !== v)) };
+        if (JSON.stringify(d.multica) === JSON.stringify(original.multica)) delete patch.multica;
+        await issuesApi.saveProject(patch, p.id); pg.draft = null; renderProjectPage(); renderProjectSwitch(); renderBoard(); toast("项目设置已保存", "ok"); } catch (e) { fail(e); } } }, "保存"));
   const touchP = () => $("#pgSave")?.classList.toggle("clean", !dirty());
   const inp = (obj, k, attrs = {}) => { const el = h("input", { ...attrs, oninput: (e) => { obj[k] = attrs.upper ? e.target.value.toUpperCase() : e.target.value; touchP(); } }); el.value = obj[k] ?? ""; return el; };
   const gh = settings.get().github;
@@ -252,7 +256,13 @@ function multicaDirectory(binding, touch) {
   const options = (rows, value, prompt) => [["", prompt], ...(value && !rows.some((x) => x.id === value) ? [[value, `当前选择：${value}`]] : []), ...rows.map((x) => [x.id, x.name])];
   const changeSpace = (v) => { ++state.serial; state.loading = false; if (binding.workspace !== v) { binding.project = ""; binding.writeBack = false; state.projects = []; } binding.workspace = v; touch(); };
   const manual = (key) => h("input", { value: binding[key], "aria-label": `Multica ${key} UUID`, onchange: (e) => { const v = e.target.value.trim(); if (key === "workspace") changeSpace(v); else { binding.project = v; binding.writeBack = false; touch(); } rerender(); } });
-  return h("div", { class: "fields" }, field("工作区", h("div", { class: "row" }, select(options(state.spaces, binding.workspace, "请选择工作区"), binding.workspace, (v) => { changeSpace(v); if (v) list("projects"); else rerender(); }, { "aria-label": "Multica 工作区" }), h("button", { disabled: state.loading, onclick: () => list("spaces") }, "读取工作区"))),
+  // 没配 HTTP 直连、服务器上又没有 CLI：先说清楚在哪配，别等点了「读取工作区」才给一句死胡同的报错
+  const notConnected = !settings.get().multicaOrigin ? h("div", { class: "callout warn" },
+    h("div", {}, h("b", {}, "还没有连接 Multica。"),
+      h("div", { class: "muted", style: "font-size:12.5px;margin-top:4px" }, "读取目录会回落到 Hub 服务器上的 multica CLI；没装 CLI 就读不到。填一次实例地址和 Token 即可，所有项目共用。")),
+    h("span", { style: "margin-left:auto" }),
+    h("button", { class: "primary", onclick: () => { sg.tab = "integrations"; showView("settings"); } }, "去设置连接")) : null;
+  return h("div", { class: "fields" }, notConnected, field("工作区", h("div", { class: "row" }, select(options(state.spaces, binding.workspace, "请选择工作区"), binding.workspace, (v) => { changeSpace(v); if (v) list("projects"); else rerender(); }, { "aria-label": "Multica 工作区" }), h("button", { disabled: state.loading, onclick: () => list("spaces") }, "读取工作区"))),
     field("空间下的项目", h("div", { class: "row" }, select(options(state.projects, binding.project, "请选择项目"), binding.project, (v) => { binding.project = v; binding.writeBack = false; touch(); rerender(); }, { "aria-label": "Multica 项目", disabled: !binding.workspace }), h("button", { disabled: state.loading || !binding.workspace, onclick: () => list("projects") }, "刷新项目"))),
     h("small", { role: "status" }, state.message), h("details", {}, h("summary", {}, "手动填写 UUID"), field("工作区 UUID", manual("workspace")), field("项目 UUID", manual("project"))));
 }

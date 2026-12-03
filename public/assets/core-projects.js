@@ -33,6 +33,7 @@ document.addEventListener("click", (e) => { if (!$("#projSwitch").contains(e.tar
 
 
 /** 看板顶部的项目 / 同步信息条 */
+const syncingBoardProjects = new Set();
 function renderProjBar() {
   const p = curProject();
   if (!p) return fill($("#projBar"));
@@ -50,32 +51,30 @@ function renderProjBar() {
     if (lnOn && ["two_way", "push"].includes(p.linear.mode)) jobs.push(["Linear", () => issuesApi.syncLinear(p.id)]);
   }
   const syncBtn = jobs.length
-    ? h("button", { title: `从${jobs.map((j) => j[0]).join("、")}拉取最新变更并写回本地改动`, onclick: async (e) => {
-        const btn = e.currentTarget;
-        const label = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = "同步中…";
+    ? h("button", { disabled: syncingBoardProjects.has(p.id), title: `同步 ${jobs.map((j) => j[0]).join("、")}`, onclick: async () => {
+        if (syncingBoardProjects.has(p.id)) return;
+        syncingBoardProjects.add(p.id); renderProjBar();
         const out = [];
         try {
           for (const [name, fn] of jobs) {
-            try { out.push(await fn()); } catch (err) { out.push(`${name}：${err.message}`); }
+            out.push(await fn());
           }
           toast(out.join("；"), "ok");
           await refreshState();
           renderIssuesView();
         } catch (err) { fail(err); }
-        finally { btn.disabled = false; btn.textContent = label; }
-      } }, `⟳ 同步 ${jobs.map((j) => j[0]).join(" / ")}`)
+        finally { syncingBoardProjects.delete(p.id); renderProjBar(); }
+      } }, syncingBoardProjects.has(p.id) ? "同步中…" : `⟳ 同步 ${jobs.map((j) => j[0]).join(" / ")}`)
     : null;
-  const lastSync = src === "linear" ? p.linear?.lastSyncAt : p.lastSyncAt;
-  const modeLabel = src === "linear"
+  const lastSync = src === "multica" ? null : src === "linear" ? p.linear?.lastSyncAt : p.lastSyncAt;
+  const modeLabel = src === "multica" ? (p.multica?.writeBack ? "允许状态写回" : "只读导入") : src === "linear"
     ? LINEAR_MODES.find((m) => m[0] === p.linear?.mode)?.[1]
     : SYNC_MODES.find((m) => m[0] === p.sync.mode)?.[1];
   fill($("#projBar"),
     h("span", { class: "gh" }, ghIcon(), p.repo ? p.repo.fullName : "未绑定仓库"),
     h("span", {}, "·"),
-    h("span", {}, src === "linear" ? "issue 来自 Linear" : src === "github" ? "issue 来自 GitHub" : "仅手动创建"),
-    modeLabel && (src === "linear" ? lnOn : ghOn) ? h("span", {}, `· ${modeLabel}`) : null,
+    h("span", {}, src === "linear" ? "issue 来自 Linear" : src === "github" ? "issue 来自 GitHub" : src === "multica" ? "issue 来自 Multica" : "仅手动创建"),
+    modeLabel && (src === "multica" ? !!p.multica : src === "linear" ? lnOn : ghOn) ? h("span", {}, `· ${modeLabel}`) : null,
     lastSync ? h("span", {}, `· ${ago(lastSync)}同步`) : null,
     src === "github" && p.pendingRemote && p.sync.mode !== "push" && ghOn ? h("span", { class: "tag", title: "GitHub 上有尚未导入的 issue" }, `${p.pendingRemote} 个待导入`) : null,
     p.linear ? h("span", { class: "gh lin", title: `Linear 团队 ${p.linear.teamName}` }, h("span", { class: "lin-mark", "aria-hidden": "true" }), p.linear.teamKey) : null,

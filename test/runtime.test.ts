@@ -209,7 +209,7 @@ test("请求参数：effort、fallbacks、工具集按配置生成", async () =>
   await runtime.waitFor(runtime.submit("w", "x").id);
   assert.equal(captured!.model, "claude-opus-5-5");
   assert.deepEqual(captured!.output_config, { effort: "low" });
-  assert.equal(captured!.fallbacks, "default");
+  assert.equal(captured!.fallbacks, undefined, "不委托上游跨模型路由");
   const names = captured!.tools!.map((t) => ("name" in t ? t.name : t.type));
   assert.deepEqual(names, ["publish", "read_topic", "web_search"]); // delegation none => 无 call_agent
 });

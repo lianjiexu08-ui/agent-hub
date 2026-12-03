@@ -46,8 +46,12 @@ test("本地交付：从本机 dev 拉基线、不推远端、评审后合进本
   assert.ok(res && !("conflict" in res && res.conflict));
   assert.throws(() => git(remote, "rev-parse", "--verify", "agent/ops-9"), "本地交付不推远端");
 
+  assert.equal(await ws.localCoverage(p, "OPS-9"), null, "未进入本地分支不能认定已覆盖");
   const out = await ws.mergeLocal(p, "OPS-9", local, "dev", "OPS-9: 改 app");
   assert.ok(out.commit);
+  assert.equal((await ws.localCoverage(p, "OPS-9"))?.target, out.commit);
+  writeFileSync(join(dir, "not-delivered.txt"), "pending");
+  assert.equal(await ws.localCoverage(p, "OPS-9"), null, "工作区有未交付改动时不放行");
   assert.equal(readFileSync(join(local, "app.txt"), "utf8"), "v2 by agent\n", "改动已进本机 dev 工作区（热加载可见）");
   assert.equal(git(local, "rev-parse", "--abbrev-ref", "HEAD"), "dev");
   assert.throws(() => git(remote, "rev-parse", "--verify", "dev"), "远端没有被推任何东西");

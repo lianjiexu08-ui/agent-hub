@@ -28,6 +28,21 @@ function setup() {
   return { ws, p, remote, pushMain };
 }
 
+test("本地交付不用 GitHub token 或远端：从未推送的本地基线准备，改动只合入本地", async () => {
+  const {p, remote} = setup(); const root = mkdtempSync(join(tmpdir(), 'hub-local-only-'));
+  const localPath = join(root, 'source'); git(root, 'clone', remote, localPath);
+  git(localPath,'switch','-c','dev'); writeFileSync(join(localPath,'only-local'),'baseline'); git(localPath,'add','.'); git(localPath,'commit','-m','local only');
+  const cfg = {...p, delivery:{ mode:'local',baseBranch:'dev',localPath }};
+  const ws = new Workspace(join(root,'ws'),()=>null); ws.remoteUrl = () => assert.fail('本地交付不能解析远端地址');
+  assert.ok(ws.enabledFor(cfg,{runtime:'pi'}));
+  await assert.rejects(ws.prepare({...cfg,delivery:{...cfg.delivery,localPath:''}},'L-0'), /本地仓库/);
+  const before = git(remote,'show-ref'); const dir = await ws.prepare(cfg,'L-1');
+  assert.equal(readFileSync(join(dir,'only-local'),'utf8'),'baseline');
+  writeFileSync(join(dir,'result'),'delivered'); await ws.commitAndPush(cfg,'L-1','local change');
+  await ws.mergeLocal(cfg,'L-1',localPath,'dev','local merge'); assert.equal(readFileSync(join(localPath,'result'),'utf8'),'delivered');
+  assert.equal(git(remote,'show-ref'),before);
+});
+
 test("主干前进但没有冲突：提交前自动合并主干，PR 基于最新主干", async () => {
   const { ws, p, remote, pushMain } = setup();
   const dir = await ws.prepare(p, "S2T-2");

@@ -73,6 +73,8 @@ export const AgentSchema = z.object({
   runtime: z.string().default("builtin"),
   /** CLI 底座使用的模型名（留空为 CLI 默认） */
   cliModel: z.string().default(""),
+  /** 主模型之外明确授权的 CLI 路由；缺省绝不跨模型。 */
+  allowedModels: z.array(z.object({ runtime: z.string().min(1).refine(v => v !== "builtin"), model: z.string() })).max(32).optional(),
 });
 export type Agent = z.infer<typeof AgentSchema>;
 
@@ -156,6 +158,8 @@ export interface Task {
   source: TaskSource;
   /** 该运行所属的工作项 */
   issueId: number | null;
+  /** 只关联展示，不参与工单生命周期回调或占用工作项并发槽。 */
+  collaboration?: { issueId: number; activity: string } | null;
   /** 调度优先级：0 无 · 1 紧急 · 2 高 · 3 中 · 4 低；高优先级先获得执行机会 */
   priority: number;
   turns: number;

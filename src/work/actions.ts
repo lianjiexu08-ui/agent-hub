@@ -4,7 +4,7 @@
  */
 import { WorkDeliver } from "./deliver.ts";
 
-import { CiAfterSync, ME, STATUS_LABEL, WorkError, isMergeConflict, now, reworkCount } from "./core.ts";
+import { CiAfterSync, ME, STATUS_LABEL, WorkError, deliveryOf, isMergeConflict, now, reworkCount } from "./core.ts";
 export abstract class WorkActions extends WorkDeliver {
   postMergeQa(id: number) {
     const i = this.getIssue(id);
@@ -114,6 +114,7 @@ export abstract class WorkActions extends WorkDeliver {
   async rerunCi(ref: string | number) {
     const i = this.find(ref);
     const p = this.proj(i.projectId);
+    if (p && deliveryOf(p).mode === "local") throw new WorkError("本地交付不触发 GitHub CI，请在本地验证");
     if (i.pr?.state !== "open" || i.pr.local || !p?.repo || i.pr.ci?.state !== "failing") throw new WorkError("只有 CI 未通过、PR 还开着的工作项可以重跑 CI");
     if (this.activeRun(i.id) || this.waitingCi.has(i.id)) throw new WorkError("正在执行或等待 CI 中", 409);
     const runs = [...new Set((i.pr.ci.failedUrls ?? []).map((u) => /\/actions\/runs\/(\d+)/.exec(u)?.[1]).filter((x): x is string => !!x))];

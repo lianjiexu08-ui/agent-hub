@@ -20,7 +20,7 @@ const GOOD = "从 CSV 批量创建工作项。\n\n验收标准：\n- 支持标�
 function setup() {
   const sessions: ({ id: string; resume: boolean } | null)[] = [];
   const { store, runtime, work } = setupWork({
-    agents: [{ name: "developer", description: "dev", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro" }],
+    agents: [{ name: "developer", description: "dev", runtime: "pi", cliModel: "deepseek/deepseek-v4-pro", allowedModels: [{runtime:"claude-code",model:""}] }],
     llm: { create: async () => { throw new Error("不应调用内置模型"); } },
     maxConcurrency: 2, maxDepth: 1, maxHops: 1, simulate: true,
   });
