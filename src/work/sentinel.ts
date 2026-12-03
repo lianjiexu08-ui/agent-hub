@@ -5,10 +5,11 @@
 import type { Agent, Task } from "../types.ts";
 import { devArea} from "../roles.ts";
 import { findLeftovers, reapLeftovers, findHogs, type Leftover } from "../reaper.ts";
-import { HOG_MB, TERMINAL, now, reworkTotal} from "./core.ts";
+import { randomUUID } from "node:crypto";
+import { HOG_MB, ME, TERMINAL, WorkError, now, reworkTotal} from "./core.ts";
 import { WorkHandoff } from "./handoff.ts";
 
-import { type Issue, PHASE_LABEL, type Phase, migrateHold, migrateReworks, modelLabel } from "./core.ts";
+import { type HubDefect, type Issue, PHASE_LABEL, type Phase, migrateHold, migrateReworks, modelLabel } from "./core.ts";
 export abstract class WorkSentinel extends WorkHandoff {
   // ======================= 哨兵用 =======================
   // testing：智能体在等 Hub 干活（验收、视觉评审、交付收尾、等 CI…），不是卡住——它的运行在这期间没有心跳。
@@ -187,6 +188,22 @@ export abstract class WorkSentinel extends WorkHandoff {
    * 每组里有 PR 的保留原编号——分支和验收记录已经按这个编号建了；
    * 没有 PR、没结束、此刻没在跑的换一个新编号，以后各用各的目录。
    */
+  // ---------- Hub 自身的缺陷：记在「运行诊断」，不混进项目工作项 ----------
+  hubDefectAdd(input: { title: string; detail: string; where?: string; agent: string; issue: string | null; projectId: string | null }): HubDefect {
+    const d: HubDefect = { id: randomUUID(), at: now(), status: "open", title: input.title.trim().slice(0, 200), detail: input.detail.trim().slice(0, 8000), where: input.where?.slice(0, 40), agent: input.agent, issue: input.issue, projectId: input.projectId };
+    this.store.docPut("hub_defects", d.id, d);
+    this.emit("issue");
+    return d;
+  }
+  hubDefects(): HubDefect[] { return this.store.docList<HubDefect>("hub_defects").sort((a, b) => b.at.localeCompare(a.at)); }
+  hubDefectSet(id: string, status: HubDefect["status"], by = ME): HubDefect {
+    const d = this.store.docGet<HubDefect>("hub_defects", id);
+    if (!d) throw new WorkError("没有这条 Hub 缺陷记录");
+    const cur: HubDefect = { ...d, status, by, doneAt: status === "open" ? undefined : now() };
+    this.store.docPut("hub_defects", cur.id, cur);
+    this.emit("issue");
+    return cur;
+  }
   protected fixDuplicateNumbers(): string[] {
     const out: string[] = [];
     for (const p of this.projectsRaw()) {

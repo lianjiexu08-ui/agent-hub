@@ -68,6 +68,16 @@ export abstract class WorkTools extends WorkSentinel {
       const v = await this.create({ projectId: pid, title: input.title, description: input.description, assignee: input.assignee, status: input.status, priority: input.priority, labels: input.labels, parent: ctx ? String(ctx.id) : null, dependsOn: input.depends_on }, agent);
       return `已创建 ${v.key}`;
     }));
+    // Hub 自身的缺陷：不建工作项（改不了 Hub 源码，建了也只会空转），记到「运行诊断」由 Hub 维护者直接修
+    this.runtime.addTool({
+      name: "report_hub_issue",
+      description: "发现 Hub 平台本身的缺陷（不是当前项目的代码问题：工作项流转、验证命令、合并门禁、沙箱、会话恢复、输入构造等）时使用。不要用 create_issue 给 Hub 的缺陷建工作项——智能体改不了 Hub 源码，建了只会空转。记录到「运行诊断」里的 Hub 缺陷清单，由 Hub 维护者直接处理。",
+      input_schema: { type: "object", properties: { title: { type: "string", description: "一句话说清缺陷" }, detail: { type: "string", description: "现象、复现步骤、证据（日志 / 提交 / 工作项编号）、建议怎么修" }, where: { type: "string", description: "在哪个环节遇到的：验证命令 / 合并门禁 / 沙箱 / 会话恢复 / 交付判定 / 其他" } }, required: ["title", "detail"], additionalProperties: false },
+    }, wrap(z.object({ title: z.string().min(1), detail: z.string().min(1), where: z.string().optional() }), (input, task, agent) => {
+      const i = this.ctxIssue(task);
+      const d = this.hubDefectAdd({ title: input.title, detail: input.detail, where: input.where, agent, issue: i ? this.key(i) : null, projectId: i?.projectId ?? null });
+      return `已记入运行诊断的 Hub 缺陷清单（${d.id.slice(0, 8)}）：${d.title}。不要为它建工作项；在你的交付说明里提一句即可。`;
+    }));
     this.runtime.addTool({
       name: "update_issue",
       description: "更新工作项的标题、描述、状态（最多到 in_review）、负责人、优先级或标签。发现自己建的单重复或已不需要、且还没开工时，可以设为 canceled 并在 reason 里写明原因（负责人可以取消本项目任何一张没开工的单）。",

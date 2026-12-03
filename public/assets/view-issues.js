@@ -76,11 +76,35 @@ const phaseCell = (c) => h("div", { class: "cell " + c.state, title: c.rec?.note
 // ---------- 运行中心 ----------
 const viewActive = (v) => $("#view-" + v)?.classList.contains("active");
 let diagnosticsOpen = false;
+/** 运行诊断里的「Hub 自身的缺陷」一块：智能体遇到平台问题记在这里，不建成工作项 */
+function hubDefectsBlock(list) {
+  const open = (list ?? []).filter((d) => d.status === "open");
+  if (!open.length) return null;
+  const set = async (d, status) => {
+    try { await rpc("work.hubDefectSet", d.id, status); toast(`${short(d.title, 20)} ${status === "fixed" ? "已标记修复" : "已忽略"}`, "ok"); renderCenter(); }
+    catch (e) { fail(e); }
+  };
+  const row = (d) => h("details", { class: "hub-defect" },
+    h("summary", {},
+      h("span", { class: "hd-t" }, d.title),
+      d.where ? h("span", { class: "chip" }, d.where) : null,
+      h("span", { class: "muted hd-meta" }, `${d.agent}${d.issue ? ` · ${d.issue}` : ""} · ${ago(d.at)}`)),
+    h("div", { class: "hd-detail" }, d.detail),
+    h("div", { class: "hd-act" },
+      h("button", { onclick: () => set(d, "fixed") }, "标记已修复"),
+      h("button", { onclick: () => set(d, "dismissed") }, "忽略")));
+  return h("div", { class: "center-block hub-defects" },
+    h("div", { class: "bh" }, `Hub 自身的缺陷 · ${open.length} 条`, h("span", { class: "muted" }, "智能体遇到平台问题记在这里，不建成工作项、不进 Linear；由 Hub 维护者直接处理")),
+    h("div", { class: "panel-box" }, open.slice(0, 12).map(row)),
+    open.length > 12 ? h("div", { class: "muted", style: "font-size:12px" }, `还有 ${open.length - 12} 条未展开`) : null);
+}
+
 async function renderCenter() {
   if (!viewActive("center") || diagnosticPane !== "flow") return;
-  const [all, feed, liveTasks] = await Promise.all([
+  const [all, feed, liveTasks, hubDefects] = await Promise.all([
     issuesApi.list(), issuesApi.activity(25),
     api("/tasks?status=running&limit=200").catch(() => []),
+    rpc("work.hubDefects").catch(() => []),
   ]);
   const byPrio = (a, b) => prioOrder(a.priority) - prioOrder(b.priority) || b.updatedAt.localeCompare(a.updatedAt);
   const inProgress = all.filter((i) => i.status === "in_progress").sort(byPrio);
@@ -131,6 +155,8 @@ async function renderCenter() {
       tile("running", "在跑的运行", activeRuns + liveTasks.filter((t) => !t.issueId).length, `工作项 ${activeRuns} · 临时派发 ${liveTasks.filter((t) => !t.issueId).length} · 模型并发上限 ${C.model ?? 8}`),
       tile(stuck.length || failed.length ? "bad" : "", "卡住 / 失败", `${stuck.length} / ${failed.length}`, `卡住：哨兵在处理；失败：运行失败退回待办${retrying.length ? ` · 返工中 ${retrying.length}` : ""}`),
       tile("", "今日完成", doneToday, waitMe.length ? h("a", { class: "link", onclick: () => showView("issues") }, `另有 ${waitMe.length} 个需你处理 →`) : "")),
+    // Hub 自身的缺陷：不是项目的工作项，由 Hub 维护者直接处理
+    hubDefectsBlock(hubDefects),
     h("div", { class: "center-block" },
       h("div", { class: "bh" }, "流水线", h("span", { class: "muted" }, "一张单由一个智能体在一个会话里做完；检查没通过交回同一个会话修，独立评审要求修改也交回去。交付走完、轮到你确认时离开流水线。列头是这一段占用的资源")),
       phaseBoard(all, { busyIssues, cap: C.issues ?? 10, waitSlot: waitSlot.length })),

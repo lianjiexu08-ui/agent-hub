@@ -161,6 +161,8 @@ export function buildApi(s: Services) {
     "work.recheckPage": (key) => work.recheckPage(key),
     "work.healActiveRuns": () => work.healActiveRuns(),
     "work.scanBacklog": (pid) => work.scanBacklog(String(pid)),
+    "work.hubDefects": () => work.hubDefects(),
+    "work.hubDefectSet": (id, status) => work.hubDefectSet(String(id), status === "fixed" || status === "dismissed" ? status : "open"),
     "work.backlogScan": (pid) => work.backlogScanResult(String(pid)),
     "qa.cancel": (id) => qa.cancel(id),
     "qa.run": (id) => qa.fullRun(String(id)),

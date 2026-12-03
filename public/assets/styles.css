@@ -1089,3 +1089,16 @@ details.handoffs[open] > summary::before { content: "▾ "; }
 .iscan { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 11.5px; color: var(--muted); }
 .iscan b { font-weight: 600; }
 .iscan.now b { color: var(--accent); font-weight: 500; }
+
+/* 运行诊断：Hub 自身的缺陷 */
+.hub-defects .panel-box { padding: 4px 12px; }
+.hub-defect { border-bottom: 1px solid var(--border); padding: 2px 0; }
+.hub-defect:last-child { border-bottom: 0; }
+.hub-defect summary { display: flex; gap: 8px; align-items: baseline; padding: 7px 0; cursor: pointer; list-style: none; }
+.hub-defect summary::-webkit-details-marker { display: none; }
+.hub-defect .hd-t { flex: 1; min-width: 0; font-size: 13px; }
+.hub-defect .hd-meta { font-size: 12px; white-space: nowrap; }
+.hub-defect[open] .hd-t { font-weight: 600; }
+.hd-detail { white-space: pre-wrap; font-size: 12.5px; color: var(--muted); padding: 4px 0 8px; max-height: 320px; overflow: auto; }
+.hd-act { display: flex; gap: 8px; padding-bottom: 8px; }
+.hd-act button { font-size: 12px; padding: 2px 10px; }

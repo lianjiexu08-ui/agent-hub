@@ -166,6 +166,8 @@ export interface Comment { id: number; issueId: number; author: string; kind: "u
 export interface BacklogScan { at: string; doneAt?: string; running: boolean; agent: string; total: number; error?: string; /** 分批进度：共几批、完成几批、正在判断哪些单 */ progress?: { batches: number; done: number; judging: string[] }; items: { key: string; title: string; verdict: "start" | "wait" | "clarify" | "cancel"; reason: string; waitFor: string[]; /** 判为可以开工、已自动移到待办 */ moved?: boolean }[] }
 /** 待规划扫描的进度摘要：随 /api/state 下发，看板、首页等处显示进度用（明细仍走 work.backlogScan） */
 export interface BacklogScanBrief { projectId: string; at: string; doneAt?: string; running: boolean; agent: string; total: number; judged: number; moved: number; counts: Record<"start" | "wait" | "clarify" | "cancel", number>; error?: string; progress?: { batches: number; done: number; judging: string[] }; /** 每张单的结论（编号 → 结论），卡片上标出来 */ verdicts: Record<string, "start" | "wait" | "clarify" | "cancel"> }
+/** Hub 自身的缺陷（不是项目里的工作项）：智能体或人记录，Hub 维护者直接处理 */
+export interface HubDefect { id: string; at: string; title: string; detail: string; where?: string; agent: string; issue: string | null; projectId: string | null; status: "open" | "fixed" | "dismissed"; by?: string; doneAt?: string }
 export interface Lead { agent: string; mode: "off" | "on_demand" | "autopilot"; duties: { flow: boolean; review: boolean; bugs: boolean; testing: boolean }; mergePolicy: "auto" | "manual"; /** 最终验收：human = 合并后等人验收；lead = 测试、CI、评审都通过并已合并后由负责人验收完成（人可事后抽查，在 GitHub 上重开即可） */ acceptance?: "human" | "lead"; /** 等人超过多少分钟后交给负责人代为决定（受保护路径、测试 / CI 没过除外；需求问题 1 分钟就交）；0 = 只等人。缺省 30 */ humanWaitMin?: number; dailyRuns: number; runsToday: number; runsDay?: string; activity: { at: string; text: string }[]; /** 上次例行巡检：时间与当时工作项状态的指纹（没有变化就不再花一次模型调用） */ patrol?: { at: string; sig: string; taskId?: string } }
 export interface LinearBinding {
   teamId: string; teamKey: string; teamName: string;
@@ -290,6 +292,19 @@ export function deliveryOf(p: Pick<Project, "repo" | "delivery">): Delivery {
 export function baseOf(p: Pick<Project, "repo" | "delivery"> | undefined): string {
   return (p && deliveryOf(p).baseBranch) || p?.repo?.defaultBranch || "main";
 }
+// 识别明确把对外发布当作下一步的指令，而不是一律禁止工单提到 GitHub。
+export function requestsRemoteDelivery(text: string): boolean {
+  const action = /(?:回填|推送(?:到|至)?|合入|合并到|同步到)\s*(?:真实\s*)?(?:GitHub|远程|远端)|(?:需要|需先|必须|请先|等待|等)\s*(?:有权限的人.{0,10})?(?:推送远端|开(?:启)?\s*(?:GitHub\s*)?PR|合并\s*PR\s*#?\d+)|(?:GitHub|远端|远程)\s*(?:dev|分支)?\s*(?:缺少|没有|落后于)\s*(?:本地|本机)/i;
+  return text.split(/[。；;\n]/).some(s => action.test(s) && !/(?:不需要|无需|禁止|不要|不必|不用|不应|不再|不得).{0,12}(?:推送|回填|合入|合并|同步|开\s*PR)/i.test(s));
+}
+// 外部回填分支的拓扑并非本地交付门禁。不能把真正的本地冲突/迁移错误一概忽略。
+export function needsLocalVerification(reason: string): boolean {
+  return requestsRemoteDelivery(reason) || (/(?:Draft\s*PR|GitHub\s*(?:dev|PR)|backfill\/)/i.test(reason) && /(?:主干同步检查|origin\/dev.{0,40}(?:非祖先|没有\s*merge-base|没有共同祖先)|(?:不适用|豁免).{0,12}门禁)/is.test(reason));
+}
+export function localDeliveryRule(p: Pick<Project, "repo" | "delivery">): string {
+  const d = deliveryOf(p);
+  return d.mode === "local" ? `项目交付边界：${d.localPath || "配置的本地仓库"} 的本地 ${baseOf(p)} 是最终目标。以该分支实际代码及项目本地验证、验收为准。不要把 GitHub 分支差异、远端 CI、开/合 PR 或回填当成前置条件，不要为此拆单、阻塞或推送。旧工单、历史评论中的远端要求不改变项目策略；另行发布须由用户明确授权并独立跟踪。不能仅凭远端状态判定本地已完成。` : "";
+}
 export const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lead", mode, duties: { flow: true, review: true, bugs: true, testing: true }, mergePolicy: "auto", dailyRuns: 20, runsToday: 0, activity: [] });
 
 export interface QAPort {
@@ -318,6 +333,7 @@ export const SINGLE_GUIDE = `## 和 Hub 的约定（单会话流程）
 - 全部确认后调用 report_phase(phase="do")，note 里逐条写明每条验收标准是怎么验证的。Hub 会提交代码并跑项目的验证命令，结果作为这次调用的返回告诉你。**这次调用会一直等到检查结束**：单独调用它，不要和别的工具放在一起，超时设 1 小时（如 // @options: {"timeout_ms":3600000}）。
 - 检查通过就结束，输出最终交付内容（改了什么、怎么验证的、做了哪些假设）；没通过就按返回的失败输出改，改完再调用一次。
 - 描述里每条验收标准后面写了检查方式（拆单时定的）：「命令」Hub 会在工作目录里原样执行，退出码 0 才算过；「测试」要按给的文件和用例名写，Hub 会核对它存在并跑验证命令；「页面操作」合并后由页面验收执行；「评审判断」由合并前的独立评审逐条判断。汇报前按这些方式自己先过一遍。
+- Hub 平台自身的缺陷（工作项流转、验证命令、合并门禁、沙箱、会话恢复、输入构造等）用 report_hub_issue 记到「运行诊断」，**不要用 create_issue 建工作项**：你改不了 Hub 源码，建了只会空转、还会推进 Linear。项目代码的问题才建工作项。
 - 不要把实现、测试或评审委托给别的智能体（code-reviewer、security-auditor、tester 等）：合并前 Hub 会安排一次独立评审，重复评审只是多花钱。
 - 没有人看着这次运行：需要别人拍板时调用 ask_lead 当场拿答复，不要停下来等人。
 
