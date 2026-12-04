@@ -58,10 +58,20 @@ function projectBlueprint(tools) {
     try { await rpc("work.analyzeProject", project.id); await refreshState(); }
     catch (e) { fail(e); }
   };
+  const apply = async () => {
+    if (!analysis || analysis.status !== "done" || analysis.appliedAt) return;
+    if (!confirm(`应用这份蓝图？将创建 ${analysis.goals.length} 个正式目标并关联现有 Issue。不复制工作项、不改变状态、不自动开工；未归组和疑似重复项不会被取消。`)) return;
+    try {
+      const out = await rpc("work.applyProjectAnalysis", project.id, analysis.id);
+      toast(`已应用为 ${out.goalIds.length} 个目标，可在下方查看`, "ok"); await refreshState();
+    } catch (e) { fail(e); }
+  };
   const head = h("div", { class: "blueprint-head" },
     h("div", {}, h("span", { class: "eyebrow" }, "PROJECT BLUEPRINT"), h("h3", {}, "项目蓝图"),
       h("p", {}, `${project.name} · ${all.length} 张未完成工作项。分析目标、依赖与顺序，不会修改任何 Issue。`)),
-    h("button", { class: analysis?.status === "running" ? "secondary" : "primary", disabled: analysis?.status === "running", onclick: run }, analysis?.status === "running" ? "正在分析…" : analysis ? "重新分析" : "分析整个项目"));
+    h("div", { class: "blueprint-actions" },
+      analysis?.status === "done" ? h("button", { class: "primary", disabled: !!analysis.appliedAt, onclick: apply }, analysis.appliedAt ? `已应用 ${analysis.goals.length} 个目标` : `应用为 ${analysis.goals.length} 个目标`) : null,
+      h("button", { class: analysis?.status === "running" ? "secondary" : "", disabled: analysis?.status === "running", onclick: run }, analysis?.status === "running" ? "正在分析…" : analysis ? "重新分析" : "分析整个项目")));
   if (!analysis) return h("section", { class: "center-block blueprint-shell" }, head);
   if (analysis.status === "running") return h("section", { class: "center-block blueprint-shell" }, head,
     h("div", { class: "blueprint-state", role: "status" }, h("span", { class: "spin" }), `正在让规划智能体阅读项目并梳理 ${all.length} 张工作项…`, h("small", {}, `开始于 ${ago(analysis.startedAt)}`)));
@@ -179,6 +189,7 @@ async function renderGoalDetail(page) {
       h("h2", {}, proj ? h("span", { class: "ikey", style: "margin-right:8px" }, proj.key) : null, d.title),
       h("div", { class: "goal-sum tone-" + tone }, head),
       d.source === "parent" ? h("div", { class: "muted", style: "font-size:13px" }, "按父单归出来的：", h("a", { class: "link", onclick: () => { location.hash = "#issue=" + d.parentKey; } }, `打开父单 ${d.parentKey}`), "。不能整体暂停或取消，需要时对父单或子单单独操作") : null,
+      d.source === "analysis" ? h("div", { class: "muted", style: "font-size:13px" }, `由项目蓝图应用${d.position ? ` · 顺序 ${d.position}` : ""}${d.dependsOn?.length ? ` · 前置：${d.dependsOn.map(id => S.goals.find(g => g.id === id)?.title ?? id).join("、")}` : ""}`) : null,
       d.source === "parent" ? null : h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
         d.state === "active" && d.status !== "done" ? h("button", { onclick: () => setState("paused", "已暂停：进行中的单会做完，不再开始新单") }, "暂停") : null,
         d.state === "paused" ? h("button", { class: "primary", onclick: () => setState("active", "已继续") }, "继续") : null,

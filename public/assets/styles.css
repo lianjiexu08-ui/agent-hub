@@ -1161,6 +1161,7 @@ details.handoffs[open] > summary::before { content: "▾ "; }
 .blueprint-head p { margin: 0; color: var(--muted); max-width: 70ch; }
 .blueprint-head .eyebrow { color: var(--accent); font: 10px/1.4 var(--mono); letter-spacing: .15em; }
 .blueprint-head button { flex: none; min-height: 40px; }
+.blueprint-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .blueprint-stats { display: flex; align-items: baseline; gap: 22px; padding: 14px 22px 0; font-variant-numeric: tabular-nums; }
 .blueprint-stats span { color: var(--muted); }
 .blueprint-stats b { color: var(--text); font-size: 18px; margin-right: 3px; }
@@ -1192,6 +1193,7 @@ details.handoffs[open] > summary::before { content: "▾ "; }
 @media (max-width: 640px) {
   .blueprint-head { padding: 16px; flex-direction: column; }
   .blueprint-head button { width: 100%; }
+  .blueprint-actions { width: 100%; flex-direction: column; }
   .blueprint-stats { padding-inline: 16px; gap: 12px; flex-wrap: wrap; }
   .blueprint-stats small { margin-left: 0; flex-basis: 100%; }
   .blueprint-goals { padding: 12px; }

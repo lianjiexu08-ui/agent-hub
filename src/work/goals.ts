@@ -2,12 +2,12 @@
  * 目标与拆单：一次拆分计划建出来的一组工作项；读代码拆单、校验、重拆
  * 从 core.ts 原样搬出（只搬不改），作为 Work 继承链上的一层。
  */
-import { goalFiles, summarize, type Goal, type GoalIssue } from "../goals.ts";
+import { goalFiles, issueDone, summarize, type Goal, type GoalIssue } from "../goals.ts";
 import { breakdownPrompt, parsePlan, planDescription, planLayers, retryPrompt, validatePlan, type PlanItem } from "../breakdown.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { parseProjectAnalysis, type ProjectAnalysis } from '../project-analysis.ts';
+import { analysisGoalLayers, parseProjectAnalysis, type ProjectAnalysis } from '../project-analysis.ts';
 import { presentHumanBlock } from './attention.ts';
 import { WorkFlowScan } from './flow-scan.ts';
 
@@ -94,7 +94,16 @@ export abstract class WorkGoals extends WorkFlowScan {
   }
   protected goalPaused(i: Issue): boolean {
     if (!i.goalId) return false;
-    return this.store.docGet<Goal>("goals", i.goalId)?.state === "paused";
+    const goal = this.store.docGet<Goal>('goals', i.goalId);
+    if (goal?.state === 'paused') return true;
+    // 蓝图目标间的依赖只负责调度；Issue 原有 dependsOn 不因应用蓝图而改写。
+    for (const id of goal?.dependsOn ?? []) {
+      const dep = this.store.docGet<Goal>('goals', id);
+      if (!dep || dep.state === 'canceled') return true;
+      const its = dep.issueIds.map(issueId => this.getIssue(issueId)).filter((x): x is Issue => !!x);
+      if (!its.length || its.some(x => !issueDone(x))) return true;
+    }
+    return false;
   }
   // ---------- 全项目分析：独立的只读蓝图，不直接改 Issue 或正式 Goal ----------
   projectAnalysis(projectId: string): ProjectAnalysis | null { return this.store.docGet<ProjectAnalysis>('project_analyses', projectId) ?? null; }
@@ -109,6 +118,52 @@ export abstract class WorkGoals extends WorkFlowScan {
     this.emit('issue');
     void this.runProjectAnalysis(p, running);
     return running;
+  }
+  /** 将已完成的蓝图应用为正式 Goal；只挂接现有 Issue，不创建副本、不改状态、不启动运行。 */
+  async applyProjectAnalysis(projectId: string, analysisId: string): Promise<{ analysisId: string; projectId: string; goalIds: string[]; appliedAt: string }> {
+    let receipt: { analysisId: string; projectId: string; goalIds: string[]; appliedAt: string };
+    this.store.db.exec('BEGIN IMMEDIATE');
+    try {
+      const previous = this.store.docGet<typeof receipt>('analysis_receipts', analysisId);
+      if (previous) { this.store.db.exec('COMMIT'); return previous; }
+      const analysis = this.projectAnalysis(projectId);
+      if (!analysis || analysis.id !== analysisId) throw new WorkError('分析快照不存在或已被新的分析替换，请刷新');
+      if (analysis.status !== 'done') throw new WorkError('只有成功完成的分析才能应用');
+      if (!analysis.goals.length) throw new WorkError('这份分析没有可应用的目标');
+      if (!this.proj(projectId)) throw new WorkError('项目不存在');
+      const goalIds: string[] = [], ids = new Map<string, string>();
+      const issues = this.issues().filter(i => i.projectId === projectId);
+      for (const ag of analysis.goals) {
+        const id = `g_${randomUUID().slice(0, 8)}`;
+        ids.set(ag.id, id); goalIds.push(id);
+      }
+      for (const ag of analysis.goals) {
+        const id = ids.get(ag.id)!;
+        const goal: Goal = {
+          id, projectId, title: ag.title, text: [ag.reason, analysis.summary].filter(Boolean).join('\n\n'),
+          layers: analysisGoalLayers(ag, issues), issueIds: [...ag.issueIds], createdAt: now(), createdBy: ME,
+          state: 'active', planCost: 0, source: 'analysis', analysisId, position: ag.order,
+          dependsOn: ag.dependsOn.map(dep => {
+            const target = ids.get(dep); if (!target) throw new WorkError(`目标依赖不存在：${dep}`); return target;
+          }),
+        };
+        this.store.docPut('goals', id, goal);
+        for (const issueId of ag.issueIds) {
+          const i = this.getIssue(issueId);
+          if (!i || i.projectId !== projectId) throw new WorkError('分析中的 Issue 已不存在或不属于当前项目');
+          if (i.goalId && i.goalId !== id) throw new WorkError(`${this.key(i)} 已属于其他目标，请先人工调整归组`);
+          i.goalId = id;
+          this.save(i);
+        }
+      }
+      const appliedAt = now();
+      receipt = { analysisId, projectId, goalIds, appliedAt };
+      this.store.docPut('analysis_receipts', analysisId, receipt);
+      this.store.docPut('project_analyses', projectId, { ...analysis, appliedAt });
+      this.store.db.exec('COMMIT');
+    } catch (e) { this.store.db.exec('ROLLBACK'); this.invalidate(); throw e; }
+    this.emit('plan'); this.emit('issue');
+    return receipt;
   }
   private async runProjectAnalysis(p: Project, running: ProjectAnalysis) {
     const projectId = p.id;

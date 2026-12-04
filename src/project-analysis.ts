@@ -28,12 +28,30 @@ export interface ProjectAnalysis {
   warnings: string[];
   startedAt: string;
   doneAt?: string;
+  appliedAt?: string;
   error?: string;
   agent?: string;
   taskId?: string;
 }
 
 export type ProjectAnalysisPlan = Pick<ProjectAnalysis, "summary" | "goals" | "unassigned" | "duplicates" | "warnings">;
+
+/** Goal 内按已经存在的 Issue 依赖分批；父级包含关系本身不代表执行依赖。 */
+export function analysisGoalLayers(goal: Pick<AnalysisGoal, "issueIds">, issues: Pick<AnalysisIssue, "id" | "dependsOn">[]): number[][] {
+  const selected = new Set(goal.issueIds);
+  const byId = new Map(issues.filter(i => selected.has(i.id)).map(i => [i.id, i]));
+  const memo = new Map<number, number>();
+  const depth = (id: number, path = new Set<number>()): number => {
+    const cached = memo.get(id); if (cached !== undefined) return cached;
+    if (path.has(id)) return 0; // 旧数据的循环不能卡死应用；保留原依赖，后续人工修正。
+    path.add(id);
+    const value = Math.max(0, ...(byId.get(id)?.dependsOn ?? []).filter(dep => selected.has(dep)).map(dep => depth(dep, new Set(path)) + 1));
+    memo.set(id, value); return value;
+  };
+  const layers: number[][] = [];
+  for (const id of goal.issueIds) (layers[depth(id)] ??= []).push(id);
+  return layers.filter(Boolean);
+}
 
 const jsonText = (raw: string) => {
   const fenced = [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)].at(-1)?.[1];

@@ -19,8 +19,12 @@ export interface Goal {
   state: "active" | "paused" | "canceled";
   /** 拆单的花费（拆单智能体那一次运行），计入目标总花费 */
   planCost: number;
-  /** 来源：拆分计划建的（默认），或按父单归出来的（Linear / 手建的父单和它的子单，不存库、不能暂停取消） */
-  source?: "plan" | "parent";
+  /** 来源：拆分计划、按父单归组，或全项目分析蓝图的应用结果 */
+  source?: "plan" | "parent" | "analysis";
+  /** 蓝图目标间的前置 Goal；Issue 自己的依赖仍保持不变 */
+  dependsOn?: string[];
+  analysisId?: string;
+  position?: number;
   /** 按父单归的：父单编号 */
   parentKey?: string;
 }
@@ -39,12 +43,15 @@ export interface GoalIssue {
 }
 
 /** 这张单在 Hub 这边算不算做完了：已完成、已合并，或负责人已验收 */
-export const issueDone = (i: GoalIssue) => i.status === "done" || i.status === "canceled" || i.pr?.state === "merged" || !!i.leadAccepted;
+export const issueDone = (i: Pick<GoalIssue, "status" | "pr" | "leadAccepted">) => i.status === "done" || i.status === "canceled" || i.pr?.state === "merged" || !!i.leadAccepted;
 const firstPass = (i: GoalIssue) => i.cycle <= 1 && !i.phases.some((p) => p.result === "fail") && !i.seniorReviews && !i.ciFixes;
 
 export interface GoalSummary {
   id: string; projectId: string; title: string; state: Goal["state"]; createdAt: string;
-  source: "plan" | "parent"; parentKey?: string;
+  source: "plan" | "parent" | "analysis"; parentKey?: string;
+  dependsOn: string[];
+  analysisId?: string;
+  position?: number;
   /** 进行中 / 已完成 / 已暂停 / 已取消 */
   status: "active" | "done" | "paused" | "canceled";
   total: number; done: number; running: number;
@@ -79,6 +86,7 @@ export function summarize(g: Goal, issues: GoalIssue[]): GoalSummary {
   const checks = its.reduce((a, i) => ({ pass: a.pass + (i.checkResults ?? []).filter((r) => r?.status === "pass").length, total: a.total + (i.checks?.length ?? 0) }), { pass: 0, total: 0 });
   return {
     id: g.id, projectId: g.projectId, title: g.title, state: g.state, createdAt: g.createdAt, source: g.source ?? "plan", ...(g.parentKey ? { parentKey: g.parentKey } : {}),
+    dependsOn: g.dependsOn ?? [], ...(g.analysisId ? { analysisId: g.analysisId } : {}), ...(g.position !== undefined ? { position: g.position } : {}),
     status: g.state === "canceled" ? "canceled" : allDone ? "done" : g.state === "paused" ? "paused" : "active",
     total: live.length, done: done.length,
     running: live.filter((i) => i.status === "in_progress").length,

@@ -157,6 +157,7 @@ export function buildApi(s: Services) {
     "work.goal": (id) => work.goal(String(id)),
     "work.projectAnalysis": (projectId) => work.projectAnalysis(String(projectId)),
     "work.analyzeProject": (projectId) => work.analyzeProject(String(projectId)),
+    "work.applyProjectAnalysis": (projectId, analysisId) => work.applyProjectAnalysis(String(projectId), String(analysisId)),
     "work.setGoalState": (id, state) => work.setGoalState(String(id), state),
     "work.comment": (ref, body) => work.comment(ref, body),
     "work.run": (ref) => work.run(ref),
