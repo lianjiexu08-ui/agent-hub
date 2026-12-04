@@ -1175,11 +1175,19 @@ export abstract class WorkCore {
     }
     i.checkResults = res;
   }
+  /** 这个完成事件仍属于工作项的最新主运行；旧运行晚到或已有新运行时不得再推进生命周期。 */
+  private currentRunFinished(task: Task): boolean {
+    // 多个任务常在同一毫秒创建，只按 created_at 排序无法区分新旧；lastIssueRun 使用 rowid 决胜。
+    return this.store.lastIssueRun(task.issueId!)?.id === task.id;
+  }
   protected async onRunFinished(task: Task) {
     const i = this.getIssue(task.issueId!);
-    if (!i) return;
+    if (!i || !this.currentRunFinished(task)) return;
     this.nudges.delete(task.id);
     if (this.replacing.has(task.id) || i.humanBlock) { this.emit("issue"); return; }
+    // Runtime 自身会避免重复 finish，但进程接管、手工恢复和未来其他事件入口不能依赖这一点。
+    // 回执存在 SQLite 中：即便另一个 Work 实例或重启后的进程收到同一事件，也不会重复交付。
+    if (!this.store.claimEvent("work.run-finished", task.id)) return;
     if (i.staged && task.agent==='planner') {
       const f=i.staged;
       if (f.planTask!==task.id || f.lane!=='plan' || i.status!=='in_progress' || i.linear?.hidden) return;
@@ -1219,13 +1227,18 @@ export abstract class WorkCore {
         await this.linear.comment(i.linear.id, `**${task.agent} 交付：**\n\n${task.result ?? ""}`).catch(() => {});
         this.addComment(i.id, "system", "system", `↗ 交付内容已评论到 Linear ${i.linear.identifier}`);
       }
-      if (i.status === "in_progress") i.status = "in_review";
-      this.save(i);
-      await this.syncStatusRemote(i);
-      await this.afterDeliver(i);
+      // 远端评论可能很慢。等待期间若已有人工返工、哨兵改派或新运行接管，旧快照不能覆盖它。
+      const latest = this.getIssue(i.id);
+      if (!latest || !this.currentRunFinished(task)) { this.emit("issue"); return; }
+      if (latest.status === "in_progress") latest.status = "in_review";
+      this.save(latest);
+      await this.syncStatusRemote(latest);
+      const beforeDeliver = this.getIssue(i.id);
+      if (!beforeDeliver || !this.currentRunFinished(task)) { this.emit("issue"); return; }
+      await this.afterDeliver(beforeDeliver);
       // 非本地交付：交付审核完就可以提测；本地交付要等合并后的页面验收通过（见 postMergeQa）
-      const dvp = this.proj(i.projectId);
-      if (dvp && deliveryOf(dvp).mode !== "local" && this.getIssue(i.id)?.status === "in_review") void this.linearHandoff(i.id, "deliver");
+      const dvp = this.proj(latest.projectId);
+      if (dvp && deliveryOf(dvp).mode !== "local" && this.getIssue(latest.id)?.status === "in_review") void this.linearHandoff(latest.id, "deliver");
     } else if (task.status === "failed" && i.session && /No conversation found|already in use|session.{0,20}not found/i.test(task.error ?? "") && i.assignee) {
       // 会话恢复本身失败（会话丢了 / ID 被占用）：换一个新会话，从当前阶段开头接着做
       i.session = null;

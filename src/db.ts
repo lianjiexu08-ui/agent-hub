@@ -106,6 +106,10 @@ export class Store {
     `);
     this.db.exec("PRAGMA foreign_keys = ON");
     this.db.exec(`CREATE TABLE IF NOT EXISTS docs (col TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (col, id))`);
+    // 高风险异步事件的持久化回执：同一 Hub 数据库内，同一事件只能被消费一次（包括重启后）。
+    this.db.exec(`CREATE TABLE IF NOT EXISTS event_receipts (
+      kind TEXT NOT NULL, id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (kind, id)
+    )`);
     const tcols = this.db.prepare(`PRAGMA table_info(tasks)`).all() as { name: string }[];
     if (!tcols.some((c) => c.name === "cost")) this.db.exec(`ALTER TABLE tasks ADD COLUMN cost REAL NOT NULL DEFAULT 0`);
     // 旧库迁移：tasks 增加 issue_id
@@ -133,6 +137,12 @@ export class Store {
         at TEXT NOT NULL, due TEXT, rescue TEXT, handled INTEGER NOT NULL DEFAULT 0, ended_at TEXT, outcome TEXT);
       CREATE INDEX IF NOT EXISTS idx_handoffs_issue ON handoffs(issue_id, seq);
       CREATE INDEX IF NOT EXISTS idx_handoffs_open ON handoffs(ended_at);`);
+  }
+
+  /** 认领一次事件；已有人消费过时返回 false。插入本身由 SQLite 主键保证原子性。 */
+  claimEvent(kind: string, id: string): boolean {
+    return this.prep("INSERT OR IGNORE INTO event_receipts(kind, id, created_at) VALUES (?, ?, ?)")
+      .run(kind, id, now()).changes > 0;
   }
 
   // ---------- agents ----------
