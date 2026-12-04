@@ -194,7 +194,7 @@ async function renderBoard() {
     h("div", { style: "font-size:15px;font-weight:600;margin-bottom:6px" }, "还没有项目"),
     h("div", { class: "muted", style: "font-size:13px;margin-bottom:14px" }, "项目是工作空间：工作项、看板、负责人和仓库绑定都在项目下面。先创建一个，再往里放任务。"),
     h("button", { class: "primary", onclick: () => openNewProject() }, "创建第一个项目")));
-  const [all,{backlogGroup,backlogLabels}] = await Promise.all([issuesApi.list(cur.id),backlogGrouping]);
+  const [all,{backlogGroup,backlogLabels,displayBoardStatus}] = await Promise.all([issuesApi.list(cur.id),backlogGrouping]);
   const scan = issuesApi.backlogScan(cur.id);
   // 分母是跨项目的并行工作项上限，分子也按全局工作项去重，不受看板筛选影响。
   const cap = settings.get().concurrency.issues;
@@ -210,10 +210,10 @@ async function renderBoard() {
   // 阶段决定卡片位置；待派、排队、运行是阶段内的状态。投影不写回工单。
   const cols = IS.statuses.filter((s) => ui.showCanceled || s.id !== "canceled");
   const isBlocked = (i) => !!i.humanBlock && !["done", "canceled"].includes(i.status);
-  cols.push({ id: "human-block", label: "阻塞" });
+  cols.push({ id: "clarify", label: "待澄清" }, { id: "human-block", label: "待处置" });
   const lanes = new Map(visible.map(i=>[i.id,boardWorkLane(i,runningIds)]));
-  const displayCol = i => isBlocked(i) ? 'human-block' : lanes.get(i.id) ? 'in_progress' : i.status;
-  const virtual = s => s.id === 'human-block';
+  const displayCol = i => displayBoardStatus(i,lanes.get(i.id));
+  const virtual = s => s.id === 'human-block' || s.id === 'clarify';
   const inCol = (i, s) => displayCol(i) === s.id;
   const laneRuns = indexBoardRuns(S.boardRuns, cur.id, visible, displayCol, S.qa?.runs ?? [], !!(q || ui.assignee));
   fill($("#board"), ...cols.map((s) => {
@@ -232,7 +232,7 @@ async function renderBoard() {
       s.id==='todo' && !todo ? h('small',{class:'stage-who'},'未收到扫描分类，显示全部待办') : null,
       columnSlotStrip(cur.id, s.id, s.label, laneRuns.get(s.id) ?? [], Array.isArray(S.boardRuns)),
       columnProgressStrip(S, cur, s.id, s.label, items, laneRuns.get(s.id) ?? [], backlog ? i=>backlogLabels[backlog.get(i.id)] : null),
-      backlog ? backlogLanes(cur,items,backlog,backlogLabels,S.boardProgress,!!(q||ui.assignee)) : todo ? todoLanes(cur,items,S.boardProgress,!!(q||ui.assignee)) : grouped ? stagedLanes(items,laneRuns.get(s.id)??[],lanes) : h("div", { class: "bcol-body" }, items.length ? items.map(i => issueCard(i)) : h("div", { class: "bcol-empty" }, q || ui.assignee ? "没有匹配的工作项" : s.id === "human-block" ? "没有需要人工介入的工作项" : s.id === "in_review" ? "交付完、等你验收或等提测的会出现在这里" : "拖拽卡片到这里")));
+      backlog ? backlogLanes(cur,items,backlog,backlogLabels,S.boardProgress,!!(q||ui.assignee)) : todo ? todoLanes(cur,items,S.boardProgress,!!(q||ui.assignee)) : grouped ? stagedLanes(items,laneRuns.get(s.id)??[],lanes) : h("div", { class: "bcol-body" }, items.length ? items.map(i => issueCard(i)) : h("div", { class: "bcol-empty" }, q || ui.assignee ? "没有匹配的工作项" : s.id === "human-block" ? "没有需要人工介入的工作项" : s.id === "clarify" ? "没有等待需求或业务口径确认的工作项" : s.id === "in_review" ? "交付完、等你验收或等提测的会出现在这里" : "拖拽卡片到这里")));
     col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("over"); });
     col.addEventListener("dragleave", (e) => { if (!col.contains(e.relatedTarget)) col.classList.remove("over"); });
     col.addEventListener("drop", (e) => {
@@ -433,8 +433,10 @@ async function renderDrawer(force = false) {
   // 情境操作条：根据状态给出下一步最可能的动作
   let bar;
   if (d.humanBlock && !["done", "canceled"].includes(d.status)) {
-    bar = h("div", { class: "actionbar review" }, h("b", {}, "阻塞 · 需人工介入"), h("span", { class: "hint" }, d.humanBlock.reason),
-      h("button", { class: "primary", disabled: !!d.activeRuns, onclick: async () => { const note = prompt("记录已完成的处理或授权，解除后交回智能体："); if (!note?.trim()) return; try { await act("work.unblock", d.key, note.trim()); toast("已解除阻塞", "ok"); } catch (e) { fail(e); } } }, d.activeRuns ? "等待当前运行退出" : "已处理，解除阻塞"));
+    const blockKind = d.humanBlock.kind;
+    const blockLabel = { clarify: "待澄清 · 需要确认需求或业务口径", authorize: "待授权 · 需要权限或人工批准", platform: "平台故障 · 查看运行诊断", action: "待处置 · 选择下一步", ops: "待人工运维" }[blockKind] ?? "阻塞 · 需人工介入";
+    bar = h("div", { class: "actionbar review" }, h("b", {}, blockLabel), h("span", { class: "hint" }, d.humanBlock.reason),
+      h("button", { class: "primary", disabled: !!d.activeRuns, onclick: async () => { const note = prompt("记录已完成的处理、澄清或授权，解除后交回智能体："); if (!note?.trim()) return; try { await act("work.unblock", d.key, note.trim()); toast("已解除阻塞", "ok"); } catch (e) { fail(e); } } }, d.activeRuns ? "等待当前运行退出" : blockKind === "clarify" ? "已澄清，继续" : "已处理，解除阻塞"));
   } else if (d.activeRuns) {
     bar = h("div", { class: "actionbar live-bar" }, h("span", { class: "live" }, "运行中"),
       d.now ? h("span", { class: "hint now-line" }, h("span", { class: "spin" }), h("b", {}, d.now.who), d.now.step ? h("span", { class: "muted" }, ` · ${d.now.step}`) : null,

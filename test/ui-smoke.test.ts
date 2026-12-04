@@ -52,7 +52,7 @@ test("页面冒烟：每个页面都能打开，没有脚本报错", { skip: !ch
         shown = await page.$eval(`#view-${v}`, (el) => el.classList.contains("active") && (el as HTMLElement).innerText.trim().length > 0).catch(() => false);
       }
       assert.ok(shown, `页面 ${v} 没有渲染出内容\n${errors.join("\n")}`);
-      if (v === "issues") await page.locator('#board > .bcol:last-child[data-status="human-block"]').getByText("阻塞", { exact: true }).waitFor().catch(e=>{throw new Error(`${e.message}\n${errors.join('\n')}`);});
+      if (v === "issues") await page.locator('#board > .bcol:last-child[data-status="human-block"]').getByText("待处置", { exact: true }).waitFor().catch(e=>{throw new Error(`${e.message}\n${errors.join('\n')}`);});
       assert.equal(await page.locator(".sidebar nav .active").getAttribute("data-view"), parent);
       if (["insights", "settings"].includes(parent)) assert.equal(await page.locator('#sectionNav [aria-current="page"]').getAttribute("data-section"), v);
       else assert.ok(await page.locator("#sectionNav").isHidden());

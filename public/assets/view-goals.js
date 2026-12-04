@@ -31,12 +31,12 @@ function inboxItems() {
   for (const w of S.waiting ?? []) {
     const i = issues.get(w.key);
     if (!i || (i.wait && !deliveryState(i).human) || ["done", "canceled"].includes(i.status)) continue;
-    out.set(w.key, { key: w.key, title: w.title, text: i.wait ? deliveryState(i).text : w.reason, since: w.since, kind: i.wait?.code ?? w.code });
+    out.set(w.key, { key: w.key, title: w.title, text: i.humanBlock?.summary ?? (i.wait ? deliveryState(i).text : w.reason), since: w.since, kind: i.wait?.code ?? w.code, category: i.humanBlock?.kind });
   }
-  for (const a of S.attention ?? []) if (!out.has(a.issue.key) && deliveryState(a.issue).human) out.set(a.issue.key, { key: a.issue.key, title: a.issue.title, text: deliveryState(a.issue).text, since: null, kind: a.issue.wait?.code ?? a.kind });
+  for (const a of S.attention ?? []) if (!out.has(a.issue.key) && deliveryState(a.issue).human) out.set(a.issue.key, { key: a.issue.key, title: a.issue.title, text: a.text ?? deliveryState(a.issue).text, since: null, kind: a.kind, category: a.category ?? a.issue.humanBlock?.kind });
   return [...out.values()].sort((a, b) => String(a.since ?? "9").localeCompare(String(b.since ?? "9")));
 }
-const inboxAction = (x) => x.kind === "human-block" ? "介入处理" : x.kind === "merge" ? "去合并" : ["review", "accept"].includes(x.kind) ? "去验收" : "去处理";
+const inboxAction = (x) => x.category === "clarify" ? "去澄清" : x.category === "authorize" ? "去授权" : x.category === "platform" ? "看诊断" : x.kind === "human-block" ? "介入处理" : x.kind === "merge" ? "去合并" : ["review", "accept"].includes(x.kind) ? "去验收" : "去处理";
 
 function openGoal(id) {
   gv.id = id;

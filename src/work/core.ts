@@ -18,7 +18,7 @@ import { pickDevRole } from "../roles.ts";
 import { type Goal } from "../goals.ts";
 import { type CheckResult, type PlanCriterion, type PlanScope } from "../breakdown.ts";
 import { type Wait } from "../handoff.ts";
-import { opsOnlyReason } from './scan-policy.ts';
+import { presentHumanBlock } from './attention.ts';
 import type { HandoffRow } from "../db.ts";
 import type { Notifier } from "../notify.ts";
 import { type Settings } from "../settings.ts";
@@ -525,6 +525,8 @@ export abstract class WorkCore {
       .map((d) => ({ key: this.key(d), title: d.title, status: d.status, met: this.depMet(d) }));
     return {
       ...i, key: this.key(i), hubKey: this.hubKey(i), projectName: p?.name ?? "", projectKey: p?.key ?? "",
+      // 人工事项的分类与短摘要是展示投影；旧数据不改库，真实 status 也不受它影响。
+      humanBlock: i.humanBlock ? { ...i.humanBlock, ...presentHumanBlock(i) } : i.humanBlock,
       // 界面和目标统计还按这几个数读（一次通过率、冲突次数）
       ciFixes: reworkTotal(i, "ci"), mergeFixes: reworkTotal(i, "conflict"), seniorReviews: reworkTotal(i, "senior"),
       deps, waitingDeps: deps.some((d) => !d.met),
@@ -812,7 +814,7 @@ export abstract class WorkCore {
 
   /** 需要人处理的事项：卡住交给人的与最终验收（负责人关闭时，失败也需要人处理） */
   attention(projectId?: string) {
-    const out: { kind: string; issue: ReturnType<WorkCore["view"]>; text: string }[] = [];
+    const out: { kind: string; issue: ReturnType<WorkCore["view"]>; text: string; category?: string }[] = [];
     for (const i of this.issues().filter((x) => !projectId || x.projectId === projectId)) {
       const v = this.view(i);
       const leadOff = this.proj(i.projectId)?.lead.mode === "off";
@@ -820,8 +822,10 @@ export abstract class WorkCore {
       // 放在「等提测」判断之前——已合并到本地的单卡住了，不能当成在等测试同学
       if (i.humanBlock && i.status !== "done" && i.status !== "canceled") {
         // 纯人工运维动作（轮换密钥、浏览器授权、上线后再验）智能体做不了：只单独标记，不改状态、不派单
-        const ops = opsOnlyReason(i.title, i.description);
-        out.push(ops ? { kind: "ops-only", issue: v, text: `待人工运维：${ops}` } : { kind: "human-block", issue: v, text: `阻塞：${i.humanBlock.reason}` });
+        const block = presentHumanBlock(i)!;
+        out.push(block.kind === "ops"
+          ? { kind: "ops-only", category: block.kind, issue: v, text: block.summary }
+          : { kind: "human-block", category: block.kind, issue: v, text: block.summary });
       }
       else if (i.stuck && v.wait?.code === "stuck" && v.wait.to === "human") out.push({ kind: "stuck", issue: v, text: `卡住了：${i.stuck.reason}` });
       else if (this.waitingCi.has(i.id)) continue; // Hub 在等 CI，结果出来后自动审核、合并或拦下，不需要人操作
@@ -1199,7 +1203,7 @@ export abstract class WorkCore {
       if (rec) {rec.endedAt=now();rec.result=plan?.decision==='ready'?'pass':plan?.decision==='clarify'?'blocked':'cancelled';rec.note=f.reason ?? planSummary(plan as NonNullable<typeof f.plan>);}
       i.phase=null;i.status='todo';
       if (plan?.decision==='ready') {f.plan=plan;f.lane='execute';f.planTries=0;i.resumeFrom='do';i.difficulty={level:plan.difficulty,reason:plan.reason,at:now()};}
-      if (plan?.decision==='clarify') i.humanBlock={at:now(),reason:plan.question};
+      if (plan?.decision==='clarify') i.humanBlock={at:now(),reason:plan.question,kind:'clarify'};
       // 规划不合格（没有可执行结论 / 复杂单缺设计交接）就不下放。连续 3 次停下来要人补需求或设计，
       // 否则它会一直重规划：这里几乎都是需求没理解对，继续自动重试只会白烧模型。
       if (!plan && f.lane==='plan') {
@@ -1209,7 +1213,7 @@ export abstract class WorkCore {
           if (this.canBoost(i) && this.boost(i, `规划连续 ${f.planTries} 次没有可执行结论，升级模型重新规划`)) {
             f.planTries=0;
             this.addComment(i.id,'system','system',`🧭 规划连续 ${f.planTries+3} 次没有可执行结论，已升级模型重新规划一轮`);
-          } else i.humanBlock={at:now(),reason:`规划连续 ${f.planTries} 次没有可执行的结论（复杂单缺设计交接或方案无法核验），已停下：请补充需求与设计后再重试`};
+          } else i.humanBlock={at:now(),reason:`规划连续 ${f.planTries} 次没有可执行的结论（复杂单缺设计交接或方案无法核验），已停下：请补充需求与设计后再重试`,kind:'clarify',summary:'规划连续未产出可执行方案，请补充需求或设计'};
         }
       }
       this.save(i);this.addComment(i.id,'planner','agent',f.reason ?? planSummary(f.plan!),task.id);this.emit('issue');
