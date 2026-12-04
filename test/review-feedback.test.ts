@@ -19,9 +19,10 @@ async function fixture() {
     pr: { number: 0, branch: "agent/rf-1", state: "open", local: "local", checks: "passing", tests: "1/1", files: 1, additions: 5, deletions: 1 },
   });
   f.work["save"](i);
+  const startRun = f.work.startRun.bind(f.work);
   f.work.startRun = async () => null;
   f.work["syncStatusRemote"] = async () => [];
-  return { ...f, i };
+  return { ...f, i, startRun };
 }
 
 test("评审退回完整保存并送达开发，不再伪装成网络中断", async () => {
@@ -55,7 +56,7 @@ test("退回后只有合并主干产生的新 SHA，不重复调用评审", asyn
   i.reworkLog = [{ kind: "senior", at: "old" }, { kind: "senior", at: "old" }];
   i.localReview = { rejectedKey: `${OLD_SHA}:${planKey(i)}` };
   Object.assign(i, { reviewFeedback: {
-    sha: OLD_SHA, requirementKey: planKey(i), reviewer: "code-reviewer", body: "必须修改指定文件", at: "old",
+    sha: OLD_SHA, requirementKey: planKey(i), reviewer: "code-reviewer", body: "必须修改指定文件", at: "old", freshSession: true,
   } });
   f.work["save"](i);
   let reviews = 0;
@@ -91,4 +92,40 @@ test("退回后存在非合并提交时允许复核，通过后清除旧反馈",
   assert.equal(verdict, "pass");
   assert.equal(reviews, 1);
   assert.equal(f.work.find(i.id).reviewFeedback, undefined);
+});
+
+test("首次确认无进展时启动全新会话，携带完整需求与评审交接", async () => {
+  // Arrange
+  const f = await fixture();
+  f.work.startRun = f.startRun;
+  f.settings.patch({ escalation: { ...f.settings.get().escalation, on: false } });
+  f.workspace.head = async () => OLD_SHA;
+  const i = f.work.find(f.i.id);
+  i.reworkLog = [{ kind: "senior", at: "old" }, { kind: "senior", at: "old" }];
+  i.localReview = { rejectedKey: `${OLD_SHA}:${planKey(i)}` };
+  i.reviewFeedback = { sha: OLD_SHA, requirementKey: planKey(i), reviewer: "code-reviewer", body: "FULL_REVIEW：必须修复零成本归属", at: "old" };
+  i.session = { id: "old-session", agent: "developer", cycle: 1, started: true, rt: "pi old" };
+  f.work["save"](i);
+  let submitted = "";
+  f.runtime.submit = ((_agent: string, input: string) => {
+    submitted = input;
+    return { id: "fresh-run", status: "pending" };
+  }) as never;
+  let reviews = 0;
+  f.runtime.cli = { run: async () => { reviews++; return { result: "结论：通过", transcript: [] }; } };
+
+  // Act
+  const verdict = await f.work["seniorReview"](i, "单会话流程");
+
+  // Assert
+  assert.equal(verdict, "returned");
+  assert.equal(reviews, 0, "无进展版本不再送审");
+  assert.ok(submitted.includes("FULL_REVIEW：必须修复零成本归属"), submitted.slice(0, 2400));
+  assert.ok(submitted.includes("修复评审问题"));
+  assert.ok(submitted.includes("项目：评审反馈"));
+  const after = f.work.find(i.id);
+  assert.ok(after.session?.id);
+  assert.notEqual(after.session?.id, "old-session");
+  assert.equal(after.session?.started, false);
+  assert.equal(after.reviewFeedback?.freshSession, true);
 });

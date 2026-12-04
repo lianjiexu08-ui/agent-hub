@@ -77,6 +77,8 @@ export interface ReviewFeedback {
   reviewer: string;
   body: string;
   at: string;
+  /** 这份退回意见已经尝试过一次全新会话；再次无进展就停止自动重启。 */
+  freshSession?: boolean;
 }
 export interface Issue {
   localReview?:ReviewEvidence;

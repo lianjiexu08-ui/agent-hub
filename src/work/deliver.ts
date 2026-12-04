@@ -493,7 +493,22 @@ export abstract class WorkDeliver extends WorkChecks {
     const noProgress = !!pinned && (pinned.rejectedKey===`${sha}:${requirements}` || await this.reviewNoProgress(i, sha, requirements));
     if (reworkCount(i, "senior") >= 2 && (!pinned || noProgress)) {
       // 退回后同一提交没有新修复：再退回一次只是把同一份代码重新排一遍队（OPS-778 退回 5 次产出 0 行修复）。
-      // 先自动升级模型重做一轮；升级过仍无进展才设护栏，交负责人决定放行还是阻塞。
+      // 每份退回意见先允许一次全新会话：旧会话可能反复复述旧结论，单纯催促没有新信息。
+      if (noProgress && i.assignee && i.reviewFeedback && !i.reviewFeedback.freshSession) {
+        i.reviewFeedback.freshSession = true;
+        i.session = null;
+        i.altSessions = {};
+        delete pinned!.reviewTask; delete pinned!.reason; i.pr.guard = null; i.seniorSkipped = false;
+        i.status = "todo"; i.lifecycleDone = false; i.resumeFrom = "do";
+        this.addComment(i.id, "system", "system", "🔍 评审退回后没有实质修复。不再催促旧会话，改为全新开发会话，携带完整需求、当前代码和评审意见重做");
+        this.save(i);
+        const priorRun = this.store.lastIssueRun(i.id)?.id;
+        await this.syncStatusRemote(i).catch(() => []);
+        const next = this.getIssue(i.id);
+        if (next?.status === 'todo' && next.cycle === i.cycle && next.resumeFrom === 'do' && this.store.lastIssueRun(i.id)?.id === priorRun) void this.startRun(next, '独立评审无进展新会话');
+        return "returned";
+      }
+      // 全新会话仍无进展时可再按既有策略升级模型；仍无进展才设护栏，交负责人决定放行还是阻塞。
       if (noProgress && this.canBoost(i) && this.boost(i, `独立评审连续要求修改，退回后 ${sha?.slice(0,7) ?? "当前提交"} 没有新修复，升级模型重做`)) {
         this.addComment(i.id, "system", "system", `🔍 资深评审已经 ${reworkCount(i, "senior")} 次要求修改，退回后同一提交没有新修复。已升级模型重做一轮，不再重复派同一个模型`);
         delete pinned!.reviewTask; delete pinned!.reason; i.pr.guard = null; i.seniorSkipped = false;

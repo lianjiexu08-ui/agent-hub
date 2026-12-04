@@ -26,7 +26,9 @@ test('第二次返工后按提交和需求复核；同一版本不空转，负�
  i.reworkLog=[{kind:'senior',at:'old'},{kind:'senior',at:'old'}];i.mergeApproved={by:'project-lead',at:'old'};f.work['save'](i);
  f.work.startRun=async()=>null;f.runtime.cli={run:async()=>{calls++;return {result:verdict,transcript:[]};}};
  const review=()=>f.work['seniorReview'](f.work.find(i.id),'复核');assert.equal(await review(),'returned');assert.equal(calls,1);
- const returned=f.work.find(i.id);returned.status='in_review';returned.lifecycleDone=true;f.work['save'](returned);
+ const returned=f.work.find(i.id);returned.status='in_review';returned.lifecycleDone=true;
+ // 第二次同版本复核前，这份反馈已经按新流程尝试过全新会话；不能再次重启。
+ if(returned.reviewFeedback) returned.reviewFeedback.freshSession=true;f.work['save'](returned);
  assert.equal(await review(),'skip');assert.equal(calls,1);sha='fixed';verdict='已验证精度\n结论：通过';assert.equal(await review(),'pass');assert.equal(calls,2);
  assert.equal(await review(),'pass');assert.equal(calls,2);sha='changed-again';await assert.rejects(f.work['merge'](f.work.find(i.id),'test'),/独立 Review/);
 });
