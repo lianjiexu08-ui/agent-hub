@@ -7,6 +7,7 @@ import type { Task } from "../types.ts";
 import { WorkSentinel } from "./sentinel.ts";
 
 import { type Issue, PHASES, PHASE_LABEL, PRIORITY_LABEL, STATUS_LABEL } from "./core.ts";
+import { WorkError } from "./model.ts";
 export abstract class WorkTools extends WorkSentinel {
   // ======================= 智能体工具 =======================
   protected ctxIssue(task: Task): Issue | undefined {
@@ -25,7 +26,7 @@ export abstract class WorkTools extends WorkSentinel {
         try { return { content: (await fn(parsed.data, ctx.task, ctx.agent.name, ctx.signal)) + this.newNotes(ctx.task) }; }
         catch (err) { return { content: (err instanceof Error ? err.message : String(err)) + this.newNotes(ctx.task), isError: true }; }
       };
-    const isIssueRoot = (task: Task) => task.issueId != null && task.parentId === null && !!this.getIssue(task.issueId);
+    const isIssueRoot = (task: Task) => task.issueId != null && task.parentId === null && !!this.getIssue(task.issueId) && !(task.agent==='planner' && this.getIssue(task.issueId)?.staged);
 
     this.runtime.addTool({
       name: "report_phase",
@@ -92,6 +93,21 @@ export abstract class WorkTools extends WorkSentinel {
       const i = own != null ? this.getIssue(own) : undefined;
       if (!i) return "当前不在工作项里，按最保守的做法自行决定。";
       return `负责人答复（以这条为准）：\n${await this.askLead(i, question, agent, task.id)}`;
+    }));
+    this.runtime.addTool({
+      name: "set_test_command",
+      description:
+        "把当前项目的验证命令（合并前门禁）改成更严的版本。必须按顺序完整保留现有的每一步检查，只能追加（例如追加类型检查）。不能删减、替换或放宽现有门禁，否则会被拒绝。",
+      input_schema: { type: "object", properties: { command: { type: "string", description: "新的完整验证命令：要包含现有的每一步，再追加新的检查" } }, required: ["command"], additionalProperties: false },
+    }, wrap(z.object({ command: z.string().min(1) }), async ({ command }, task) => {
+      const own = ownOf(task);
+      const i = own != null ? this.getIssue(own) : undefined;
+      if (!i) throw new WorkError("当前不在工作项里，不能改项目门禁");
+      const p = this.proj(i.projectId);
+      if (!p) throw new WorkError("工作项所属项目不存在");
+      this.saveProject({ name: p.name, key: p.key, delivery: { testCmd: command } });
+      this.addComment(i.id, "system", "system", "🔧 验证命令改为（更严，只追加检查）：" + command);
+      return "已更新 " + p.key + " 的验证命令，下一次合并前生效：\n" + command;
     }));
     this.runtime.addTool({
       name: "comment_issue",

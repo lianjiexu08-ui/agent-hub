@@ -11,6 +11,8 @@ const RUNTIME_DEFS = [
     template: 'gemini -p "{prompt}" -o stream-json -m {model} --approval-mode yolo', modelHint: "填写 Gemini 支持的模型名，留空用默认" },
   { id: "pi", name: "pi", short: "pi", desc: "多模型编码助手，可切换不同提供商", auth: "使用 pi auth 登录对应提供商", verified: true,
     template: 'pi -p --mode json --model {model} --append-system-prompt "{system}" "{prompt}"', modelHint: "provider/id，如 anthropic/claude-opus-5-5" },
+  { id: "antigravity", name: "Antigravity CLI", short: "Antigravity", desc: "Google 的智能体命令行（agy），headless 跑单轮任务", auth: "在服务器上跑一次 agy 交互式登录；无头环境不会弹登录，未登录会直接报错", verified: false,
+    template: 'agy -p "{prompt}" --output-format stream-json --model {model} --dangerously-skip-permissions', modelHint: "填写 agy models 列出的模型名，留空用默认" },
 ];
 const rtDef = (id) => RUNTIME_DEFS.find((r) => r.id === (id ?? "builtin")) ?? RUNTIME_DEFS[0];
 const rtState = { data: null, loading: false, error: null };

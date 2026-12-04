@@ -12,6 +12,9 @@ const CONFIG_DIRS: Record<string, string> = {
   codex: ".codex",
   gemini: ".gemini",
   pi: ".pi",
+  // Antigravity CLI 把配置放在 ~/.gemini 下自己的子目录里（settings.json 在这儿，
+  // MCP 全局配置在 ~/.gemini/config/mcp_config.json），和 Gemini CLI 共用 ~/.gemini 但互不干扰
+  antigravity: ".gemini/antigravity-cli",
 };
 
 export interface RuntimeLogin {
@@ -37,12 +40,15 @@ const CLIS = [
   { id: "codex", name: "Codex CLI", bin: "codex" },
   { id: "gemini", name: "Gemini CLI", bin: "gemini" },
   { id: "pi", name: "pi", bin: "pi" },
+  { id: "antigravity", name: "Antigravity CLI", bin: "agy" },
 ] as const;
 
-function exec(file: string, args: string[], timeout = 8000): Promise<string | null> {
+function exec(file: string, args: string[], timeout = 8000, opts: { force?: boolean } = {}): Promise<string | null> {
   return new Promise((resolve) => {
     // codex debug models 在新版本里会连同模型说明一起输出（已接近 1MB），默认 maxBuffer 会直接截断
-    execFile(file, args, { timeout, env: process.env, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    // force：agy 不响应 SIGTERM（默认信号），超时后会继续跑到自己的 45 秒才退，只能 SIGKILL
+    const killSignal = opts.force ? ("SIGKILL" as const) : ("SIGTERM" as const);
+    execFile(file, args, { timeout, killSignal, env: process.env, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err && !stdout) return resolve(null);
       resolve(`${stdout || stderr}`.trim());
     });
@@ -50,6 +56,12 @@ function exec(file: string, args: string[], timeout = 8000): Promise<string | nu
 }
 
 let cache: { at: number; data: { host: string; platform: string; runtimes: RuntimeInfo[] } } | null = null;
+
+/**
+ * agy models 超时失败后的冷却：账号受限（地区不支持）或网络不通时它每次都要卡到超时才失败，
+ * 而首页状态接口每 60 秒刷新一次，每次都白等 8 秒。失败后 30 分钟内直接复用上次的结论。
+ */
+let agyFail: { at: number; login: RuntimeLogin } | null = null;
 
 /**
  * CLI 可能装在 nvm / fnm 这类只加在登录 shell 里的目录下（本机 claude 就在 nvm 的 bin 里）。
@@ -111,14 +123,33 @@ async function probeRuntimes() {
   );
   const homes = runtimeHomes();
   const claudePath = resolved.get("claude") ?? null;
-  const claudeAuth = claudePath ? parseClaudeAuth(await exec(claudePath, ["auth", "status"], 12_000)) : null;
+  const agyPath = resolved.get("agy") ?? null;
+  const [claudeAuth, agy] = await Promise.all([
+    claudePath ? exec(claudePath, ["auth", "status"], 12_000).then(parseClaudeAuth) : Promise.resolve(null),
+    // agy 没有 auth status 子命令，只能用 agy models 兼做登录检测（顺带把模型缓存下来，省得设置页再跑一次）。
+    // 它在账号受限 / 网络不通时要约 45 秒才失败，而这里是首页状态接口的路径：超时压到 8 秒，
+    // 宁可显示「没有在限定时间内返回」，也不让所有底座的检测陪着一起卡（设置页点检测时用 50 秒的那条路）
+    agyPath
+      ? agyFail && Date.now() - agyFail.at < 30 * 60_000
+        ? Promise.resolve({ login: agyFail.login, models: [] as RuntimeModel[] })
+        : exec(agyPath, ["models"], 8_000, { force: true }).then(parseAgyModels).then((r) => {
+            // 只有「没在限定时间内返回」这种失败才进冷却：未登录、账号不可用是有确定结论的，下次可以直接问
+            if (/没有返回结果/.test(r.login?.method ?? "")) agyFail = { at: Date.now(), login: r.login! };
+            else agyFail = null;
+            return r;
+          })
+      : Promise.resolve(undefined),
+  ]);
+  if (agy && agy.models.length) {
+    modelCache.set("antigravity", { at: Date.now(), data: { models: agy.models, source: "agy models", detectedAt: new Date().toISOString() } });
+  }
   const data = {
     host: hostname(),
     platform: platform(),
     runtimes: runtimes.map((r) => ({
       ...r,
       home: homes[r.id] ?? null,
-      login: r.id === "claude-code" ? claudeAuth : runtimeLogin(r.id),
+      login: r.id === "claude-code" ? claudeAuth : r.id === "antigravity" ? agy?.login ?? null : runtimeLogin(r.id),
     })),
   };
   cache = { at: Date.now(), data };
@@ -138,7 +169,7 @@ function readDefaultModel(id: string, dir: string): string | null {
       const json = JSON.parse(readFileSync(join(dir, "settings.json"), "utf8"));
       return typeof json.model === "string" ? json.model : null;
     }
-    if (id === "pi" || id === "gemini") {
+    if (id === "pi" || id === "gemini" || id === "antigravity") {
       for (const f of ["config.json", "settings.json"]) {
         if (!existsSync(join(dir, f))) continue;
         const json = JSON.parse(readFileSync(join(dir, f), "utf8"));
@@ -227,6 +258,54 @@ export function parsePiAuthCheck(raw: string | null): { ok: boolean; note: strin
   const first = text.split("\n").map((x) => x.trim()).filter(Boolean)[0] ?? "";
   const ok = /^ready$/i.test(first);
   return { ok, note: ok ? "ready" : first.slice(0, 160) || "没有输出" };
+}
+
+/**
+ * 解析 `agy models` 的输出。Antigravity CLI 的登录凭据不落在固定的配置文件里
+ * （未登录时 ~/.gemini 下就没有任何凭据文件），所以登录状态和可用模型都由这一条命令得出：
+ * 未登录时它直接报 "Please sign in to view available models"，登录后才列出模型表。
+ */
+export function parseAgyModels(raw: string | null): { login: RuntimeLogin | null; models: RuntimeModel[] } {
+  // raw 为 null 表示 agy models 没给出任何输出：没装（ENOENT）或被超时杀掉（账号受限时它要 45 秒
+  // 才自己报错，比检测超时还久）。这时不能说「未登录」，只说明没拿到结果
+  if (raw === null) return { login: { ok: false, method: "agy 没有返回结果（未安装、账号受限或网络不通时都会这样）" }, models: [] };
+  // agy 用 spinner 刷进度（\r + ⠋⠙⠹… + ANSI 控制码），都挤在一行里：先剥干净再解析，
+  // 否则「Fetching available models...」会被当成模型名，真正的报错也认不出来
+  const text = raw
+    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")
+    .replace(/[\u2800-\u28ff\r]/g, "\n")
+    .split("\n").map((l) => l.trim()).filter(Boolean).join("\n")
+    .trim();
+  // 账号不可用（地区限制等）：agy 自己只说 "eligibility check failed"，要原样透出，
+  // 否则设置页只会显示「检测失败」，看不出是登录问题还是账号根本用不了
+  if (/not eligible|eligibility check failed|not currently available in your location|not available in your (country|region|location)/i.test(text)) {
+    return { login: { ok: false, method: "账号不可用：Antigravity 在当前账号所在地区未开放" }, models: [] };
+  }
+  if (/please sign in|sign in to|not signed in|authentication required|unauthenticated|login required/i.test(text)) {
+    return { login: { ok: false, method: "未登录（在服务器上跑一次 agy 登录）" }, models: [] };
+  }
+  // 登录了但列不出模型（超时、网络不通、鉴权被拒）：别把报错行当成模型名
+  if (/^error:|timed out|context canceled|connection refused|dial tcp/im.test(text)) {
+    const why = text.split("\n").map((l) => l.trim()).filter((l) => /^error:|timed out|context canceled/i.test(l))[0] ?? text.split("\n")[0];
+    return { login: { ok: false, method: `agy 没能列出模型：${why.replace(/^error:\s*/i, "").slice(0, 100)}` }, models: [] };
+  }
+  const models: RuntimeModel[] = [];
+  const seen = new Set<string>();
+  for (const line of text.split("\n")) {
+    // 去掉进度行、当前模型的前导标记（* / >）和表头
+    const row = line.replace(/^\s*[*>•]\s*/, "").trim();
+    if (!row || /^fetching\b/i.test(row)) continue;
+    const cols = row.split(/\s{2,}|\t+/).filter(Boolean);
+    const id = cols[0];
+    // 分隔线是按列画的（"-----  ---"），要逐列判断，不能只看整行
+    if (!id || /^[-=]+$/.test(id) || !/^[\w./:-]+$/.test(id)) continue;
+    if (/^(model|models|name|id|alias)$/i.test(id)) continue; // 表头
+    if (seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id, name: cols[1] && !/^\d/.test(cols[1]) ? cols[1] : id, note: cols.slice(2).join(" · ") || undefined });
+  }
+  // 列得出模型就说明登录是通的
+  return { login: models.length ? { ok: true, method: "Google 登录" } : { ok: false, method: text.split("\n")[0]?.slice(0, 120) || "没有列出可用模型" }, models };
 }
 
 /** 每个 CLI 在本机的登录状态（读配置目录，不读取也不返回任何密钥内容） */
@@ -419,6 +498,11 @@ export async function detectRuntimeModels(id: string, opts: { force?: boolean } 
         source = "~/.pi/agent/models.json";
       } catch { source = "没有读到 pi 的模型配置"; }
     }
+  } else if (id === "antigravity") {
+    // agy models 在账号受限 / 网络不通时要约 45 秒才自己失败：这里是用户主动点「检测模型」，等得起
+    const { login, models: list } = parseAgyModels(await exec("agy", ["models"], 50_000, { force: true }));
+    models = list;
+    source = list.length ? "agy models" : login?.ok === false ? `agy models：${login.method}` : "无法运行 agy models";
   } else if (id === "claude-code") {
     let json: string | null = null;
     try { json = readFileSync(join(home, "settings.json"), "utf8"); } catch { /* 无配置 */ }

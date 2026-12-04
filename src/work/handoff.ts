@@ -4,11 +4,24 @@
  */
 import { classify, sameWait, type Facts, type Wait } from "../handoff.ts";
 import type { HandoffRow } from "../db.ts";
+import type { Task } from '../types.ts';
+import { sampleFlowWait } from './board-progress.ts';
 import { WorkRetro } from "./retro.ts";
 
 import { type Issue, MAX_CYCLES, PHASE_LABEL, TERMINAL, baseOf, deliveryOf, localDeliveryRule, needsLocalVerification, now, reworkCount } from "./core.ts";
 export abstract class WorkHandoff extends WorkRetro {
   // ======================= 交接记录：每张单「现在在等谁」 =======================
+  /** Recover only identifiable Hub review stops, not arbitrary guard text/user comments. */
+  private legacyReviewReason(i:Issue,runs?:Task[]) {
+    if (i.localReview || i.staged || !i.seniorSkipped || !i.assignee || i.humanBlock || i.stuck || !i.lifecycleDone || i.status!=='in_review' || i.pr?.state!=='open' || i.pr.local!=='local' || i.pr.guard!=='独立评审没有放行') return;
+    const p=this.proj(i.projectId),reviewer=this.settings.guard().reviewer?.agent;
+    if (!p || deliveryOf(p).mode!=='local' || !this.leadOf(i) || !reviewer || reviewer===i.assignee || !this.store.getAgent(reviewer)) return;
+    const note=this.comments(i.id).findLast(c=>c.author==='system' && c.kind==='system' && /^🔍 资深评审(已经|没有给出明确结论)/.test(c.body));
+    if (!note) return;
+    if (note.body.startsWith('🔍 资深评审没有给出明确结论') && /429|并发|避让期|排队超时|session_limit_error/i.test(note.body)) return '上次独立评审未运行，等待重新派发';
+    const rejection=i.reworkLog?.findLast(e=>e.kind==='senior');
+    if (note.body.startsWith('🔍 资深评审已经') && reworkCount(i,'senior')>=2 && rejection?.at && (runs??this.runsOf(i.id)).some(t=>t.agent===i.assignee && t.status==='completed' && t.createdAt>=rejection.at)) return '返工已重新提交，等待核对当前提交和上次修改意见';
+  }
   protected facts(i: Issue): Facts {
     const p = this.proj(i.projectId);
     const runs = this.runsOf(i.id);
@@ -18,6 +31,7 @@ export abstract class WorkHandoff extends WorkRetro {
     const R = this.store.docGet<{ phaseTimeout?: { sla?: Record<string, number> }; retryFailed?: { on?: boolean; times?: number } }>("auto", "rules");
     const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "queued" || r.status === "running");
     const quota = !run && last?.status === "failed" && i.status === "todo" ? this.quotaOf(last) : null;
+    const legacy=this.legacyReviewReason(i,runs);
     return {
       status: i.status, assignee: i.assignee, phase: i.phase, lifecycleDone: !!i.lifecycleDone, goalPaused: this.goalPaused(i), filesBlockedBy: i.hold?.kind === "files" ? this.fileBlockers(i).map((b) => b.key) : [],
       hold: i.hold ? { kind: i.hold.kind, on: i.hold.on } : null,
@@ -31,6 +45,8 @@ export abstract class WorkHandoff extends WorkRetro {
       humanBlock: i.humanBlock?.reason,
       stuck: i.stuck?.reason ?? null,
       pr: i.pr ? { number: i.pr.number, state: i.pr.state, guard: i.pr.guard ?? null, reviewed: !!i.pr.reviewed, local: !!i.pr.local, ciFailing: i.pr.ci?.state === "failing" || i.pr.checks === "failing" } : null,
+      externalFollowUp:i.status==='backlog' || i.status==='todo' ? this.outsideLocalWork(i,p) : null,
+      stageReview: i.staged?.lane==='review' ? {reason:i.staged.reason??'等待独立 Review',retryAt:i.staged.retryAt} : legacy ? {reason:legacy,recoverLegacy:true} : i.localReview?.reason && !i.seniorSkipped ? {reason:i.localReview.reason,retryAt:i.localReview.retryAt} : undefined,
       seniorSkipped: !!i.seniorSkipped, hasRepo: !!p?.repo && !this.simulate,
       lead: L?.agent ?? null, autoMerge: !!L && (L.mergePolicy === "auto" || !!i.mergeApproved || i.labels.includes("hotfix")), leadAccepts: this.leadAccepts(i), leadAccepted: !!i.leadAccepted,
       // 合并后页面验收：负责人验收的项目要等它通过；其余项目只在上一次被（重启）取消、没人再等结果时补做
@@ -52,7 +68,17 @@ export abstract class WorkHandoff extends WorkRetro {
     if (!i) return null;
     const w = classify(this.facts(i));
     const open = this.store.handoffOpen(issueId);
-    if (open && sameWait(open, w)) return { h: open, w };
+    if (open && sameWait(open,w)) {
+      // Refresh the explanation without resetting the stage clock. Only an explicit
+      // retry instant may move the check deadline; never overwrite a claimed lease.
+      const at=w.code==='stage-review' && !open.handled ? (i.staged ?? i.localReview)?.retryAt : undefined;
+      const retry=at && (!open.due || at>open.due)?at:undefined;
+      if(open.reason!==w.reason || retry) {
+        this.store.handoffPatch(open.id,{reason:w.reason,...(retry?{due:retry}:{})});this.waitCache=null;
+        return {h:{...open,reason:w.reason,due:retry ?? open.due},w};
+      }
+      return {h:open,w};
+    }
     if (w.code === "closed") { if (open) { this.store.handoffClose(issueId, "closed"); this.waitCache = null; this.emit("issue"); } return null; }
     if (w.orphan && !periodic) return open ? { h: open, w } : null;
     const h = this.store.handoffPush(issueId, { to: w.to, owner: w.owner, code: w.code, reason: w.reason, due: w.dueMin != null ? new Date(Date.now() + w.dueMin * 60_000).toISOString() : null, rescue: w.rescue ?? null });
@@ -77,29 +103,45 @@ export abstract class WorkHandoff extends WorkRetro {
     this.addComment(i.id, agent, "lead", `超时跟进：${r.status === "completed" ? (r.result || "未返回说明").slice(-1200) : "核查未完成，下次巡检重查"}`);
     this.emit("issue");
   }
-  async watch(act = true): Promise<number> {
-    // 暂停流转：只记录在等谁，不推
-    if (this.settings.get().paused) act = false;
-    let acted = 0, inspected = false;
-    for (const x of this.issues()) {
+  private watchFlights=new Map<number,'lead'|'review'|'other'>();
+  async watch(act = true, background = false): Promise<number> {
+    // Timer dispatches bounded work without awaiting model I/O. Manual/test callers may wait for outcomes.
+    if (this.settings.get().paused || this.pauseStarts || this.memoryLow()) act = false;
+    let acted = 0;
+    const items=this.issues();
+    const due:HandoffRow[]=[],jobs:Promise<void>[]=act?this.recoverFinishedReviews(items):[];
+    acted+=jobs.length;
+    this.reading(()=>{for (const x of items) {
       if ((x.status === "done" || x.status === "canceled") && !this.waitOf(x.id)) continue;
       const t = this.track(x.id, true);
-      if (!act) continue;
-      if (t && !t.h.rescue && t.h.due && Date.parse(t.h.due) <= Date.now() && (t.h.to === "qa" || (t.h.to === "hub" && t.h.code !== "hub-lead-decide")) && !inspected && !this.followupBusy) {
-        const lead = this.leadOf(x);
-        if (lead && this.store.getAgent(lead.agent)) {
-          inspected = this.followupBusy = true;
-          try { await this.followup(x, t.h, lead.agent); acted++; }
-          catch { this.addComment(x.id, "system", "system", "负责人跟进未完成，保留原执行，下次到期重查"); }
-          finally { this.followupBusy = false; }
-        }
-        continue;
+      if (act && t?.h.due && Date.parse(t.h.due)<=Date.now() && sameWait(t.h,t.w)) due.push(t.h);
+    }});
+    const active=this.store.activeCollaborations();
+    const occupied=(activity:string,k:'lead'|'review'|'other')=>new Set([...active.filter(r=>r.activity===activity).map(r=>r.issueId),...[...this.watchFlights].filter(([,v])=>v===k).map(([id])=>id)]);
+    const lanes={lead:occupied('负责人决策','lead'),review:occupied('独立评审','review'),other:occupied('','other')};
+    for(const h of due.sort((a,b)=>a.due!.localeCompare(b.due!) || a.id-b.id)) {
+      const id=h.issueId,x=this.getIssue(id);if(!x || this.watchFlights.has(id)) continue;
+      if (!h.rescue) {
+        if (this.followupBusy || !(h.to==='qa' || (h.to==='hub' && h.code!=='hub-lead-decide'))) continue;
+        const lead=this.leadOf(x);if(!lead || !this.store.getAgent(lead.agent)) continue;
+        this.followupBusy=true;acted++;
+        jobs.push(this.followup(x,h,lead.agent).catch(()=>{this.addComment(id,'system','system','负责人跟进未完成，下次到期重查');}).finally(()=>{this.followupBusy=false;}));continue;
       }
-      if (!t || !t.h.rescue || t.h.handled || !t.h.due || Date.parse(t.h.due) > Date.now() || !sameWait(t.h, t.w)) continue;
-      this.store.handoffPatch(t.h.id, { handled: 1 });
-      try { if (await this.rescue(this.getIssue(x.id)!, t.h)) acted++; } catch (e) { this.addComment(x.id, "system", "system", `🧭 自动恢复失败：${(e as Error).message}`); }
+      const k=h.rescue==='lead'?'lead':h.code==='stage-review'?'review':'other';
+      const adopted=x.staged?.reviewTask ?? x.localReview?.reviewTask;
+      const reattach=k==='review' && active.some(r=>r.id===adopted && r.issueId===id && r.activity==='独立评审');
+      if (lanes.lead.has(id) || (lanes.review.has(id) && !reattach) || (!reattach && lanes[k].size>=2) || (k==='other' && h.handled)) continue;
+      const fresh=this.track(id,true);if(!fresh || fresh.h.id!==h.id || !fresh.h.due || Date.parse(fresh.h.due)>Date.now() || !sameWait(h,fresh.w)) continue;
+      this.watchFlights.set(id,k);lanes[k].add(id);
+      this.store.handoffPatch(h.id,{handled:1,...(k==='other'?{}:{due:new Date(Date.now()+45*60_000).toISOString()})});acted++;
+      jobs.push(this.rescue(x,h).catch(err=>{this.addComment(id,'system','system',`🧭 自动恢复失败：${(err as Error).message}`);return false;}).then(ok=>{
+        const open=this.store.handoffOpen(id);
+        if (!ok && open?.id===h.id && open.handled) this.store.handoffPatch(h.id,{handled:0,due:new Date(Date.now()+5*60_000).toISOString()});
+      }).finally(()=>{this.watchFlights.delete(id);this.waitCache=null;}));
     }
+    if(!background) await Promise.all(jobs);
     this.waitCache = null;
+    if (act) this.reading(()=>sampleFlowWait(this.store,this.projectsRaw().map(p=>p.id),this.issues(),this.store.activeIssueIds(true),this.store.handoffsOpen()));
     return acted;
   }
   /**
@@ -109,6 +151,8 @@ export abstract class WorkHandoff extends WorkRetro {
    */
   resumeAfterRestart(): number {
     if (this.settings.get().paused) return 0; // 暂停流转：继续时由巡检按交接记录接着推
+    // QA and CLI adoption are installed synchronously by the bootstrap before this callback runs.
+    setImmediate(()=>{if(!this.pauseStarts && !this.cfg().paused && !this.memoryLow()) this.recoverFinishedReviews(this.issues());});
     let n = 0;
     for (const x of this.issues()) {
       if (x.status === "done" || x.status === "canceled") continue;
@@ -129,9 +173,24 @@ export abstract class WorkHandoff extends WorkRetro {
   }
   protected async rescue(i: Issue, h: HandoffRow, afterRestart = false): Promise<boolean> {
     const key = this.key(i);
+    if (h.code==='stage-review' && h.rescue==='deliver') {
+      if (i.pr?.guard) {
+        const reason=this.legacyReviewReason(i);if(!reason || i.pr.ci?.state==='failing' || i.pr.checks==='failing') return false;
+        i.localReview={reason};i.pr.guard=null;i.seniorSkipped=false;i.pr.reviewed=false;this.save(i);
+      }
+      this.store.handoffClose(i.id,'review-retry');this.waitCache=null;
+      await this.afterDeliver(i);return true;
+    }
     if (h.rescue === "lead") return this.leadDecide(i, h);
     const recent = afterRestart ? 0 : this.store.handoffList(i.id, 40).filter((r) => r.outcome === "rescued" && Date.now() - Date.parse(r.at) < 60 * 60_000).length;
     if (recent >= 2) {
+      // 先自动升级模型再试一轮：升级过仍然卡住才设卡、交负责人，不让「卡住」在没换过模型的情况下就转给人
+      if (this.canBoost(i) && this.boost(i, `一小时内自动恢复 ${recent} 次仍然卡住：${h.reason}`)) {
+        this.save(i);
+        this.addComment(i.id, "system", "system", `🧭 一小时内已经自动恢复 ${recent} 次，仍然卡住（${h.reason}）。已升级模型再试一轮，不转给人`);
+        this.waitCache = null;
+        return false;
+      }
       i.stuck = { at: now(), reason: h.reason };
       this.save(i);
       this.addComment(i.id, "system", "system", `🧭 一小时内已经自动恢复 ${recent} 次，仍然卡住（${h.reason}）。${this.leadOf(i) ? "交给项目负责人决定" : "交给你"}`);
@@ -139,11 +198,16 @@ export abstract class WorkHandoff extends WorkRetro {
       this.emit("issue");
       return true;
     }
+    // No launched task is not a rescue. Keep budget/dependency deferrals out of the rescue limit.
+    if (h.rescue === 'retry') {
+      if (!await this.retryFailed(key)) return false;
+      if (this.store.handoffOpen(i.id)?.id===h.id) this.store.handoffClose(i.id,afterRestart?'resumed':'rescued');
+      this.waitCache=null;return true;
+    }
     // 结束这条记录：推了之后还是没人负责，下一轮巡检会重新记一条，再到期就是第二次恢复（一小时内两次封顶）
     this.store.handoffClose(i.id, afterRestart ? "resumed" : "rescued");
     this.waitCache = null;
     const what = afterRestart ? `Hub 重启打断了：${h.reason}` : h.reason;
-    if (h.rescue === "retry") return this.retryFailed(key);
     if (h.rescue === "pr") return this.missingPr(i);
     if (h.rescue === "lead-accept") { this.addComment(i.id, "system", "system", `🧭 ${what}，补做一次`); await this.leadAccept(i, afterRestart ? "重启后补做" : "巡检补做"); return true; }
     if (h.rescue === "page-qa") { this.addComment(i.id, "system", "system", `🧭 ${what}，补做页面验收`); this.postMergeQa(i.id); return true; }
@@ -173,7 +237,7 @@ export abstract class WorkHandoff extends WorkRetro {
     const asked = (this.leadAsked.get(i.id) ?? []).filter((t) => Date.now() - t < 3600_000);
     if (asked.length >= 3) {
       // 留着这条记录，之后的巡检再看：过了这一小时会再问一次
-      this.store.handoffPatch(h.id, { handled: 0 });
+      this.store.handoffPatch(h.id, { handled: 0, due:new Date(asked[0]+3600_000).toISOString() });
       if (asked.length === 3) { asked.push(Date.now()); this.leadAsked.set(i.id, asked); this.addComment(i.id, "system", "system", `🧭 一小时内已经请负责人决定了 3 次，问题还在（${h.reason}）。先停一停，一小时后再交给它`); }
       return false;
     }
@@ -181,8 +245,11 @@ export abstract class WorkHandoff extends WorkRetro {
     this.leadAsked.set(i.id, asked);
     const key = this.key(i);
     const mins = Math.round((Date.now() - Date.parse(h.at)) / 60000);
-    const canMerge = (h.code === "guard-size" || h.code === "guard-other" || h.code === "merge") && i.pr?.state === "open";
-    const canReturn = h.code.startsWith("guard-") && !!i.assignee;
+    const review=i.localReview ?? i.staged;
+    // 护栏是「同一提交没有新修复」时，退回只是把同一份代码重排进队列：允许放行，不给退回，否则会无限循环
+    const noProgressGuard = h.code === "guard-other" && !!i.guardSha && i.pr?.state === "open";
+    const canMerge = (!(review && !review.reviewedSha) || noProgressGuard) && (h.code === "guard-size" || h.code === "guard-other" || h.code === "merge") && i.pr?.state === "open";
+    const canReturn = h.code.startsWith("guard-") && !!i.assignee && !noProgressGuard;
     // 3 轮用完：重试会立刻再失败，能选的是「再给一轮」（最多追加 2 轮）
     const roundsOut = h.code === "run-failed" && /轮仍未通过/.test(h.reason);
     const canMore = roundsOut && !!i.assignee && (i.extraCycles ?? 0) < 2;
@@ -207,6 +274,7 @@ export abstract class WorkHandoff extends WorkRetro {
       `你是项目「${p.name}」的负责人。${key}「${i.title}」停住了：${h.reason.replace(/^交给负责人决定：/, "")}。由你决定下一步。`,
       covered ? `本地基线 ${covered.base}@${covered.target} 已包含工作分支 ${covered.head}，工作区干净。零 diff 不证明需求已完成。只读核验需求逐项对应的本地文件和在该基线通过的测试；若均有证据，写明文件、测试结果及完整目标 SHA ${covered.target}，最后一行「决定：本地已覆盖」。无证据不要选，不得用远端 PR 代替。` : "",
       i.pr ? `${i.pr.local === "local" ? "本地交付" : `PR #${i.pr.number}`} （分支 ${i.pr.branch}）。${dir ? `代码在 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD --stat\` 看改动范围，需要时再看具体文件。` : ""}只读，不要修改、提交或推送。` : "",
+      noProgressGuard ? `注意：这张单的护栏是「独立评审已退回，同一提交没有新的修复可复核」（提交 ${i.guardSha?.slice(0,7)}）。退回只会把同一份代码重新排一遍队，所以这一轮没有「退回」选项。请核实当前提交是否真的解决了评审意见：解决了就放行合并；确实还缺必须的修复，选「阻塞」并写清楚缺什么。` : "",
       `需求与验收标准：\n${i.description.slice(0, 3000)}`,
       (() => { const dv = deliveryOf(p); const ci = i.pr?.ci; return `这个项目的合并门禁：${dv.mode === "local" || dv.ci === "local" ? `只用本地验证（${dv.testCmd || "按项目验收项核验"}），GitHub CI 不作为门禁` : "GitHub CI（跑不起来时有本地验证命令就改用本地验证）"}。${ci ? `当前结果：${ci.source === "local" ? "本地验证" : "GitHub CI"} ${ci.state === "passing" ? "通过" : ci.state}${ci.sha ? `（提交 ${ci.sha.slice(0, 7)}）` : ""}。` : ""}判断能否合并时以门禁为准；验收标准里另有对 CI 的要求时，单独说明。`; })(),
       `最近的记录：\n${recent}`,
@@ -221,7 +289,7 @@ export abstract class WorkHandoff extends WorkRetro {
     const blockReason = text.split("\n").slice(0, -1).join("\n").trim().slice(-1500);
     const remoteBlock = said === "阻塞" && deliveryOf(p).mode === "local" && needsLocalVerification(blockReason);
     const invalidCoverage = said === "本地已覆盖" && (!covered || r.status !== "completed" || !blockReason.includes(covered.target));
-    const pick = remoteBlock || invalidCoverage ? undefined : said && choices.includes(said) && (said !== "阻塞" || (r.status === "completed" && blockReason)) ? said : fallback;
+    const pick = r.status!=='completed' || remoteBlock || invalidCoverage ? undefined : said && choices.includes(said) && (said !== "阻塞" || (r.status === "completed" && blockReason)) ? said : fallback;
     const cur = this.getIssue(i.id)!;
     // 等负责人的这段时间里人已经处理了（状态变了）：不再动
     const now0 = classify(this.facts(cur));
@@ -308,7 +376,7 @@ export abstract class WorkHandoff extends WorkRetro {
       `最近的记录：\n${this.comments(i.id).slice(-6).map((c) => `[${c.author}] ${c.body.slice(0, 500)}`).join("\n\n")}`,
       [
         "可选的决定：",
-        "- 放行：这几条在当前环境确实验不了（要真实批次数据、线上环境、人工签字等），已有证据（同型回归、单测、代码）足以说明改动是对的。写清放行依据，以及这条标准后面由哪一步验证（合并后页面验收 / 上线后的定时任务 / 下一张单）。",
+        deliveryOf(p).mode==='local' ? '- 放行：本地实现及本地验证证据充分时，写明已验证的范围；仅远端环境可验证的部分在原单标为未验证，交由人工提测。' : "- 放行：这几条在当前环境确实验不了（要真实批次数据、线上环境、人工签字等），已有证据（同型回归、单测、代码）足以说明改动是对的。写清放行依据，以及这条标准后面由哪一步验证（合并后页面验收 / 上线后的定时任务 / 下一张单）。",
         "- 退回：开发还能做点什么让它变得可验（补回放夹具、补测试、补证据），或者你从证据里看出了没被报出来的问题。写清楚具体要做什么，开发会照着改。",
         "不要选两次都会卡在同一处的做法：如果退回后开发也拿不到所需的数据，就应该放行并写明后续怎么验。",
         "最后一行必须是「决定：放行」或「决定：退回」。",
@@ -373,7 +441,7 @@ export abstract class WorkHandoff extends WorkRetro {
       [
         "全流程没有人参与，你的答复就是最终决定，它会直接交回给开发接着做。要求：",
         "- 给出明确、可执行的决定，覆盖之前任何让它「等」的指示（例如「没有新样本不要送验」这类）。",
-        "- 拿不准时选最保守、不阻塞流程的做法，写明假设；需要外部数据 / 账号 / 环境才能验证的，不要让它等——说明先做到哪一步、剩下的怎么交给验收（本机验不了的标准不拦验收）或挂到哪张单上。",
+        deliveryOf(p).mode==='local' ? '- 需要远端部署或人到环境复测时，在原单记录提测要点；本地能复现的缺陷和测试缺口仍由开发处理。' : "- 拿不准时选最保守、不阻塞流程的做法，写明假设；需要外部数据 / 账号 / 环境才能验证的，不要让它等——说明先做到哪一步、剩下的怎么交给验收（本机验不了的标准不拦验收）或挂到哪张单上。",
         "- 不要回答「等人」「请人确认」：没有人会回复。",
       ].join("\n"),
     ].join("\n\n");

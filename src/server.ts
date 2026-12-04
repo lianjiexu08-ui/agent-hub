@@ -165,7 +165,7 @@ export function createApp(store: Store, runtime: Runtime, security?: Security, e
   /** 某个 CLI 底座可用的模型（refresh=1 强制重新检测） */
   app.get("/runtimes/:id/models", async (c) => {
     const id = c.req.param("id");
-    if (!["claude-code", "codex", "gemini", "pi", "builtin"].includes(id)) return c.json({ error: "unknown runtime" }, 404);
+    if (!["claude-code", "codex", "gemini", "pi", "antigravity", "builtin"].includes(id)) return c.json({ error: "unknown runtime" }, 404);
     if (id === "builtin") {
       const models = (await import("./settings.ts")).MODELS.map((m) => ({ id: m.id, name: m.label }));
       return c.json({ models, source: "内置模型列表", detectedAt: new Date().toISOString() });

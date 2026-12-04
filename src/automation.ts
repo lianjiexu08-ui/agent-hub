@@ -10,6 +10,7 @@ import type { Work } from "./work.ts";
 import type { QA } from "./qa.ts";
 import type { Assistant } from "./assistant.ts";
 import { priorityRank } from "./priority.ts";
+import { SCAN_QUEUE_RETRY_MS } from './work/scan-policy.ts';
 import { pickReassignTarget } from "./roles.ts";
 
 export interface Rules {
@@ -20,7 +21,7 @@ export interface Rules {
   /** 交接记录的自动处理总开关：关掉后只记录「在等谁」、不自动恢复、不交给负责人代为决定 */
   watch: { on: boolean };
 }
-export interface Job { id: string; name: string; cron: string; action: "sentinel" | "sync" | "report" | "create" | "regression" | "lead" | "retro"; system?: boolean; on: boolean; projectId?: string; params?: { title: string; description: string; assignee: string }; history: { at: string; ok: boolean; result: string; manual: boolean }[]; lastAt?: string; nextAt?: string | null }
+export interface Job { id: string; name: string; cron: string; action: "sentinel" | "sync" | "report" | "create" | "regression" | "lead" | "retro" | "flow-scan"; system?: boolean; on: boolean; projectId?: string; params?: { title: string; description: string; assignee: string }; history: { at: string; ok: boolean; result: string; manual: boolean }[]; lastAt?: string; nextAt?: string | null }
 
 const DEFAULT_RULES: Rules = {
   phaseTimeout: { on: true, sla: { do: 90, test: 30 }, chain: ["nudge", "restart", "reassign", "escalate"] },
@@ -32,6 +33,7 @@ const DEFAULT_RULES: Rules = {
 const DEFAULT_JOBS: Job[] = [
   { id: "j_sentinel", name: "哨兵巡检", cron: "* * * * *", action: "sentinel", system: true, on: true, history: [] },
   { id: "j_lead", name: "项目负责人巡检", cron: "*/5 * * * *", action: "lead", system: true, on: true, history: [] },
+  { id: 'j_flow_scan', name: '按水位扫描待办与待规划', cron: '*/5 * * * *', action: 'flow-scan', system: true, on: true, history: [] },
   { id: "j_sync", name: "同步 GitHub / Linear", cron: "*/5 * * * *", action: "sync", on: true, history: [] },
   { id: "j_morning", name: "管家晨报", cron: "0 9 * * *", action: "report", on: true, history: [] },
   { id: "j_retro", name: "每周复盘", cron: "0 9 * * 1", action: "retro", on: true, history: [] },
@@ -62,6 +64,23 @@ export class Automation {
   private state = new Map<string, { level: number; lastAt?: string; reminded?: string }>();
   private retried = new Set<string>();
   private lastSweep = 0;
+  private flowJobBusy = false;
+  private nextSentinelAt: number;
+  private flowRetryTimer?: NodeJS.Timeout;
+
+  private armFlowRetry(backoffIfStillDue = false) {
+    clearTimeout(this.flowRetryTimer);
+    if (this.flowJobBusy || !this.job('j_flow_scan')?.on) return;
+    const pending=this.store.flowScanQueueRetries();
+    if (!pending.length) return;
+    const now=Date.now();
+    const ms=pending[0].at>now ? pending[0].at-now : backoffIfStillDue
+      ? Math.min(SCAN_QUEUE_RETRY_MS,(pending.find(m=>m.at>now)?.at ?? now+SCAN_QUEUE_RETRY_MS)-now) : 0;
+    this.flowRetryTimer=setTimeout(()=>{
+      const job=this.job('j_flow_scan');
+      if (job?.on) void this.runJob(job,false,true);
+    },ms).unref();
+  }
 
   constructor(store: Store, runtime: Runtime, work: Work, qa: QA, assistant: Assistant, opts: { sentinelMs: number; leadMs: number }) {
     this.store = store;
@@ -71,13 +90,16 @@ export class Automation {
     this.assistant = assistant;
     if (!store.docGet("auto", "rules")) store.docPut("auto", "rules", { id: "rules", ...DEFAULT_RULES });
     for (const j of DEFAULT_JOBS) if (!store.docGet("jobs", j.id)) store.docPut("jobs", j.id, { ...j, nextAt: nextRun(j.cron)?.toISOString() ?? null });
+    this.armFlowRetry(); // restart: recover pending one-minute retries without running a full scan
     // 旧版默认每小时同步：没被人改过的升级为每 5 分钟增量同步（官方 SaaS 的 Webhook 进不了内网，靠轮询）
     const sj = store.docGet<Job>("jobs", "j_sync");
     if (sj && sj.cron === "0 * * * *" && sj.name === "同步 GitHub（所有绑定仓库）") store.docPut("jobs", sj.id, { ...sj, name: "同步 GitHub / Linear", cron: "*/5 * * * *", nextAt: nextRun("*/5 * * * *")?.toISOString() ?? null });
     // 哨兵巡检：上一次还没结束（多半卡在某个没有超时的调用上）就不叠着跑；
     // 但超过 5 分钟仍未返回时另起一次并记日志——否则一次卡死会让重试、交接处理、负责人决定全部停摆（12-03 事故）
     let sentinelTick = 0, sentinelBusy = false, sentinelSince = 0;
+    this.nextSentinelAt = Date.now()+opts.sentinelMs;
     setInterval(() => {
+      this.nextSentinelAt = Date.now()+opts.sentinelMs;
       const j = this.job("j_sentinel");
       if (!j?.on) return;
       if (sentinelBusy && Date.now() - sentinelSince < 5 * 60_000) return;
@@ -106,7 +128,7 @@ export class Automation {
     const id = this.store.nextSeq("autolog");
     this.store.docPut("autolog", id, { id, at: new Date().toISOString(), kind, text, key });
   }
-  snapshot() { return { rules: this.rules(), jobs: this.jobs(), log: this.log(), state: Object.fromEntries(this.state) }; }
+  snapshot() { return { nextSentinelAt:new Date(this.nextSentinelAt).toISOString(), rules: this.rules(), jobs: this.jobs(), log: this.log(), state: Object.fromEntries(this.state) }; }
 
   saveJob(j: Job) {
     if (!j.name?.trim()) throw new Error("名称不能为空");
@@ -117,13 +139,27 @@ export class Automation {
     this.store.docPut("jobs", v.id, v);
     this.emit();
   }
-  toggle(id: string, on: boolean) { const j = this.job(id)!; j.on = on; j.nextAt = nextRun(j.cron)?.toISOString() ?? null; this.store.docPut("jobs", id, j); this.emit(); }
+  toggle(id: string, on: boolean) { const j = this.job(id)!; j.on = on; j.nextAt = nextRun(j.cron)?.toISOString() ?? null; this.store.docPut("jobs", id, j); if (id==='j_flow_scan') this.armFlowRetry(); this.emit(); }
   remove(id: string) { const j = this.job(id); if (j && !j.system) this.store.docDelete("jobs", id); this.emit(); }
 
-  async runJob(j: Job, manual = false) {
+  async runJob(j: Job, manual = false, queueRetryOnly = false) {
+    if (j.action === 'flow-scan' && this.flowJobBusy) return;
+    if (j.action === 'flow-scan') this.flowJobBusy = true;
     let result = "", ok = true;
     try {
       if (j.action === "sentinel") { const n = await this.sentinel(); result = n ? `处理 ${n} 项` : "一切正常"; }
+      if (j.action === 'flow-scan') {
+        const lines: string[] = [];
+        const due = queueRetryOnly ? this.store.flowScanQueueRetries().filter(m=>m.at<=Date.now()) : null;
+        for (const p of this.work.projectsRaw()) {
+          const ids=due && new Set(due.filter(m=>m.projectId===p.id).map(m=>m.id));
+          if (ids && !ids.size) continue;
+          const r = await this.work.flowScanTick(p.id, ids ?? undefined);
+          if (r.todo || r.backlog) lines.push(`${p.name}${queueRetryOnly ? '（排队重试）' : ''}：待办检查 ${r.todo}、开工 ${r.started}；待规划检查 ${r.backlog}、转待办 ${r.moved}${r.queueRetry ? `；${r.queueRetry} 张排队未启动，1 分钟后重试` : ''}${r.errors ? `；判断失败 ${r.errors} 张，稍后重试` : ''}`);
+          if (r.errors) ok = false;
+        }
+        result = lines.join('；') || '无需补单';
+      }
       if (j.action === "lead") { await this.work.leadTick(); result = "已巡检"; }
       if (j.action === "sync") {
         // 按来源挑项目：只接了 Linear 的项目不该每 5 分钟尝试一次 GitHub 同步再被拒绝
@@ -157,11 +193,13 @@ export class Automation {
         result = `已加入 ${its.length} 个回归验收`;
       }
     } catch (e) { ok = false; result = (e as Error).message; }
+    finally { if (j.action === 'flow-scan') { this.flowJobBusy = false; this.armFlowRetry(queueRetryOnly); } }
+    if (queueRetryOnly && result==='无需补单') return result;
     const fresh = this.job(j.id) ?? j;
     fresh.history = [{ at: new Date().toISOString(), ok, result, manual }, ...(fresh.history ?? [])].slice(0, 20);
     fresh.lastAt = new Date().toISOString();
     this.store.docPut("jobs", fresh.id, fresh);
-    if (!["sentinel", "lead"].includes(j.action) || (result !== "一切正常" && result !== "已巡检")) this.addLog("job", `定时任务「${j.name}」${manual ? "（手动）" : ""}：${result}`);
+    if (result !== '无需补单' && (!["sentinel", "lead"].includes(j.action) || (result !== "一切正常" && result !== "已巡检"))) this.addLog("job", `定时任务「${j.name}」${manual ? "（手动）" : ""}：${result}`);
     this.emit();
     return result;
   }
@@ -183,8 +221,8 @@ export class Automation {
     } catch { /* 回收失败不影响其余巡检 */ }
     // 交接记录：逐张核对「在等谁」，孤儿和超时的按记录接着推（总开关关掉时只记录）
     try {
-      const n = await this.work.watch(R.watch?.on !== false);
-      if (n) { acted += n; this.addLog("watch", `交接检查处理了 ${n} 张卡住的工作项`); }
+      const n = await this.work.watch(R.watch?.on !== false,true);
+      if (n) { acted += n; this.addLog("watch", `交接巡检已派发 ${n} 项（不代表已经推进）`); }
     } catch { /* 交接检查出错不影响其余巡检 */ }
     for (const x of this.work.health() as NonNullable<ReturnType<Work["health"]>[number]>[]) {
       const st = this.state.get(x.key) ?? { level: 0 };
@@ -227,12 +265,11 @@ export class Automation {
     if (R.retryFailed.on) for (const i of this.work.list().filter((i) => i.status === "todo" && unfinished(i) && !this.retried.has(i.lastRun!.id)).sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority))) {
       // 额度用完：等到恢复时间再续跑（不记为已重试，到点后下一轮巡检会拉起）
       if (i.quotaUntil && Date.parse(i.quotaUntil) > Date.now()) continue;
-      this.retried.add(i.lastRun!.id);
       const tries = i.runs;
       // 按最近连续失败次数限流（见 Work.failStreak）；以前用总运行次数，跑过几轮的工作项就再也不会被重试
       // 重试次数用完：还能升级模型的再给一次机会（startRun 里会按「连续没跑完」升级），升级过的就交给人
       if (/需求|预算|轮仍未通过/.test(i.lastRun!.error ?? "") || ((i.failStreak ?? tries) > R.retryFailed.times && !i.canBoost)) continue;
-      if (await this.work.retryFailed(i.key)) { this.addLog("retry", `${i.key} 运行失败（${(i.lastRun!.error ?? "").slice(0, 40)}），自动重试`, i.key); acted++; }
+      if (await this.work.retryFailed(i.key)) { this.retried.add(i.lastRun!.id); this.addLog("retry", `${i.key} 运行失败（${(i.lastRun!.error ?? "").slice(0, 40)}），自动重试`, i.key); acted++; }
     }
     // 因预算熔断暂停的工作项：跨天额度重置、或预算被调高后自动继续
     const resumed = await this.work.resumeBudgetHeld().catch(() => 0);

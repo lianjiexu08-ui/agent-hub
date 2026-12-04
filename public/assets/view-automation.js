@@ -116,7 +116,7 @@ function jobsView(A) {
         h("td", {}, h("b", {}, j.name), j.system ? h("span", { class: "tag", style: "margin-left:6px" }, "系统") : null,
           j.projectId ? h("div", { class: "muted", style: "font-size:12px" }, issuesApi.project(j.projectId)?.name ?? "") : null),
         h("td", {}, auto.describe(j.cron), h("div", { class: "muted", style: "font-size:11.5px;font-family:var(--mono)" }, j.cron)),
-        h("td", { style: "font-size:12.5px" }, ACTIONS.find((a) => a[0] === j.action)?.[1]),
+        h("td", { style: "font-size:12.5px" }, j.action === 'flow-scan' ? '检查水位并按项目限额补单' : ACTIONS.find((a) => a[0] === j.action)?.[1]),
         h("td", { style: "font-size:12.5px" }, j.on && j.nextAt ? (["sentinel", "lead"].includes(j.action) ? "持续" : new Date(j.nextAt).toLocaleString()) : "—"),
         h("td", { style: "font-size:12.5px" }, last ? h("span", { class: last.ok ? "" : "err-text" }, `${last.result} · ${ago(last.at)}`) : h("span", { class: "muted" }, "尚未运行")),
         h("td", { style: "white-space:nowrap" }, h("button", { onclick: () => auto.run(j.id).then(() => { renderAutomation(); toast(`已运行「${j.name}」`, "ok"); }) }, "立即运行"),

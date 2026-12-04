@@ -27,7 +27,7 @@ const STATES: LinearState[] = [
 ];
 
 type Person = { id: string; name: string };
-type Remote = { trashed?: boolean; id: string; identifier: string; title: string; description: string; priority: number; url: string; updatedAt: string; stateId: string; labels: string[]; creator?: Person | null; assignee?: Person | null };
+type Remote = { parentId?: string; trashed?: boolean; id: string; identifier: string; title: string; description: string; priority: number; url: string; updatedAt: string; stateId: string; labels: string[]; creator?: Person | null; assignee?: Person | null };
 const remote: Remote[] = [
   { id: "lin-1", identifier: "ENG-1", title: "登录页白屏", description: "验收标准：\n- 登录页正常显示\n- 无控制台报错", priority: 2, url: "https://linear.app/x/issue/ENG-1", updatedAt: new Date().toISOString(), stateId: "s-todo", labels: ["bug"] },
   { id: "lin-2", identifier: "ENG-2", title: "已完成的旧需求", description: "", priority: 0, url: "https://linear.app/x/issue/ENG-2", updatedAt: new Date().toISOString(), stateId: "s-done", labels: [] },
@@ -45,6 +45,7 @@ let failCreate = false;
 const issueQueries: { after?: string | null; filter?: { updatedAt?: { gt: string } } | null }[] = [];
 let seq = 100;
 const state = (id: string) => STATES.find((s) => s.id === id)!;
+const childrenOf: Record<string, string[]> = {};
 const toIssue = (r: Remote) => ({ ...r, state: state(r.stateId), labels: { nodes: r.labels.map((name) => ({ name })) }, creator: r.creator ?? null, assignee: r.assignee ?? null });
 
 /** 上传到假存储的文件（PUT 到 fileUpload 给的地址） */
@@ -64,6 +65,15 @@ const server = createServer(async (req, res) => {
   if (query.includes("viewer")) return ok({ viewer: { id: "u1", name: "Tester", email: "t@example.com" } });
   if (query.includes("teams(")) return ok({ teams: { nodes: [{ id: "team-1", key: "ENG", name: "Engineering" }] } });
   if (query.includes("states(")) return ok({ team: { states: { nodes: STATES } } });
+  if (query.includes("IssueByNumber")) {
+    const n = variables.filter?.number?.eq;
+    const r = remote.find((x) => Number(x.identifier.split("-")[1]) === n);
+    return ok({ issues: { nodes: r ? [toIssue(r)] : [] } });
+  }
+  if (query.includes("IssueChildren")) {
+    const kids = remote.filter((x) => (childrenOf[x.id] ?? []).includes(x.id) || x.parentId === variables.id);
+    return ok({ issue: { children: { nodes: kids.map(toIssue) } } });
+  }
   if (query.includes("issues(")) {
     issueQueries.push(variables);
     const gt = variables.filter?.updatedAt?.gt;
@@ -191,6 +201,42 @@ test("双向同步：导入、创建、状态与优先级写回、交付评论",
   work.disconnectLinear(p.id);
   assert.equal(work.proj(p.id)!.linear, null);
   assert.ok(work.find(v.key).linear);
+});
+
+test("手动拉取：导入范围之外的主单和子单也能拉进看板，之后同步不会把她们藏起来", async () => {
+  const { store, settings, work } = setup();
+  store.docPut("secrets", "global", { linearToken: "lin_api_test" });
+  const g = settings.get();
+  g.linear = { connected: true, viewer: "Tester", keyHint: "x", teams: [{ id: "team-1", key: "ENG", name: "Engineering" }], connectedAt: new Date().toISOString() };
+  store.docPut("settings", "global", { id: "global", ...g });
+  const p = work.saveProject({ name: "特殊情况", key: "SP" });
+  await work.connectLinear(p.id, "team-1");
+  // 只导入指派给我的：这些单没有指派人，按范围永远进不来
+  const proj = work.proj(p.id)!;
+  proj.linear = { ...proj.linear!, importScope: "assignee", importAssignees: [{ id: "u-me", name: "Me" }] };
+  work.saveProject({ name: proj.name, key: proj.key, linear: proj.linear }, p.id);
+  assert.match(await work.syncLinear(p.id), /跳过/);
+
+  // 手动拉：主单 + 子单
+  const mom = { id: "lin-20", identifier: "ENG-20", title: "检测方法（主单）", description: "总需求", priority: 2, url: "https://linear.app/x/issue/ENG-20", updatedAt: new Date().toISOString(), stateId: "s-backlog", labels: [] } as Remote;
+  const kid = { id: "lin-21", identifier: "ENG-21", title: "检测方法（子单）", description: "子需求", priority: 2, url: "https://linear.app/x/issue/ENG-21", updatedAt: new Date().toISOString(), stateId: "s-backlog", labels: [], parentId: "lin-20" } as Remote;
+  remote.push(mom, kid);
+  const msg = await work.pullLinear(p.id, ["ENG-20"], { children: true });
+  assert.match(msg, /ENG-20/);
+  assert.match(msg, /ENG-21/);
+  const parent = work.list(p.id).find((i) => i.linear?.identifier === "ENG-20")!;
+  const child = work.list(p.id).find((i) => i.linear?.identifier === "ENG-21")!;
+  assert.ok(parent && child, "主单和子单都导入了");
+  assert.equal(child.parentId, parent.id, "子单挂在主单下面");
+  assert.equal(parent.linear!.manual, true);
+  assert.equal(child.linear!.manual, true);
+  assert.equal(parent.status, "backlog", "按 Linear 上的 Backlog 映射");
+
+  // 再同步整轮：范围外的单仍然在，不被藏起来
+  await work.syncLinear(p.id);
+  assert.equal(work.find(parent.key).linear!.hidden, undefined, "手动拉的单不会被范围藏起来");
+  assert.ok(work.list(p.id).some((i) => i.key === child.key));
+  remote.splice(remote.indexOf(mom), 1); remote.splice(remote.indexOf(kid), 1);
 });
 
 test("拉回远端：完成、优先级、进行中不被回推、分页读取", async () => {

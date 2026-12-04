@@ -35,6 +35,7 @@ export interface CliExecutor {
   /** 兜底：智能体配置的模型用不了时，依次可换的底座和模型 */
   fallbacks?(agent: Agent): { runtime: string; model: string }[];
   /** 上一个 Hub 进程交接过来、还在跑的运行：只能用它原来的底座和模型 */
+  writerFence?(taskId:string): (()=>boolean)|null;
   adoptInfo?(taskId: string): { runtime: string; model: string } | null;
   /** 用一个极小的请求试这个底座 + 模型现在能不能用（探额度是否恢复） */
   probe?(runtime: string, model: string): Promise<boolean>;
@@ -42,6 +43,9 @@ export interface CliExecutor {
 }
 
 export interface RuntimeHooks {
+  /** Explicit project/role grants for this exact stage, resolved from persisted work, not model output. */
+  readOnlyStage?(task:Task): boolean;
+  stageRoute?(task:Task): {models:{runtime:string;model:string}[]; reason:string; preferFree?:boolean}|null;
   /** 智能体结束回合时调用；返回字符串则作为用户消息续跑 */
   continuation?(task: Task, finalText: string): string | null | Promise<string | null>;
   /** 追加到系统提示词的内容（技能目录等） */
@@ -75,6 +79,7 @@ export interface RuntimeOptions {
   maxHops: number; // 总线触发链最大跳数
 }
 
+const READ_STAGE_TOOLS = new Set(['list_issues','get_issue','load_skill','read_file','list_files','search_repo','search_knowledge']);
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
 const CallAgentInput = z.object({ agent: z.string(), task: z.string().min(1) });
@@ -146,10 +151,19 @@ export class Runtime {
   /** 调整内置运行底座同时在途的模型请求数（设置里修改后立即生效） */
   private builtinLimits: Record<string,number> = {};
   private builtinSlots = new Map<string,PrioritySlots>();
-  private builtinRequest<T>(model: string, call: () => Promise<T>, priority: number, signal: AbortSignal, stage: ModelStage = 'coordinate') {
+  private slotNotice?: NodeJS.Timeout;
+  private slotsChanged() {
+    // No database write per tool/model transition. The browser also throttles snapshot reads.
+    this.slotNotice ??= setTimeout(() => { this.slotNotice = undefined; this.events.emit('event', {type:'board-slots'}); }, 300).unref();
+  }
+  private builtinActivity = new Map<string, 'queued' | 'busy'>();
+  private async builtinRequest<T>(model: string, call: () => Promise<T>, priority: number, signal: AbortSignal, stage: ModelStage = 'coordinate', taskId?: string) {
     let slots = this.builtinSlots.get(model);
     if (!slots) { slots = new PrioritySlots(() => this.builtinLimits[model] ?? Infinity); this.builtinSlots.set(model,slots); }
-    return this.totalSlots.run(() => slots.run(() => this.sem.run(call, priority, signal, stage), priority, signal, stage), priority, signal, stage);
+    if (taskId) { this.builtinActivity.set(taskId, 'queued'); this.slotsChanged(); }
+    const acquired = () => { if (taskId) { this.builtinActivity.set(taskId, 'busy'); this.slotsChanged(); } return call(); };
+    try { return await this.totalSlots.run(() => slots.run(() => this.sem.run(acquired, priority, signal, stage), priority, signal, stage), priority, signal, stage); }
+    finally { if (taskId) { this.builtinActivity.delete(taskId); this.slotsChanged(); } }
   }
   setConcurrency(n: number, total?: number, builtinLimits?: Record<string,number>, reservePerStage = 0) {
     this.reservePerStage = reservePerStage;
@@ -183,7 +197,9 @@ export class Runtime {
     if (!task || TERMINAL.has(task.status)) throw new Error("任务不存在或已结束");
     const agent = this.store.getAgent(task.agent);
     if (!agent) throw new Error("智能体不存在");
+    if (this.hooks.readOnlyStage?.(task) && !READ_STAGE_TOOLS.has(name)) return {content:'本阶段只读，不可变更工作项、派单或汇报交付',isError:true};
     const signal = this.controllers.get(taskId)?.signal ?? new AbortController().signal;
+    signal.throwIfAborted();
     this.touch(taskId);
     const extra = this.extraTools.get(name);
     if (extra && (!extra.when || extra.when(task, agent))) return extra.run(input, { task, agent, signal });
@@ -222,7 +238,7 @@ export class Runtime {
   submit(
     agentName: string,
     input: string,
-    meta: { parent?: Task; source?: TaskSource; hops?: number; issueId?: number | null; priority?: number; collaboration?: Task["collaboration"] } = {},
+    meta: { parent?: Task; source?: TaskSource; hops?: number; issueId?: number | null; priority?: number; collaboration?: Task["collaboration"]; boardScope?: Task['boardScope'] } = {},
   ): Task {
     if (!this.store.getAgent(agentName)) throw new Error(`unknown agent: ${agentName}`);
     const id = randomUUID();
@@ -240,6 +256,7 @@ export class Runtime {
       source: meta.source ?? "api",
       issueId: meta.issueId ?? null,
       collaboration: meta.collaboration,
+      boardScope: meta.boardScope,
       priority: meta.priority ?? meta.parent?.priority ?? 0,
     });
     this.emitTask(task);
@@ -300,7 +317,7 @@ export class Runtime {
   /** 人工恢复一个被避开的模型（比如刚配好了供应商） */
   restoreModel(key: string) { this.down.delete(key); this.downInfo.delete(key); this.saveDown(); }
   /** 这个智能体这次该用哪个底座和模型：自己的不可用时，取兜底链里第一个可用的 */
-  private routeCli(agent: Agent, tried: Set<string> = new Set(), base = agent): Agent | null {
+  private routeCli(agent: Agent, tried: Set<string> = new Set(), base = agent, preferFree = false): Agent | null {
     const approved = [{ runtime: base.runtime, model: base.cliModel }, ...(base.allowedModels ?? [])];
     const extras = this.cli?.fallbacks?.(base) ?? approved;
     const cands = [{ runtime: agent.runtime, model: agent.cliModel }, ...extras.filter(c => approved.some(a => a.runtime === c.runtime && a.model === c.model))].filter((c, i, list) => list.findIndex(x => x.runtime === c.runtime && x.model === c.model) === i);
@@ -310,13 +327,23 @@ export class Runtime {
     let own = usable[0] && usable[0].runtime === agent.runtime && usable[0].model === agent.cliModel ? usable[0] : null;
     // 自己的模型排队太长（例如并发很小的订阅），而兜底链里有空位：溢出过去，别让一串任务干等
     const limit = this.cli?.overflow?.() ?? 0;
-    if (own && limit > 0 && (this.cli?.queued?.(own.runtime, own.model) ?? 0) >= limit && usable.slice(1).some((c) => !this.cli?.busy?.(c.runtime, c.model))) own = null;
+    if (own) {
+      const overflow = limit > 0 && (this.cli?.queued?.(own.runtime, own.model) ?? 0) >= limit;
+      const scanWouldQueue = preferFree && this.cli?.busy?.(own.runtime, own.model);
+      if ((overflow || scanWouldQueue) && usable.slice(1).some(c => !this.cli?.busy?.(c.runtime, c.model))) own = null;
+    }
     const ok = own ?? usable.find((c) => !this.cli?.busy?.(c.runtime, c.model)) ?? usable[0];
     return ok ? { ...agent, runtime: ok.runtime, cliModel: ok.model } : null;
   }
   /** 查看暂时避开的模型（界面 / 调试用） */
   downList() { return [...this.down].filter(([, t]) => t > Date.now()).map(([k, t]) => ({ key: k, until: new Date(t).toISOString(), ...(this.downInfo.get(k) ?? {}) })); }
-  private slotHandles = new Map<string, { release: () => void; reacquire: () => Promise<void> }>();
+  private slotHandles = new Map<string, { held: () => boolean; release: () => void; reacquire: () => Promise<void> }>();
+  taskSlot(t:Pick<Task,'id'|'status'>) {
+    const reason = this.resourceWait.get(t.id) ?? null;
+    const slot = this.slotHandles.get(t.id)?.held() ? 'busy' : this.builtinActivity.get(t.id) ?? (reason || t.status==='pending' ? 'queued' : 'idle');
+    return {slot, reason} as const;
+  }
+  boardRuns() { return this.store.activeBoardTasks().map(t=>({...t,...this.taskSlot(t)})); }
   /**
    * 阻塞等待别的工作（等测试、等委派的子任务、等人确认需求）期间让出 CLI 槽位，结束后再拿回。
    * 否则「占着槽位等待」的任务会和「等槽位才能开始」的任务互相卡死：
@@ -326,16 +353,20 @@ export class Runtime {
   async waiting<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
     const h = this.slotHandles.get(taskId);
     if (!h) return fn();
-    h.release();
+    h.release(); this.slotsChanged();
     try { return await fn(); }
-    finally { await h.reacquire().catch(() => {}); } // 拿回时被取消：任务本身也已取消，交给原有流程收尾
+    finally { await h.reacquire().catch(() => {}); this.slotsChanged(); } // 拿回时被取消：任务本身也已取消，交给原有流程收尾
   }
 
-  async callAgent(agentName: string, input: string, opts: { timeoutMs?: number; priority?: number; collaboration?: Task["collaboration"] } = {}): Promise<{ taskId: string; status: string; result: string | null; error: string | null; timedOut: boolean }> {
+  async callAgent(agentName: string, input: string, opts: { timeoutMs?: number; priority?: number; collaboration?: Task["collaboration"]; boardScope?: Task['boardScope'] } = {}): Promise<{ taskId: string; status: string; result: string | null; error: string | null; timedOut: boolean }> {
     if (!this.store.getAgent(agentName)) throw new Error(`智能体 ${agentName} 不存在`);
-    const task = this.submit(agentName, input, { source: "api", hops: 0, priority: opts.priority ?? 2, collaboration: opts.collaboration });
+    const task = this.submit(agentName, input, { source: "api", hops: 0, priority: opts.priority ?? 2, collaboration: opts.collaboration, boardScope: opts.boardScope });
     const done = await this.waitFor(task.id, opts.timeoutMs ?? 120_000);
     const timedOut = !TERMINAL.has(done.status);
+    // A one-shot collaboration has lost its waiter. Drop only its own unstarted
+    // queue entry, never a writer or an in-flight/reacquiring CLI. Report the
+    // state at expiry (not a fabricated verdict) to the caller.
+    if(timedOut && opts.collaboration && done.status==='pending' && this.store.taskStatus(task.id)==='pending') this.cancel(task.id);
     return { taskId: task.id, status: done.status, result: done.result ?? null, error: done.error ?? null, timedOut };
   }
 
@@ -399,7 +430,7 @@ export class Runtime {
   cancel(id: string): Task | undefined {
     const task = this.store.getTask(id);
     if (!task) return undefined;
-    for (const child of this.store.listTasks({ parentId: id, limit: 1000 })) {
+    for (const child of this.store.listTasks({ parentId: id, limit: 1000, lean: true })) {
       if (!TERMINAL.has(child.status)) this.cancel(child.id);
     }
     if (!TERMINAL.has(task.status)) {
@@ -431,6 +462,17 @@ export class Runtime {
   // ======================= 执行循环 =======================
 
   /** 同一批提交的任务按优先级启动，避免先提交的低优先级任务抢先占满槽位 */
+  // A terminal DB row is not proof that the CLI has restored the worktree files.
+  private executing = new Map<string,Promise<void>>();
+  async drainExecution(id:string) {
+    const fence=this.cli?.writerFence?.(id);
+    if(!fence) throw new Error('没有可确认的 CLI 写进程，未切换');
+    const c=this.controllers.get(id), done=this.executing.get(id);
+    if(!done || !c || c.signal.aborted || !this.slotHandles.get(id)?.held()) throw new Error('原执行未持有 CLI 槽位，未切换');
+    c.abort(); await done;
+    // Do not admit another writer while old CLI descendants still own the directory.
+    while(!fence()) await delay(300);
+  }
   private ready: Task[] = [];
   private readyTimer: ReturnType<typeof setTimeout> | null = null;
   private enqueueReady(task: Task) {
@@ -440,7 +482,10 @@ export class Runtime {
       this.readyTimer = null;
       const batch = this.ready.sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority));
       this.ready = [];
-      for (const t of batch) void this.execute(t.id);
+      for (const t of batch) {
+        const done=this.execute(t.id).finally(()=>this.executing.delete(t.id));
+        this.executing.set(t.id,done);
+      }
     }, 0);
   }
 
@@ -453,10 +498,13 @@ export class Runtime {
     const target = (a: Agent) => ({ runtime: a.runtime || "builtin", model: a.runtime && a.runtime !== "builtin" ? a.cliModel || "" : a.model });
     const route: RunRoute = task.route ?? { host: hostname(), configured: target(base), steps: [] };
     const step = (a: Agent, reason: string) => route.steps.push({ at: new Date().toISOString(), ...target(a), reason });
-    let policy = "";
-    const proposed = this.hooks.agentFor?.(task, base, (why) => { policy = why; }) ?? base;
-    const permitted = [target(base), ...(base.allowedModels ?? [])].some(c => c.runtime === target(proposed).runtime && c.model === target(proposed).model);
-    const configuredRole = base;
+    const staged=this.hooks.stageRoute?.(task);
+    if (staged && !staged.models.length) return this.finish(id,{status:'failed',error:staged.reason});
+    const first=staged?.models[0];
+    const configuredRole=first ? {...base,runtime:first.runtime,cliModel:first.model,allowedModels:staged!.models.slice(1)} : base;
+    let policy = staged?.reason ?? '';
+    const proposed = staged ? configuredRole : this.hooks.agentFor?.(task, base, (why) => { policy = why; }) ?? base;
+    const permitted = [target(configuredRole), ...(configuredRole.allowedModels ?? [])].some(c => c.runtime === target(proposed).runtime && c.model === target(proposed).model);
     const agent = permitted ? proposed : configuredRole;
     if (!permitted) policy = "角色未授权策略模型，保留主模型";
 
@@ -479,7 +527,8 @@ export class Runtime {
       if (this.forceBuiltin && agent.runtime !== "builtin") step({ ...agent, runtime: "builtin" }, "演示模式：由内置模拟器执行");
     }
     if (!adopt && viaCli) {
-      const routed = this.routeCli(agent, new Set(), base);
+      const scanBatch = base.name === 'backlog-scanner' && !!task.boardScope && 'column' in task.boardScope;
+      const routed = this.routeCli(agent, new Set(), configuredRole, scanBatch || staged?.preferFree);
       // 自己的模型本机不可用、兜底里也没有能用的：直接说清楚，不去撞一个注定失败的运行
       if (!routed) {
         this.store.updateTask(id, { route });
@@ -487,12 +536,12 @@ export class Runtime {
       }
       eff = routed ?? agent;
       if (eff.runtime !== agent.runtime || eff.cliModel !== agent.cliModel) {
-        step(eff, this.isDown(agent.runtime, agent.cliModel) ? "启动兜底：原模型仍在避让期" : this.cli?.available?.(agent.runtime, agent.cliModel) === false ? "启动兜底：本机没有可用的原模型" : "排队溢出：改用有空位的兜底模型");
+        step(eff, this.isDown(agent.runtime, agent.cliModel) ? "启动兜底：原模型仍在避让期" : this.cli?.available?.(agent.runtime, agent.cliModel) === false ? "启动兜底：本机没有可用的原模型" : staged?.preferFree ? "本阶段主模型繁忙，使用已授权的空闲模型" : scanBatch ? "扫描主模型繁忙，改用已授权的空闲备用模型" : "排队溢出：改用有空位的兜底模型");
       }
     }
     this.store.updateTask(id, { route });
     // CLI 底座：先排队拿进程槽位，排队期间保持 pending（哨兵不会把它当成卡住）
-    const slotWait = (reason: string | null) => { if (reason) this.resourceWait.set(id, reason); else this.resourceWait.delete(id); };
+    const slotWait = (reason: string | null) => { if (reason) this.resourceWait.set(id, reason); else this.resourceWait.delete(id); this.slotsChanged(); };
     let releaseCli: (() => void) | null = null;
     if (viaCli && this.cli?.acquire) {
       this.emitTask(this.store.updateTask(id, { runtime: eff.runtime, model: eff.cliModel }));
@@ -509,6 +558,7 @@ export class Runtime {
       // 阻塞等待其它任务时可以让出槽位（见 waiting()）
       const cli = this.cli;
       this.slotHandles.set(id, {
+        held: () => releaseCli !== null,
         release: () => { const r = releaseCli; releaseCli = null; r?.(); },
         // 拿回槽位用最高优先级：手上的活做了一半，应先于新任务收尾
         reacquire: async () => { if (!releaseCli) releaseCli = await cli.acquire!(eff.runtime, 1, controller.signal, eff.cliModel, slotWait, stage); },
@@ -683,7 +733,7 @@ export class Runtime {
           output_config: { effort: agent.effort },
           cache_control: { type: "ephemeral" },
         };
-        const response = await this.builtinRequest(agent.model, () => this.createWithRetry(id, () => this.createTolerant(params, controller.signal), controller.signal), task.priority, controller.signal, stage).finally(() => clearInterval(beat));
+        const response = await this.builtinRequest(agent.model, () => this.createWithRetry(id, () => this.createTolerant(params, controller.signal), controller.signal), task.priority, controller.signal, stage, id).finally(() => clearInterval(beat));
 
         inputTokens +=
           response.usage.input_tokens +
@@ -806,7 +856,7 @@ export class Runtime {
     for (const { def, when } of this.extraTools.values()) if (!when || (task && when(task, agent))) tools.push(def);
     if (agent.serverTools.includes("web_search")) tools.push({ type: "web_search_20260209", name: "web_search", max_uses: 5 });
     if (agent.serverTools.includes("web_fetch")) tools.push({ type: "web_fetch_20260209", name: "web_fetch", max_uses: 5 });
-    return tools;
+    return task && this.hooks.readOnlyStage?.(task) ? tools.filter(t=>'name' in t && READ_STAGE_TOOLS.has(t.name)) : tools;
   }
 
   private systemFor(agent: Agent): string {
@@ -838,6 +888,7 @@ export class Runtime {
           // 负责人因此一个工单都读不了（12-01）。精确匹配不到时按不区分大小写再找一次
           const known = [...this.extraTools.keys(), ...external.handlers.keys(), "list_agents", "call_agent", "publish", "read_topic"];
           if (!known.includes(call.name)) { const hit = known.find((k) => k.toLowerCase() === call.name.toLowerCase()); if (hit) call = { ...call, name: hit }; }
+          if (this.hooks.readOnlyStage?.(task) && !READ_STAGE_TOOLS.has(call.name)) throw new Error('本阶段只读');
           const extra = this.extraTools.get(call.name);
           const handler = (extra && (!extra.when || extra.when(task, agent)) ? extra.run : undefined) ?? external.handlers.get(call.name);
           const out: ToolOutput = handler

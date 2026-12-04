@@ -74,6 +74,15 @@ test("负责人无备用授权：排队、策略建议与鉴权失败都不能�
   assert.equal(t.status,"failed"); assert.deepEqual(s.calls.map(c=>c.model),["opus"]);
 });
 
+test('扫描批次主底座满时不等队列堆起来；只用已授权的空闲备用模型',async()=>{
+  const {runtime,store,cli}=setup(()=>null);
+  store.upsertAgent(AgentSchema.parse({name:'backlog-scanner',runtime:'claude-code',cliModel:'opus',allowedModels:[{runtime:'pi',model:'fixture/gpt'}]}));
+  cli.busy=rt=>rt==='claude-code';cli.queued=()=>0;cli.overflow=()=>2;
+  cli.fallbacks=()=>[{runtime:'pi',model:'not-approved'},{runtime:'pi',model:'fixture/gpt'}];
+  const t=await runtime.waitFor(runtime.submit('backlog-scanner','batch',{boardScope:{projectId:'p',column:'todo',issueIds:[1],activity:'扫描'}}).id);
+  assert.equal(t.model,'fixture/gpt');assert.equal(t.route?.configured.model,'opus');
+});
+
 test("providerDown 识别", () => {
   for (const e of [KIMI_BUSY, "429 Too Many Requests", "401 Unauthorized", "Invalid API key · Please run /login", "fetch failed"]) assert.ok(providerDown(e), e);
   for (const e of ["已进行 3 轮仍未通过", "需求不清楚", "agent backend-dev was deleted"]) assert.ok(!providerDown(e), e);

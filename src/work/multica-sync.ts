@@ -36,8 +36,14 @@ export abstract class WorkMultica extends WorkLinear {
           this.save(fresh); imported++;
         } else if (i.multica.status !== r.status) {
           // 双方都改过时优先本次读取的远端变化。未变化的只读快照不能撤销本地运行。
-          i.multica.status = r.status; this.applyRemoteStatus(i, status, `Multica ${i.multica.identifier}`); pulled++;
-        } else if (b.writeBack && i.status !== status) {
+          delete i.multica.scanLocalStatus;
+          i.multica.status = r.status;
+          if(i.status==='in_review' && i.pr?.state==='merged' && i.assignee && i.lifecycleDone && (status==='todo' || status==='in_progress')) {
+            this.save(i);
+            await this.bounceBack(i.id,`Multica ${i.multica.identifier} 被改回 ${r.status}`);
+          } else this.applyRemoteStatus(i,status,`Multica ${i.multica.identifier}`);
+          pulled++;
+        } else if (b.writeBack && i.status !== status && i.multica.scanLocalStatus !== i.status) {
           const sent = i.status;
           await this.multicaClient.setStatus(b, r.id, sent);
           const latest = this.getIssue(i.id);

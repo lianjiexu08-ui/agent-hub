@@ -69,7 +69,7 @@ export const AgentSchema = z.object({
    * 文件与命令类会真的在服务器上读写、执行，按智能体逐个开启。
    */
   builtinTools: z.array(z.enum(OPTIONAL_BUILTIN_TOOL_NAMES)).default([]),
-  /** 运行底座：builtin（Hub 内置循环）或 claude-code / codex / gemini / pi */
+  /** 运行底座：builtin（Hub 内置循环）或 claude-code / codex / gemini / pi / antigravity */
   runtime: z.string().default("builtin"),
   /** CLI 底座使用的模型名（留空为 CLI 默认） */
   cliModel: z.string().default(""),
@@ -142,7 +142,12 @@ export interface RunRoute {
   configured: { runtime: string; model: string };
   steps: { at: string; runtime: string; model: string; reason: string }[];
 }
+// Display-only provenance; never triggers issue lifecycle callbacks. A scan batch is one task/slot, not one per card.
+export type BoardScope = { projectId: string; activity: string } & (
+  { column: 'todo' | 'backlog'; issueIds: number[] } | { issueKey: string }
+);
 export interface Task {
+  boardScope?: BoardScope | null;
   route?: RunRoute | null;
   id: string;
   agent: string;
@@ -245,6 +250,7 @@ export const IssueUpdateSchema = z.object({
 export type IssueUpdate = z.input<typeof IssueUpdateSchema>;
 
 export type HubEvent =
+  | { type: 'board-slots' }
   | { type: "task"; task: Task }
   | { type: "bus"; message: BusMessage }
   | { type: "issue"; issue: Issue }

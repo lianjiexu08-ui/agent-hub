@@ -371,7 +371,7 @@ export class QA implements QAPort {
       const agent = this.store.getAgent("tester") ? "tester" : this.store.listAgents()[0]?.name;
       if (!agent) return this.finish(r, "failed");
       if (r.env === "preview") { this.save(r); void this.startWithPreview(r.id, agent); this.emit(); return; }
-      const t = this.runtime.submit(agent, this.taskInput(r), { source: "qa" as Task["source"], priority: QA_PRIORITY });
+      const t = this.submitQaTask(agent,r);
       r.taskId = t.id;
       this.save(r);
     }
@@ -398,13 +398,18 @@ export class QA implements QAPort {
     r = { ...this.run(id)!, previewUrl: r.previewUrl, env: r.env, browserId: r.browserId, previewError: r.previewError, wait: null };
     // 准备期间被取消了：收拾掉预览
     if (r.status !== "running") { this.previews?.stop(r.id); this.save(r); return; }
-    const t = this.runtime.submit(agent, this.taskInput(r), { source: "qa" as Task["source"], priority: QA_PRIORITY });
+    const t = this.submitQaTask(agent,r);
     r.taskId = t.id;
     this.save(r);
     this.emit();
   }
+  private submitQaTask(agent: string, r: QARun) {
+    return this.runtime.submit(agent,this.taskInput(r),{source:'qa',priority:QA_PRIORITY,
+      boardScope:{projectId:r.projectId,issueKey:r.issueKey,activity:r.stage==='check'?'合并前检查':'测试验收'}});
+  }
   private taskInput(r: QARun) {
     const parts = [`请对工作项 ${r.displayKey ?? r.issueKey}「${r.title}」做验收测试。`];
+    if(this.proj(r.projectId)?.delivery?.mode==='local') parts.push('本地交付只在配置的本地仓库和本地测试环境验证。依赖远端合并、部署或人工现场复测的条目，在原单说明本地证据与远端未验证部分，交人工提测，不为此建单或挂外部依赖。本地能验证的条目照常执行，缺证据不得报通过。');
     if (r.previewUrl) parts.push(`测试环境：${r.previewUrl}（这个工作项分支的本地预览，Hub 刚刚启动，后端为假模型，数据库独立）`);
     else if (r.env && r.env !== "CI" && r.env !== "preview") parts.push(`测试环境：${r.env}`);
     if (r.account) parts.push(`测试账号：${r.account}`);

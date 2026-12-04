@@ -92,9 +92,9 @@ export function providerDown(error: string | null | undefined): boolean {
 
 /** 用不了的模型多久内不再派活：额度按预计恢复时间，其他情况先避开几分钟 */
 export function downUntil(error: string | null | undefined, now = new Date(), strikes = 1): number {
+  if (concurrencyLimited(error)) return +now + 2 * 60_000;
   const q = quotaReset(error, now);
   if (q) return +q;
-  if (/concurren(?:t|cy) (?:request )?limit/i.test(error ?? "")) return +now + 2 * 60_000;
   // 临时故障先避开 3 分钟；一小时内反复出现（第 3 次起）再多避一会儿。
   // 上限只到 5 分钟：网关偶尔连不上是常态，避开太久会让所有用这个模型的智能体一起停工
   if (isTransientError(error)) return +now + (strikes >= 3 ? 5 : 3) * 60_000;
@@ -105,8 +105,8 @@ export function downUntil(error: string | null | undefined, now = new Date(), st
 export function downKind(error: string | null | undefined): string {
   const e = error ?? "";
   if (balanceExhausted(e)) return "余额不足";
+  if (concurrencyLimited(e)) return "并发超限";
   if (quotaReset(e)) return "额度用完";
-  if (/concurren(?:t|cy) (?:request )?limit/i.test(e)) return "并发超限";
   if (/use \/login|log into a provider|not logged in|please run .{0,20}login|no api key/i.test(e)) return "本机未配置该供应商";
   if (/model.{0,20}not (?:found|exist|support)|model_not_found|unknown model|no such model|invalid model/i.test(e)) return "模型不存在";
   if (/\b(401|403)\b|unauthori[sz]ed|forbidden|authentication|invalid.{0,20}api.?key|api.?key.{0,20}invalid|credit balance|access_terminated/i.test(e)) return "鉴权失败";

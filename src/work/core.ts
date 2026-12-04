@@ -11,12 +11,14 @@
 import type { Store } from "../db.ts";
 import type { Runtime } from "../runtime.ts";
 import type { Agent, HubEvent, Task } from "../types.ts";
+import { planFacts, planKey, planSummary, readPlan, stageRouting } from './staged-delivery.ts';
 import { assessRequirement } from "../quality.ts";
 import { priorityRank } from "../priority.ts";
 import { pickDevRole } from "../roles.ts";
 import { type Goal } from "../goals.ts";
 import { type CheckResult, type PlanCriterion, type PlanScope } from "../breakdown.ts";
 import { type Wait } from "../handoff.ts";
+import { opsOnlyReason } from './scan-policy.ts';
 import type { HandoffRow } from "../db.ts";
 import type { Notifier } from "../notify.ts";
 import { type Settings } from "../settings.ts";
@@ -29,20 +31,21 @@ import { machineMemory, memoryState } from "../host-health.ts";
 import { type Onboard } from "../onboard.ts";
 import { randomUUID } from "node:crypto";
 export * from "./model.ts";
-import { ME, PHASE_LABEL, PRIORITY_LABEL, STATUS_LABEL, TERMINAL, WorkError, deliveryOf, requestsRemoteDelivery, flowOf, modelLabel, now, resumePoint, reworkTotal } from "./model.ts";
-import type      { Comment, Hold, Issue, Phase, Project, QAPort} from "./model.ts";
+import { ME, PHASE_LABEL, PRIORITY_LABEL, STATUS_LABEL, TERMINAL, WorkError, deliveryOf, externalFollowUpReason, requestsRemoteDelivery, flowOf, modelLabel, localDeliveryRule, now, resumePoint, reworkTotal } from "./model.ts";
+import type      { Comment, Hold, Issue, LearnEvent, Phase, Project, QAPort, ReviewEvidence} from "./model.ts";
 
 /**
  * Work 的核心：基础读写、交接记录、项目、工作项、执行与生命周期、交付。
  * 其余按领域拆在 src/work/ 下的子类里，一层继承一层，最外层的 Work 在 src/work.ts（对外接口不变）。
  * 成员用 protected 而不是 private：子类在别的文件里，private 跨不过去。
  */
+export interface CostRow { key: string | null; projectId: string | null; agent: string; cost: number; startedAt: string; model: string | null; status: string; sub: boolean }
 export interface IssueInput { projectId: string; title: string; description?: string; status?: string; priority?: number; assignee?: string | null; labels?: string[]; parent?: string | null; github?: boolean; linear?: boolean; hotfix?: boolean; dependsOn?: (string | number)[]; scope?: PlanScope; checks?: PlanCriterion[]; size?: number; goal?: { id: string; index: number } }
 export abstract class WorkCore {
   // —— 由上层子类实现、core 里要调用的方法（见 src/work.ts 的继承链） ——
   /** input.ts */
   protected abstract liveOf(i: Issue, runs: Task[], deps: { key: string; met: boolean }[]): { text: string; tone: "run" | "wait" | "need" | "fail"; title?: string } | null;
-  protected abstract liveDetail(i: Issue, runs: Task[]): { who: string; action: string; since: string; step?: string } | null;
+  protected abstract liveDetail(i: Issue, runs: Task[]): { taskId?: string; who: string; action: string; since: string; step?: string } | null;
   protected abstract newRoundInput(i: Issue): string;
   protected abstract continueInput(i: Issue): string;
   protected abstract rtOf(agent: string, i?: Issue): string;
@@ -51,11 +54,14 @@ export abstract class WorkCore {
   protected abstract boostTarget(agent: string | null | undefined): { runtime: string; model: string } | null;
   protected abstract agentFor(task: Task, agent: Agent, explain?: (reason: string) => void): Agent | null;
   abstract canBoost(i: Issue): boolean;
+  /** sentinel.ts：把这张单后续的运行换成升级模型（已经升级过或没有可升级目标时返回 false） */
+  protected abstract boost(i: Issue, reason: string): boolean;
   protected abstract maybeBoost(i: Issue): void;
   protected abstract testFailures(i: Issue): { cycle: number; run: string; report: string }[];
   /** linear-sync.ts */
   protected abstract canPushLinear(p?: Project): boolean;
   protected abstract linearAutoAllows(i: Issue): boolean;
+  protected abstract linearAllowsContinuation(i: Issue): boolean;
   protected abstract linearAutoOut(i: Issue): boolean;
   abstract linearAutoPass(id: string): Promise<number>;
   protected abstract pushLinearNew(i: Issue): Promise<string | null>;
@@ -75,6 +81,7 @@ export abstract class WorkCore {
   abstract askLead(i: Issue, question: string, asker: string, runId?: string | null): Promise<string>;
   /** sentinel.ts（reconcile 在构造时调用：只用 core 的成员，子类字段此时还没初始化） */
   protected abstract reconcile(): void;
+  protected abstract recoverFinishedReviews(items:Issue[]):Promise<void>[];
   abstract budgetBlockedFor(i: Issue): string | null;
   abstract retryFailed(ref: string): Promise<boolean>;
   /** tools.ts（构造时调用） */
@@ -109,7 +116,7 @@ export abstract class WorkCore {
   qa: QAPort | null = null;
   readonly simulate: boolean;
   /** 等待人确认需求的挂起调用 */
-  /** 正在准备 worktree 的工作项，防止重复启动 */
+  /** 正在准入、同步或准备 worktree 的工作项。领取后才允许越过第一个 await。 */
   protected preparing = new Set<number>();
   /** 续跑提醒次数（按任务） */
   protected nudges = new Map<string, number>();
@@ -125,6 +132,12 @@ export abstract class WorkCore {
     this.simulate = deps.simulate;
     this.memAvailable = deps.simulate ? () => null : () => machineMemory().availableMb;
     runtime.events.on("event", (e: HubEvent) => {
+      if(e.type==='task' && e.task.source==='api' && e.task.collaboration?.activity==='独立评审' && TERMINAL.has(e.task.status)) {
+        const id=e.task.collaboration.issueId;
+        // A reattached CLI has no old waitFor() callback. Wake just this card,
+        // after any live consumer has had its turn; the periodic patrol is the fallback.
+        setImmediate(()=>{const i=this.getIssue(id);if(i) this.recoverFinishedReviews([i]);});
+      }
       if (e.type === "task" && e.task.issueId != null && e.task.parentId === null && TERMINAL.has(e.task.status)) {
         // 收尾（交付评论、负责人审核、等 CI、合并）是异步的：计数，空闲重启要等它处理完
         this.finishing++;
@@ -149,6 +162,22 @@ export abstract class WorkCore {
         const root = task.parentId ? this.store.getTask(task.rootId) ?? task : task;
         const i = root.issueId != null ? this.getIssue(root.issueId) : null;
         if (i) this.addComment(i.id, "system", "system", `↻ ${model} 网络不通（${reason.slice(0, 120)}），${Math.round(waitMs / 1000)} 秒后用同一个模型重试（第 ${n} 次）`, root.id);
+      },
+      readOnlyStage: task => {
+        if (task.agent==='planner' && task.source==='issue' && task.issueId!=null) return !!this.getIssue(task.issueId)?.staged;
+        return task.agent==='code-reviewer' && task.collaboration?.activity==='独立评审' && !!this.getIssue(task.collaboration.issueId)?.staged;
+      },
+      stageRoute: task => {
+        const id=task.issueId ?? task.collaboration?.issueId;
+        if(id==null) return null;
+        const i=this.getIssue(id);
+        const grant=task.source==='issue' && task.agent==='developer' && !task.parentId && this.store.docGet<{projectId:string;issueId:number;runtime:string;model:string}>('execution_handoffs',task.id);
+        if(grant) {
+          const current=i && this.proj(i.projectId)?.delivery?.staged?.execution;
+          const ok=i?.projectId===grant.projectId && i?.id===grant.issueId && i.assignee==='developer' && current?.model===grant.model && current.runtime===grant.runtime;
+          return {models:ok?[{runtime:grant.runtime,model:grant.model}]:[],reason:ok?'人工交接：仅本次执行使用项目执行模型':'项目或执行模型授权已变化'};
+        }
+        return stageRouting(i,task);
       },
       agentFor: (task, agent, explain) => this.agentFor(task, agent, explain),
       fallback: (task, from, to, reason) => {
@@ -219,10 +248,25 @@ export abstract class WorkCore {
   }
   protected waitCache: Map<number, HandoffRow> | null = null;
   /** 当前交接记录（给界面） */
-  protected waitOf(issueId: number) {
+  protected waitOf(issueId: number, root?:Task, review?:{id:string;status:string}, evidence?:ReviewEvidence) {
     this.waitCache ??= new Map(this.store.handoffsOpen().map((h) => [h.issueId, h]));
     const h = this.waitCache.get(issueId);
-    return h ? { nextAction: h.rescue, to: h.to, owner: h.owner, code: h.code, reason: h.reason, since: h.at, due: h.due } : null;
+    if (!h) return null;
+    let reason=h.reason;
+    if(root && h.code.startsWith('phase-')) {
+      const {slot,reason:queue}=this.runtime.taskSlot(root),phase=PHASE_LABEL[h.code.slice(6)] ?? '当前';
+      reason=slot==='busy'?`正在做「${phase}」阶段`:slot==='queued'?`「${phase}」阶段，排队等${queue ?? '运行槽位'}`:`「${phase}」阶段，当前未报告占用模型槽位`;
+    } else if(h.code==='hub-senior-review' || h.code==='stage-review') {
+      if(review && (review.status==='pending' || review.status==='running')) {
+        const {slot,reason:queue}=this.runtime.taskSlot({id:review.id,status:review.status});
+        reason=slot==='busy'?'独立评审正在核验当前提交':slot==='queued'?`独立评审排队等${queue ?? '运行槽位'}`:'独立评审任务当前未报告占槽';
+      } else if(evidence?.reviewTask && !evidence.reviewedSha) {
+        const status=this.store.taskStatus(evidence.reviewTask);
+        reason=status==='completed'?'原评审已结束，等待核对该版本的结论':status==='failed'||status==='cancelled'?'原评审未完成，等待恢复重评':'正在交接独立评审，尚无评审占槽记录';
+      } else if(evidence?.retryAt && Date.parse(evidence.retryAt)<=Date.now()) reason='评审重试期限已到，等待巡检派发（尚未占槽）';
+      else if(h.code==='hub-senior-review') reason='正在交接独立评审，尚无评审占槽记录';
+    }
+    return {nextAction:h.rescue,to:h.to,owner:h.owner,code:h.code,reason,since:h.at,due:h.due};
   }
   // —— 交付用的状态（字段都放在 core：子类字段在基类构造之后才初始化） ——
   /** 正在等 CI 结果的工作项（交付后由 Hub 自动处理，不需要人操作） */
@@ -250,7 +294,7 @@ export abstract class WorkCore {
     if (!this.pin.projs.has(id)) this.pin.projs.set(id, this.store.docGet<Project>("projects", id));
     return this.pin.projs.get(id);
   }
-  protected saveProj(p: Project, change: { source?: "explicit" | "initial-binding"; binding?: boolean } = {}) {
+  protected saveProj(p: Project, change: { source?: "explicit" | "initial-binding"; binding?: boolean; flowScan?: boolean; staged?:boolean; executionMode?:boolean; reviewAlternate?:boolean } = {}) {
     // 编号只增不减：很多地方先读出项目、await 一阵再整对象写回，期间别处新建的单已经把计数器往前推了，
     // 直接写回会把它退回去，后面的单拿到重复编号、共用工作树和分支（OPS-503：一个编号上挂了 20 张单）
     const cur = this.store.docGet<Project>("projects", p.id);
@@ -261,6 +305,10 @@ export abstract class WorkCore {
         p.sync = { ...p.sync, source: cur.sync.source };
       }
       if (!change.binding) p.multica = cur.multica;
+      if (!change.flowScan) p.flowScan = cur.flowScan;
+      if (!change.staged && (p.delivery?.staged || cur.delivery?.staged)) p.delivery={...deliveryOf(p),staged:cur.delivery?.staged};
+      if (!change.reviewAlternate && (p.delivery?.reviewAlternate!==undefined || cur.delivery?.reviewAlternate!==undefined)) p.delivery={...deliveryOf(p),reviewAlternate:cur.delivery?.reviewAlternate};
+      if (!change.executionMode && (p.delivery?.executionMode!==undefined || cur.delivery?.executionMode!==undefined)) p.delivery={...deliveryOf(p),executionMode:cur.delivery?.executionMode};
     }
     this.store.docPut("projects", p.id, p);
     if (this.pin) this.pin.projs.delete(p.id);
@@ -270,11 +318,11 @@ export abstract class WorkCore {
    * 机器忙的时候算几百张单的视图要好几秒，快照中途过期就会把一万多条评论重新解析好几遍（12-02 首页要等 25 秒）。
    * 期间有写入照常失效（save / addComment 会清掉快照）。
    */
-  protected pin: { depth: number; projs: Map<string, Project | undefined>; runs: Map<number, Task[]>; cfg?: ReturnType<Settings["get"]> } | null = null;
+  protected pin: { depth: number; projs: Map<string, Project | undefined>; runs: Map<number, Task[]>; brief: Map<number, Task[]>; views: Map<number, unknown>; briefAll?: Map<number, Task[]>; costs?: CostRow[]; cfg?: ReturnType<Settings["get"]> } | null = null;
   /** 只读用的设置：一次读取期间只解析一次（逐张单判断升级 / 小单时，每次都解析设置要几百毫秒） */
   protected cfg() { return this.pin ? (this.pin.cfg ??= this.settings.get()) : this.settings.get(); }
   reading<T>(fn: () => T): T {
-    this.pin ??= { depth: 0, projs: new Map(), runs: new Map() };
+    this.pin ??= { depth: 0, projs: new Map(), runs: new Map(), brief: new Map(), views: new Map() };
     this.pin.depth++;
     try { return fn(); } finally { if (--this.pin.depth === 0) this.pin = null; }
   }
@@ -285,23 +333,68 @@ export abstract class WorkCore {
    * 这里一次性读出来分组复用，写操作后立刻失效；再加一个很短的 TTL 兜底，
    * 万一有没覆盖到的写入路径，最多陈旧 250ms。
    */
-  protected snap: { at: number; issues: Issue[]; comments: Map<number, Comment[]> } | null = null;
+  protected snap: { at: number; issues: Issue[]; comments: Map<number, Comment[]>; kids: Map<number, Issue[]> } | null = null;
   protected snapshot() {
     const t = Date.now();
-    if (this.snap && (this.pin || t - this.snap.at < 250)) return this.snap;
+    // TTL 只是兜底：写入会就地补进快照（见 snapPatchIssue），正常不会走到这里重建
+    if (this.snap && (this.pin || t - this.snap.at < 2000)) return this.snap;
     const issues = this.store.docList<Issue>("issues");
     const comments = new Map<number, Comment[]>();
     for (const c of this.store.docList<Comment>("comments")) {
       const arr = comments.get(c.issueId);
       if (arr) arr.push(c); else comments.set(c.issueId, [c]);
     }
-    this.snap = { at: t, issues, comments };
+    // 子工作项也预先分好组：view() 里每条单都 filter 一遍全表，500 张单就是 25 万次比较
+    const kids = new Map<number, Issue[]>();
+    for (const i of issues) {
+      if (i.parentId === null || i.parentId === undefined || i.status === "canceled" || i.linear?.hidden) continue;
+      const arr = kids.get(i.parentId);
+      if (arr) arr.push(i); else kids.set(i.parentId, [i]);
+    }
+    this.snap = { at: t, issues, comments, kids };
     return this.snap;
   }
-  protected invalidate() { this.snap = null; this.waitCache = null; this.pin?.runs.clear(); }
+  /**
+   * 写入时只补快照里那一条，不整份丢掉。
+   * 以前每次 save / addComment 都清空快照，哨兵一轮巡检里写几十次评论，就要把 500 个工作项 +
+   * 两万条评论重新解析几十遍（实测哨兵巡检能把单核吃到 85%）。这里就地更新，快照继续有效。
+   */
+  protected snapPatchIssue(i: Issue) {
+    const s = this.snap; if (!s) return;
+    const k = s.issues.findIndex((x) => x.id === i.id);
+    const old = k >= 0 ? s.issues[k] : null;
+    if (k >= 0) s.issues[k] = i; else s.issues.push(i);
+    if (!old || old.parentId !== i.parentId || old.status !== i.status || old.linear?.hidden !== i.linear?.hidden) {
+      if (old) this.snapKidsRemove(old);
+      this.snapKidsAdd(i);
+    }
+    s.at = Date.now();
+    this.pin?.views.delete(i.id);
+  }
+  private snapKidsAdd(i: Issue) {
+    const s = this.snap; if (!s || i.parentId == null || i.status === "canceled" || i.linear?.hidden) return;
+    const arr = s.kids.get(i.parentId) ?? [];
+    if (!arr.some((x) => x.id === i.id)) arr.push(i);
+    s.kids.set(i.parentId, arr);
+  }
+  private snapKidsRemove(old: Issue) {
+    const s = this.snap; if (!s || old.parentId == null) return;
+    const arr = s.kids.get(old.parentId); if (!arr) return;
+    const n = arr.findIndex((x) => x.id === old.id);
+    if (n >= 0) arr.splice(n, 1);
+  }
+  protected snapAddComment(c: Comment) {
+    const s = this.snap; if (!s) return;
+    const arr = s.comments.get(c.issueId);
+    if (arr) arr.push(c); else s.comments.set(c.issueId, [c]);
+    s.at = Date.now();
+  }
+  protected invalidateWait() { this.waitCache = null; }
+  protected invalidate() { this.snap = null; this.waitCache = null; this.pin?.runs.clear(); this.pin?.brief.clear(); this.pin?.views.clear(); if (this.pin) this.pin.costs = undefined; }
+  protected childrenOf(id: number): Issue[] { return this.snapshot().kids.get(id) ?? []; }
   protected issues(): Issue[] { return this.snapshot().issues.filter((i) => !i.linear?.hidden); }
   protected getIssue(id: number): Issue | undefined { return this.store.docGet<Issue>("issues", id); }
-  protected save(i: Issue) { i.updatedAt = now(); this.store.docPut("issues", i.id, i); this.invalidate(); this.queueTrack(i.id); }
+  protected save(i: Issue) { i.updatedAt = now(); this.store.docPut("issues", i.id, i); this.snapPatchIssue(i); this.invalidateWait(); this.queueTrack(i.id); }
 
   /**
    * 工作项编号（给人和智能体看的）：以项目的来源系统为准，不然两边编号对不上——
@@ -318,6 +411,11 @@ export abstract class WorkCore {
   }
   /** Hub 内部编号：工作目录、分支名、验收记录、本机隔离都按它，建好后不再变 */
   hubKey(i: Issue) { return `${this.proj(i.projectId)?.key ?? "?"}-${i.number}`; }
+  /** CLI / QA 需要的窄查询；不要为启动一个进程渲染所有工作项及对话记录。 */
+  workspaceIssue(ref:number|string) {
+    const i=typeof ref==='number'?this.getIssue(ref):this.findByHubKey(ref);
+    return i && !i.linear?.hidden ? {projectId:i.projectId,hubKey:this.hubKey(i)} : null;
+  }
   /** 按 Hub 内部编号找（验收记录、工作目录反查用）：不能走 find，find 优先认来源系统的编号 */
   findByHubKey(hubKey: string): Issue | undefined {
     const m = /^([A-Za-z][A-Za-z0-9]*)-(\d+)$/.exec(hubKey.trim());
@@ -347,19 +445,43 @@ export abstract class WorkCore {
   addComment(issueId: number, author: string, kind: Comment["kind"], body: string, runId: string | null = null): Comment {
     const c: Comment = { id: this.store.nextSeq("comment"), issueId, author, kind, body, runId, createdAt: now() };
     this.store.docPut("comments", c.id, c);
-    this.invalidate();
+    this.snapAddComment(c);
+    this.invalidateWait();
     return c;
   }
   protected runsOf(issueId: number): Task[] {
     const hit = this.pin?.runs.get(issueId);
     if (hit) return hit;
-    const runs = this.store.listTasks({ issueId, rootsOnly: true, limit: 200 }).reverse();
+    // lean：只要元数据，不拉 input / result（一个运行的任务书就几十 KB，几百张单一遍就是几百 MB）
+    const runs = this.store.listTasks({ issueId, rootsOnly: true, limit: 200, lean: true }).reverse();
     this.pin?.runs.set(issueId, runs);
     return runs;
   }
+  /**
+   * 看板卡片只需要运行的元数据（状态、模型、时间、成本、报错），不需要 input / result。
+   * 状态接口一次要给几百张单查一遍，带上大字段就是几百 MB 的字符串白白分配（首页卡十几秒的主因之一）。
+   * 一次读取期间改成一次全量预取再分组：原来每张单一条 SQL，五百张单就是五百条查询（每条几毫秒，加起来上秒）。
+   */
+  protected runsBriefOf(issueId: number): Task[] {
+    if (this.pin) {
+      if (!this.pin.briefAll) {
+        const all = new Map<number, Task[]>();
+        for (const t of this.store.listTasks({ rootsOnly: true, limit: 20000, lean: true })) {
+          const key = t.issueId ?? -1;
+          const arr = all.get(key);
+          if (arr) { if (arr.length < 200) arr.push(t); } else all.set(key, [t]);
+        }
+        // SQL 是 created_at DESC：每张单取最新的 200 条后再反过来（与原来的 limit 200 + reverse 一致）
+        for (const [k, arr] of all) all.set(k, arr.reverse());
+        this.pin.briefAll = all;
+      }
+      return this.pin.briefAll.get(issueId) ?? [];
+    }
+    return this.store.listTasks({ issueId, rootsOnly: true, limit: 200, lean: true }).reverse();
+  }
   private collaborationVersion = -1;
   private collaborations = new Map<number, ReturnType<Store["activeCollaborations"]>>();
-  private collaborationsOf(id: number) {
+  protected collaborationsOf(id: number) {
     if (this.collaborationVersion !== this.store.taskVersion) {
       this.collaborations.clear();
       for (const r of this.store.activeCollaborations()) {
@@ -379,9 +501,21 @@ export abstract class WorkCore {
    * 需要完整正文的地方（详情抽屉、智能体读取）传 full。
    */
   view(i: Issue, full = false) {
+    // 一次读取期间同一张单的视图只算一遍：/api/state 同时要 list() 和 attention()，两边都要每张单的视图，
+    // 不缓存就等于把几百张单的活干两遍（实测占首页一半以上的 CPU）。
+    if (!full && this.pin) {
+      const hit = this.pin.views.get(i.id);
+      if (hit) return hit as ReturnType<WorkCore["buildView"]>;
+      const v = this.buildView(i, false);
+      this.pin.views.set(i.id, v);
+      return v;
+    }
+    return this.buildView(i, full);
+  }
+  private buildView(i: Issue, full: boolean) {
     const p = this.proj(i.projectId);
-    const runs = this.runsOf(i.id);
-    const kids = this.issues().filter((x) => x.parentId === i.id && x.status !== "canceled");
+    const runs = this.runsBriefOf(i.id);
+    const kids = this.childrenOf(i.id);
     const last = runs.at(-1);
     const q = assessRequirement(i);
     const body = i.description ?? "";
@@ -397,6 +531,7 @@ export abstract class WorkCore {
       now: this.liveDetail(i, runs),
       collaborations: this.collaborationsOf(i.id),
       description: full ? body : body.slice(0, 600),
+      ...(p?.delivery?.mode==='local' && (i.status==='backlog' || i.status==='todo') ? {externalFollowUp:this.outsideLocalWork(i,p)} : {}),
       descriptionTruncated: !full && body.length > 600,
       descriptionLength: body.length,
       github: i.github && p?.repo ? { ...i.github, url: `https://github.com/${p.repo.fullName}/issues/${i.github.number}`, repo: p.repo.fullName } : null,
@@ -406,7 +541,7 @@ export abstract class WorkCore {
       /** 这张单的运行实际用过哪些模型；canBoost：还能按质量信号升级一次 */
       models: [...new Set(runs.map(modelLabel).filter(Boolean))], canBoost: this.canBoost(i),
       /** 现在在等谁（交接记录）：to 去向 · owner 具体是谁 · reason 原因 · since 从什么时候 · due 最晚什么时候该有结果 */
-      wait: this.waitOf(i.id),
+      wait: this.waitOf(i.id,runs.find(r=>!TERMINAL.has(r.status)),this.collaborationsOf(i.id).find(r=>r.activity==='独立评审'),i.staged ?? i.localReview),
       /** 上次运行因额度用完失败：预计恢复时间（之后哨兵自动续跑） */
       quotaUntil: last?.status === "failed" && i.status === "todo" ? this.quotaOf(last)?.toISOString() ?? null : null,
       /** 运行已提交但还在等并发槽位 */
@@ -442,6 +577,10 @@ export abstract class WorkCore {
   /** 已经报过的同步错误（按工作项），避免每次运行失败都刷一条评论 */
   protected syncWarned = new Map<number, string>();
   learning = new Set<Promise<unknown>>();
+  /** 待归纳的经验：按「项目 + 负责人」排队，每小时整点一次批处理，避免每张单一条运行把底座槽位占满 */
+  learningQueue = new Map<string, LearnEvent[]>();
+  learningLoaded = false;
+  learnTimer: ReturnType<typeof setTimeout> | null = null;
   /** 负责人巡检：分诊 bug；持续迭代模式下提出改进项 */
   /** 两次例行巡检的最短间隔（测试里调小） */
   patrolGapMs = 30 * 60_000;
@@ -457,6 +596,7 @@ export abstract class WorkCore {
     this.saveProj(fresh);
     Object.assign(p, fresh);
     this.store.docPut("issues", i.id, i);
+    this.snapPatchIssue(i);
     return i;
   }
   list(projectId?: string) { return this.issues().filter((i) => !projectId || i.projectId === projectId).map((i) => this.view(i)); }
@@ -477,6 +617,10 @@ export abstract class WorkCore {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit)
       .map((c) => ({ ...c, key: this.key(its.get(c.issueId)!), title: its.get(c.issueId)!.title }));
   }
+  protected outsideLocalWork(i:Issue,p=this.proj(i.projectId)) {
+    if(p?.delivery?.mode!=='local') return null;
+    return externalFollowUpReason(i) ?? (requestsRemoteDelivery(i.title)?'远端分支回填':null);
+  }
   protected checkAssignee(name: string | null | undefined): string | null {
     if (!name) return null;
     if (!this.store.getAgent(name)) throw new WorkError(`智能体 ${name} 不存在`);
@@ -492,6 +636,7 @@ export abstract class WorkCore {
     const p = this.proj(input.projectId);
     if (!p) throw new WorkError("请先选择项目");
     if (!input.title?.trim()) throw new WorkError("标题不能为空");
+    if(actor!==ME && deliveryOf(p).mode==='local' && externalFollowUpReason(input)) throw new WorkError('本地交付不为远端回填或部署后的人工复测另建工作项，请在原单提测说明中记录');
     if (actor !== ME && deliveryOf(p).mode === "local" && requestsRemoteDelivery(input.title)) throw new WorkError("本地交付不派发远端发布单，请按本地基线验收；发布需求须另行授权");
     const i = this.newIssue(p, {
       title: input.title.trim(), description: input.description ?? "", priority: input.priority ?? 0, labels: input.labels ?? [],
@@ -559,7 +704,7 @@ export abstract class WorkCore {
     if (i.status !== before.status) ch.push(`状态 ${STATUS_LABEL[before.status]} → ${STATUS_LABEL[i.status]}`);
     if (i.assignee !== before.assignee) ch.push(`负责人 ${before.assignee ?? "无"} → ${i.assignee ?? "无"}`);
     if (i.priority !== before.priority) ch.push(`优先级 ${PRIORITY_LABEL[before.priority]} → ${PRIORITY_LABEL[i.priority]}`);
-    if (i.status === "done" && before.status !== "done" && i.pr?.state === "open") await this.merge(i, actor).catch((e) => ch.push(`合并 PR 失败：${e.message}`));
+    if (i.status === 'done' && before.status !== 'done' && i.pr?.state === 'open') await this.merge(i,actor).catch(e=>{if(i.staged || i.localReview) throw e; ch.push(`合并 PR 失败：${e.message}`);});
     this.save(i);
     // 状态或优先级变了就同步到远端；没变时不发请求
     const remote = i.status !== before.status || i.priority !== before.priority ? await this.syncStatusRemote(i) : [];
@@ -606,6 +751,50 @@ export abstract class WorkCore {
     await this.startRun(i, ME);
   }
   stop(ref: string | number) { const r = this.activeRun(this.find(ref).id); if (r) this.runtime.cancel(r.id); }
+
+  private replacing = new Set<string>();
+  /** Operator-only, one exact legacy writer. This does not enroll the issue in staged delivery. */
+  async handoffExecution(pid:string,id:number,oldId:string,runtime:string,model:string) {
+    if(!Number.isSafeInteger(id) || id<=0 || typeof oldId!=='string' || typeof pid!=='string' || typeof runtime!=='string' || typeof model!=='string') throw new WorkError('请选择一张卡片和当前执行运行');
+    const check=()=>{
+      const i=this.getIssue(id), p=this.proj(pid), target=p?.delivery?.staged?.execution;
+      if(!i || i.projectId!==pid || !target || p?.delivery?.mode!=='local' || target.runtime!==runtime || target.model!==model) throw new WorkError('不是本项目配置的执行模型');
+      const old=this.store.getTask(oldId);
+      if(!old || old.id!==this.activeRun(id)?.id || old.agent!=='developer' || old.issueId!==id || old.parentId || old.source!=='issue' || old.status!=='running' || old.model===model && old.runtime===runtime) throw new WorkError('原执行已变化，无需交接');
+      if(i.assignee!=='developer' || i.status!=='in_progress' || i.phase!=='do' || i.lifecycleDone || i.staged || i.boost || i.difficulty?.level==='hard' || i.hold || i.stuck || i.humanBlock || i.pendingQa || i.linear?.hidden) throw new WorkError('不是可接手的普通执行阶段，保留原运行');
+      if(this.runtime.shuttingDown || this.pauseStarts || this.cfg().paused || this.goalPaused(i) || this.memoryLow() || this.budgetBlockedFor(i) || !this.linearAllowsContinuation(i) || this.depsPending(i).length || this.fileBlockers(i).length) throw new WorkError('暂停、资源、依赖、文件或 Linear 范围不允许新执行');
+      if(this.preparing.has(id) || this.hubOps.has(id) || this.qa?.runsFor(this.hubKey(i)).some(q=>['queued','running'].includes(q.status)) || this.store.listTasks({rootId:oldId,limit:1000,lean:true}).some(t=>t.id!==oldId && !TERMINAL.has(t.status))) throw new WorkError('有测试、委派或 Hub 操作正在进行');
+      if(!p.repo || !existsSync(`${this.workspace.dir(p,this.hubKey(i))}/.git`)) throw new WorkError('原工作区不存在，不重建工作区');
+      if(!this.cfg().runtimes[runtime]?.template || this.runtime.cli?.available?.(runtime,model)!==true || this.runtime.downList().some(d=>d.key===`${runtime}|${model}`)) throw new WorkError('项目执行模型不可用，未派发');
+      return {i,old};
+    };
+    const before=check().i, facts=planKey(before), round=before.cycle;
+    await this.runtime.drainExecution(oldId);
+    try {
+      const {i,old}=check();
+      if(i.cycle!==round || planKey(i)!==facts) throw new WorkError('交接期间需求或轮次已改变');
+      const decisions=this.comments(id).filter(c=>c.kind==='lead' || c.kind==='user').slice(-6).map(c=>c.body).join('\n\n');
+      const input=[this.buildInput(i,true),`人工交接原运行 ${oldId}。保留现有改动，先检查 git status、diff 和最近提交；不要覆盖或重做已完成的部分。仍须按已批准的 PRD、自测、Hub QA 和独立评审交付。`,decisions].join('\n\n');
+      this.store.db.exec('BEGIN IMMEDIATE');
+      this.replacing.add(oldId);
+      try {
+        const next=this.runtime.submit(old.agent,input,{source:'issue',issueId:id,priority:old.priority});
+        this.store.docPut('execution_handoffs',next.id,{id:next.id,projectId:pid,issueId:id,from:oldId,runtime,model});
+        this.runtime.cancel(oldId);
+        this.addComment(id,ME,'user',`人工交接执行：${old.model} → ${model}。保留第 ${i.cycle} 轮和原工作区；不改变负责人、测试或评审。原运行 ${oldId}`,next.id);
+        this.store.db.exec('COMMIT');return {task:next.id,from:oldId};
+      } catch(e){this.store.db.exec('ROLLBACK');throw e;} finally {this.replacing.delete(oldId);}
+    } catch(e) {
+      // Drained but no successor. Do not leave a non-existent writer marked running.
+      if(this.store.getTask(oldId)?.status==='running') {
+        this.replacing.add(oldId);
+        try { this.runtime.cancel(oldId); } finally { this.replacing.delete(oldId); }
+        this.addComment(id,'system','system',`人工交接未启动新执行：${(e as Error).message}。保留原工作区和阶段，由交接巡检按当前条件处理。`,oldId);
+        this.track(id,true);this.emit('issue');
+      }
+      throw e;
+    }
+  }
   remove(ref: string | number) {
     const i = this.find(ref);
     const r = this.activeRun(i.id);
@@ -627,7 +816,11 @@ export abstract class WorkCore {
       const leadOff = this.proj(i.projectId)?.lead.mode === "off";
       // 自动恢复两次仍然卡住、已交给人的：不管状态如何都要人看（负责人正在代为决定时除外）。
       // 放在「等提测」判断之前——已合并到本地的单卡住了，不能当成在等测试同学
-      if (i.humanBlock && i.status !== "done" && i.status !== "canceled") out.push({ kind: "human-block", issue: v, text: `阻塞：${i.humanBlock.reason}` });
+      if (i.humanBlock && i.status !== "done" && i.status !== "canceled") {
+        // 纯人工运维动作（轮换密钥、浏览器授权、上线后再验）智能体做不了：只单独标记，不改状态、不派单
+        const ops = opsOnlyReason(i.title, i.description);
+        out.push(ops ? { kind: "ops-only", issue: v, text: `待人工运维：${ops}` } : { kind: "human-block", issue: v, text: `阻塞：${i.humanBlock.reason}` });
+      }
       else if (i.stuck && v.wait?.code === "stuck" && v.wait.to === "human") out.push({ kind: "stuck", issue: v, text: `卡住了：${i.stuck.reason}` });
       else if (this.waitingCi.has(i.id)) continue; // Hub 在等 CI，结果出来后自动审核、合并或拦下，不需要人操作
       else if (i.status === "in_review" && this.waitsForTesting(i)) continue;
@@ -653,7 +846,7 @@ export abstract class WorkCore {
    * 还有测试任务、委派出去的评审 / 审计子任务——主运行结束了它们可能还在跑。
    */
   activeIssueRuns(): number {
-    return this.finishing + ["pending", "running"].reduce((n, status) => n + this.store.listTasks({ status, limit: 1000 }).length, 0);
+    return this.finishing + ["pending", "running"].reduce((n, status) => n + this.store.listTasks({ status, limit: 1000, lean: true }).length, 0);
   }
   /** 此刻真正在干活的工作项（有运行在跑的） */
   activeIssues(): Issue[] { return this.issues().filter((i) => this.activeRun(i.id)); }
@@ -803,9 +996,20 @@ export abstract class WorkCore {
     i.phase = phase;
   }
   /** 开始一次运行。resume = 从当前阶段继续（哨兵重启、需求确认后恢复） */
-  async startRun(i: Issue, by: string, opts: { resume?: boolean; hops?: number } = {}): Promise<Task | null> {
-    if (this.getIssue(i.id)?.linear?.hidden) return null;
-    if (i.humanBlock) return null;
+  async startRun(i: Issue, by: string, opts: { resume?: boolean; hops?: number; scanLocal?: boolean } = {}): Promise<Task | null> {
+    const fresh=this.getIssue(i.id);
+    if (!fresh?.assignee || fresh.linear?.hidden || fresh.humanBlock || ['done','canceled'].includes(fresh.status) || (fresh.staged && fresh.assignee!=='developer')) return null;
+    if ((fresh.status==='backlog' || fresh.status==='todo') && this.outsideLocalWork(fresh)) {
+      if(by===ME) throw new WorkError('该项超出本地交付范围；如有本地缺陷或待补的本地测试，请先明确改动范围');
+      return null;
+    }
+    // Own the entire admission (including remote sync), not just workspace.prepare().
+    if (this.preparing.has(i.id) || this.activeRun(i.id)) return null;
+    this.preparing.add(i.id);
+    try { return await this.startClaimed(fresh,by,opts); }
+    finally { this.preparing.delete(i.id);this.queueTrack(i.id); }
+  }
+  private async startClaimed(i: Issue, by:string, opts:{resume?:boolean;hops?:number;scanLocal?:boolean}):Promise<Task|null> {
     // 暂停流转：什么都不开始（续跑也不），继续时由交接记录接着推
     if (this.settings.get().paused) return null;
     // 开工闸门：被拦下就记 hold（在等什么），同一件事只留言一次；都放行了才清掉
@@ -832,7 +1036,7 @@ export abstract class WorkCore {
     // 同时进行中的工作项上限：每张单都要起开发服务、跑测试，开太多会把机器拖到换页、全都变慢。
     // 续跑（重启恢复、网络重试、哨兵）不占新名额，否则做到一半的单会被卡在外面
     const limit = this.settings.get().concurrency.issues;
-    if (!opts.resume && limit > 0 && this.activeIssues().length >= limit && !this.activeRun(i.id))
+    if (!opts.resume && limit > 0 && new Set([...this.store.activeIssueIds(),...this.preparing]).size > limit)
       return held({ kind: "slot" }, `⏸ 同时进行中的工作项已满（${limit} 个），排队等名额，有单结束就自动开始`);
     // 内存不够：不再开新单，排队（续跑照常，做到一半的单不能卡在外面）
     const memoryReason = !opts.resume && !this.activeRun(i.id) && this.memoryReason();
@@ -848,52 +1052,86 @@ export abstract class WorkCore {
     }
     i.hold = null;
     i.stuck = null;
+    const delivery=this.proj(i.projectId)?.delivery;
+    if (!i.staged && !i.lifecycleDone && !i.session && !i.phases.length && delivery?.mode==='local' && delivery.staged && i.assignee==='developer' && !opts.resume && !i.cycle && !this.store.lastIssueRun(i.id)) {
+      i.staged={lane:'plan',policy:structuredClone(delivery.staged)};
+    }
+    // Sample the project preference at a stage boundary. Never retarget a submitted/active task.
+    if (i.staged) i.staged.executionMode=delivery?.executionMode ?? 'conservative';
+    if (i.staged?.plan && !i.lifecycleDone && i.staged.inputKey!==planKey(i)) {
+      delete i.staged.plan;i.staged.lane='plan';delete i.staged.reviewedSha;
+    }
+    const planning=!!i.staged && !i.staged.plan;
+    if (i.staged && !planning) {
+      if (i.lifecycleDone && i.status==='in_review') return null;
+      i.staged.lane='execute'; delete i.staged.reviewedSha; delete i.staged.reviewTask; delete i.staged.retryAt;
+    }
     // 上次因基础设施原因中断：从中断的阶段继续，不新开一轮（轮次只留给「评审不通过、重来」）
     let resume = !!opts.resume;
-    if (!resume && i.resumeFrom && i.cycle > 0) {
+    if (planning) {
+      i.cycle ||= 1; i.lifecycleDone=false;
+      if (!i.phases.some(r=>r.phase==='plan' && r.result==='active')) this.enterPhase(i,'plan');
+      else i.phase='plan';
+    } else if (!resume && i.resumeFrom && i.cycle > 0) {
       this.enterPhase(i, resumePoint(i.resumeFrom));
       resume = true;
     }
     i.resumeFrom = null;
-    if (!resume || !i.phase) {
+    if (!planning && (!resume || !i.phase)) {
       i.cycle = (i.cycle ?? 0) + 1;
       i.lifecycleDone = false;
       this.enterPhase(i, "do");
     }
     // 旧流程留下的阶段（需求理解 / 计划 / 评审）：单会话流程里都在会话内完成，接着做就是「执行」
-    else if (i.phase && i.phase !== "do" && i.phase !== "test") {
+    else if (!planning && i.phase && i.phase !== "do" && i.phase !== "test") {
       const old = i.phases.findLast((r) => r.result === "active");
       if (old) { old.result = "cancelled"; old.endedAt = now(); old.note = old.note || "改为单会话流程"; }
       this.enterPhase(i, "do");
     }
     i.status = "in_progress";
+    const localScan = !!i.multica && (opts.scanLocal || i.multica.scanLocalStatus === 'todo');
+    if (localScan) i.multica!.scanLocalStatus = i.status;
     this.save(i);
     // 状态变了就同步（Linear 上会显示为 Started）；失败只记录，不影响执行
-    await this.syncStatusRemote(i).catch(() => []);
+    if (!localScan) await this.syncStatusRemote(i).catch(() => []);
     // 先准备好 worktree 再启动：CLI 底座以 worktree 为工作目录，目录不存在会直接启动失败
     if (this.workspace.enabledFor(this.proj(i.projectId), this.store.getAgent(i.assignee!))) {
-      if (this.preparing.has(i.id)) return null;
-      this.preparing.add(i.id);
       this.emit("issue");
       try {
-        // 第一次开工：和准备工作目录同时判断难易，简单的交给小单模型（只判一次，不额外耗时）
-        await Promise.all([this.workspace.prepare(this.proj(i.projectId)!, this.hubKey(i)), opts.resume ? null : this.rateDifficulty(i)]);
+        // 开工前：和准备工作目录同时判断难易，简单的交给小单模型（每张单只判一次；开关打开前就开工过的老单在这里补判）
+        await Promise.all([this.workspace.prepare(this.proj(i.projectId)!, this.hubKey(i)), opts.resume || i.staged ? null : this.rateDifficulty(i)]);
       } catch (e) {
         const cur = this.getIssue(i.id)!;
         const act = cur.phases.findLast((r) => r.result === "active");
         if (act) { act.result = "fail"; act.endedAt = now(); act.note = "准备工作目录失败"; }
         cur.phase = null;
         if (cur.status === "in_progress") cur.status = "todo";
+        if (localScan && cur.multica) cur.multica.scanLocalStatus = cur.status;
         this.save(cur);
-        await this.syncStatusRemote(cur).catch(() => []);
+        if (!localScan) await this.syncStatusRemote(cur).catch(() => []);
         this.addComment(i.id, "system", "system", `✕ 准备工作目录失败，未开始执行：${(e as Error).message}`);
         this.emit("issue");
         return null;
-      } finally {
-        this.preparing.delete(i.id);
       }
     }
-    const cur0 = this.getIssue(i.id) ?? i;
+    const cur0 = this.getIssue(i.id);
+    if (!cur0 || cur0.humanBlock || cur0.linear?.hidden || cur0.status!=='in_progress' || cur0.assignee!==i.assignee || cur0.cycle!==i.cycle || this.cfg().paused || this.activeRun(i.id)) return null;
+    if (planning && cur0.staged) {
+      const f=cur0.staged;
+      f.inputKey=planKey(cur0);
+      const p=this.proj(i.projectId)!;
+      const byDifficulty=f.executionMode==='difficulty' || f.executionMode==='planned';
+      const prompt=[localDeliveryRule(p),`需求理解与规划：${this.key(cur0)}。只读当前代码，禁止修改、派单或汇报执行。`,
+        '以当前已批准的 PRD 版本和验收条款为准；无法确认需求或存在未决冲突时返回 clarify，不要猜。',
+        `需求不清只返回 {"decision":"clarify","question":"缺少什么、要确认什么"}。否则只返回 JSON：{"decision":"ready","difficulty":"simple|normal|hard",${byDifficulty?'':'"highRisk":true或false,'}"reason":"难度依据","scope":"具体实现步骤及涉及的文件","exclude":"不修改什么","acceptance":"可核验的验收条件"}。`,
+        '写细一点，执行方只看这份交接：先读相关实现再写方案，只引用你实际打开过的文件与函数，没读到的不写。scope 要落到具体文件与函数/接口，逐条列出改什么、为什么改，不要停在「某模块」「按既有模式改」这种没法执行的话。exclude 要写明相邻的接口、数据、行为哪些不能变。acceptance 每条都要给出判定方式（命令、用例或可观察结果）与预期结果，不要「功能正常」这类无法判定的说法。',
+        f.executionMode==='planned' ? '复杂单不必为了下放而改标 normal。若需求明确且设计已定，在 ready JSON 里附 design：{"prd":"已核对的 PRD 名称、版本及条款","decision":"已定的设计与关键接口/约束","steps":[{"file":"仓库相对路径（不要通配符）","change":"具体实现步骤"}],"checks":[{"scenario":"可执行的用例或检查","expected":"可判定的预期结果"}],"openDecisions":[]}。交接会直接提供给开发与独立评审。design 同样要细：steps 覆盖每个要动的文件，change 写到函数/签名/分支/边界这一层；checks 既要有正常路径也要有失败与回归，每条都能照着跑；改了接口或数据要写清兼容处理。注意：复杂单（hard）没有 design、或还留着未决设计，会被判为规划不合格退回重规划，连续三次就停下要人补需求。所以要么给出定稿设计（openDecisions 为空），要么直接返回 clarify 把待定问题问清楚；无法验证 PRD、需求待拍板时也返回 clarify，不要编造依据，不要交半成品方案。' : '',
+        byDifficulty ? '执行派单只看实现难度，不要求风险等级。已明确的一处改动或既有模式内实现记 simple/normal；需要复杂算法、跨模块设计或架构取舍才记 hard。不因标题涉及鉴权、资金等领域自动判 hard。保留真实测试与独立复核，不为用某个模型而低估难度。' : '鉴权、迁移、资金、并发、架构改动或风险不明，标为 highRisk。',
+        planFacts(cur0),...this.comments(i.id).filter(c=>c.kind==='lead'||c.kind==='user').slice(-6).map(c=>c.body.slice(-1000))].join('\n\n');
+      if (!this.store.getAgent('planner')) {cur0.status='todo';f.reason='缺少 planner 角色';this.save(cur0);return null;}
+      const t=this.runtime.submit('planner',prompt,{source:'issue',issueId:i.id,priority:i.priority});
+      f.planTask=t.id;delete f.reason;this.save(cur0);this.emit('issue');return t;
+    }
     this.maybeBoost(cur0);
     const prev = this.runsOf(i.id).at(-1);
     const rt = this.rtOf(i.assignee!, cur0);
@@ -911,7 +1149,7 @@ export abstract class WorkCore {
     this.save(cur0);
     const input = continuing ? (carry && !resume ? this.newRoundInput(cur0) : this.continueInput(cur0)) : this.buildInput(cur0, resume);
     const task = this.runtime.submit(i.assignee!, input, { source: "issue", issueId: i.id, hops: opts.hops ?? 0, priority: i.priority });
-    if (!resume) void this.linearHandoff(i.id, "start");
+    if (!resume && !localScan) void this.linearHandoff(i.id, "start");
     this.addComment(i.id, "system", "system", continuing && carry && !resume ? `▶ ${i.assignee} 开始第 ${i.cycle} 轮（由 ${by} 触发，接着上一轮的对话，先说明上一轮错在哪）`
       : continuing ? `▶ ${i.assignee} 接着上次的进度继续「${PHASE_LABEL[(cur0.phase ?? cur0.resumeFrom ?? "do") as keyof typeof PHASE_LABEL]}」（由 ${by} 触发，保留之前的对话，第 ${i.cycle} 轮）`
       : resume ? `▶ ${i.assignee} 从「${PHASE_LABEL[(cur0.phase ?? cur0.resumeFrom ?? "do") as keyof typeof PHASE_LABEL]}」继续（由 ${by} 触发，仍是第 ${i.cycle} 轮）` : `▶ ${i.assignee} 开始执行（由 ${by} 触发），第 ${i.cycle} 轮`, task.id);
@@ -941,7 +1179,33 @@ export abstract class WorkCore {
     const i = this.getIssue(task.issueId!);
     if (!i) return;
     this.nudges.delete(task.id);
-    if (i.humanBlock) { this.emit("issue"); return; }
+    if (this.replacing.has(task.id) || i.humanBlock) { this.emit("issue"); return; }
+    if (i.staged && task.agent==='planner') {
+      const f=i.staged;
+      if (f.planTask!==task.id || f.lane!=='plan' || i.status!=='in_progress' || i.linear?.hidden) return;
+      const plan=task.status==='completed' && f.inputKey===planKey(i) ? readPlan(task.result,f.executionMode) : null;
+      const rec=i.phases.findLast(r=>r.phase==='plan' && r.result==='active');
+      f.reason=plan?.decision==='clarify' ? plan.question : !plan ? '规划没有有效结论或输入已变化，未派执行' : undefined;
+      if (rec) {rec.endedAt=now();rec.result=plan?.decision==='ready'?'pass':plan?.decision==='clarify'?'blocked':'cancelled';rec.note=f.reason ?? planSummary(plan as NonNullable<typeof f.plan>);}
+      i.phase=null;i.status='todo';
+      if (plan?.decision==='ready') {f.plan=plan;f.lane='execute';f.planTries=0;i.resumeFrom='do';i.difficulty={level:plan.difficulty,reason:plan.reason,at:now()};}
+      if (plan?.decision==='clarify') i.humanBlock={at:now(),reason:plan.question};
+      // 规划不合格（没有可执行结论 / 复杂单缺设计交接）就不下放。连续 3 次停下来要人补需求或设计，
+      // 否则它会一直重规划：这里几乎都是需求没理解对，继续自动重试只会白烧模型。
+      if (!plan && f.lane==='plan') {
+        f.planTries=(f.planTries??0)+1;
+        // 连续规划不出可执行结论：先升级模型重规划一次（计数清零重来）；升级过仍不行才停下要人补需求
+        if (f.planTries>=3) {
+          if (this.canBoost(i) && this.boost(i, `规划连续 ${f.planTries} 次没有可执行结论，升级模型重新规划`)) {
+            f.planTries=0;
+            this.addComment(i.id,'system','system',`🧭 规划连续 ${f.planTries+3} 次没有可执行结论，已升级模型重新规划一轮`);
+          } else i.humanBlock={at:now(),reason:`规划连续 ${f.planTries} 次没有可执行的结论（复杂单缺设计交接或方案无法核验），已停下：请补充需求与设计后再重试`};
+        }
+      }
+      this.save(i);this.addComment(i.id,'planner','agent',f.reason ?? planSummary(f.plan!),task.id);this.emit('issue');
+      if (f.plan) await this.startRun(i,'规划交接',{scanLocal:!!i.multica?.scanLocalStatus});
+      return;
+    }
     const key = this.key(i);
     if (task.status !== "failed") i.netRetries = 0;
     if (task.status === "completed" && i.lifecycleDone) {

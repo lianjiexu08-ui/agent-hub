@@ -23,6 +23,7 @@ export interface Wait {
 }
 
 export interface Facts {
+  externalFollowUp?:string|null;
   status: string;
   assignee: string | null;
   phase: string | null;
@@ -51,6 +52,7 @@ export interface Facts {
   stuck: string | null;
   pr: { number: number; state: string; guard: string | null; reviewed: boolean; local: boolean; ciFailing: boolean } | null;
   seniorSkipped: boolean;
+  stageReview?: {reason:string;retryAt?:string;recoverLegacy?:boolean};
   hasRepo: boolean;
   /** 项目负责人是否启用；合并策略是否自动（或已有人批准 / hotfix） */
   lead: string | null;
@@ -123,6 +125,7 @@ function classifyNow(f: Facts): Wait {
   if (f.preparing) return { to: "hub", owner: "prepare", code: "hub-prepare", reason: "正在准备工作目录", dueMin: 15 };
   if (f.qa) return { to: "qa", owner: f.qa.id, code: "qa", reason: f.qa.status === "queued" ? "验收排队中" : "正在验收", dueMin: 45 };
 
+  if(f.externalFollowUp && !f.run && !f.qa && (f.status==='backlog' || f.status==='todo')) return none('outside-local',`${f.externalFollowUp}，本地开发不派单；提测记录归原单`);
   if (f.status === "backlog") return none("backlog", "待规划，还没有开始");
 
   if (f.status === "todo") {
@@ -153,14 +156,16 @@ function classifyNow(f: Facts): Wait {
       return f.prRetried ? human("no-pr", "代码没有提交成 PR，需要你检查分支") : orphan("pr", "生命周期走完了，代码还没有提交成 PR");
     }
     if (f.pr.state === "merged") {
-      if (f.leadAccepted) return none("lead-accepted", "负责人已验收完成，Linear 上留在 In Review 等测试同学提测");
+      if (f.leadAccepted) return none("lead-accepted", "负责人已验收，等待人工提测；通过后由测试同学登记完成");
       if (f.leadAccepts) return orphan("lead-accept", "已合并，应由负责人验收，但没有在进行");
       if (f.needPageQa) return orphan("page-qa", "已合并本地 dev，合并后的页面验收没有通过也没在进行");
       return human("accept", `PR #${f.pr.number} 已合并，等你最终验收`, false);
     }
     if (f.pr.state !== "open") return human("pr-closed", `PR #${f.pr.number} 已关闭，等你处理`, false);
     // 红线：受保护路径、测试 / CI 没过，永远等人，负责人不能代为决定
-    if (f.pr.guard) { const c = guardCode(f.pr.guard); return human(c, `被安全护栏拦下：${f.pr.guard}`, c !== "guard-path" && c !== "guard-ci"); }
+    const recover = f.stageReview?.recoverLegacy && f.pr.guard==='独立评审没有放行' && !f.pr.ciFailing;
+    if (f.pr.guard && !recover) { const c = guardCode(f.pr.guard); return human(c, `被安全护栏拦下：${f.pr.guard}`, c !== "guard-path" && c !== "guard-ci"); }
+    if (f.stageReview && (!f.seniorSkipped || recover)) return {to:'timer',owner:'独立 Review',code:'stage-review',reason:f.stageReview.reason,dueMin:f.stageReview.retryAt ? Math.max(0,(Date.parse(f.stageReview.retryAt)-Date.now())/60000) : 1,rescue:'deliver'};
     if (f.seniorSkipped) return human("guard-size", "资深评审没有放行，等你决定是否合并");
     if (!f.pr.reviewed && f.lead && f.autoMerge) return orphan("deliver", "交付收尾（等 CI、审核、合并）没有在进行");
     if (!f.pr.reviewed && f.lead) return orphan("deliver", "交付后的审核没有在进行");

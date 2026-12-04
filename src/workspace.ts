@@ -14,7 +14,7 @@ const baseOfP = (p: Proj) => p.delivery?.baseBranch || p.repo!.defaultBranch || 
 const isLocal = (p: Proj) => p.delivery?.mode === "local";
 
 /** Hub 运行时写进工作目录的配置文件（含任务令牌）：提交时排除 */
-export const HUB_FILES = [".gemini/settings.json", ".pi/mcp.json"];
+export const HUB_FILES = [".gemini/settings.json", ".pi/mcp.json", ".agents/mcp_config.json"];
 
 /**
  * GitHub 仓库远端地址：不含任何凭据。clone 会把该地址原样写进 .git/config，
@@ -245,7 +245,7 @@ export class Workspace {
    * 安全约束：本机仓库当前必须正检出在基线分支上；有冲突立即 abort，不留半合并状态；不推远端。
    * 本机仓库里与本次改动无关的未提交修改，git 自己会保留；会被覆盖时 git 会拒绝合并。
    */
-  mergeLocal(p: Proj, key: string, localPath: string, base: string, message: string): Promise<{ commit: string | null }> {
+  mergeLocal(p: Proj, key: string, localPath: string, base: string, message: string, expectedHead?: string): Promise<{ commit: string | null }> {
     return this.withRepo(p, async () => {
       if (!existsSync(join(localPath, ".git"))) throw new Error(`${localPath} 不是 git 仓库`);
       const cur = await git(["rev-parse", "--abbrev-ref", "HEAD"], localPath);
@@ -253,6 +253,9 @@ export class Workspace {
       const branch = `agent/${key.toLowerCase()}`;
       const ref = `refs/hub/${key.toLowerCase()}`;
       await git(["fetch", this.dir(p, key), `+refs/heads/${branch}:${ref}`], localPath);
+      if (expectedHead && await git(['rev-parse',ref],localPath)!==expectedHead) {
+        await git(['update-ref','-d',ref],localPath);throw new Error('待合并提交与独立 Review 不一致，需要重新评审');
+      }
       try {
         await git(["-c", "user.name=agent-hub", "-c", "user.email=agent-hub@users.noreply.github.com", "merge", "--no-ff", "-m", message, ref], localPath);
       } catch (e) {

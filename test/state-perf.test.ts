@@ -28,3 +28,15 @@ test("列任务不带对话记录；花销用一次聚合查询算出来", () =>
   assert.equal(costs.get("r0"), 1.5);
   assert.equal(costs.size, 20);
 });
+
+test("状态缓存靠写库版本号失效：读不变、写就变", () => {
+  const store = new Store(":memory:");
+  const v0 = store.writeVersion;
+  store.docList("issues"); store.docGet("issues", 1);           // 只读：版本不动，缓存能复用
+  assert.equal(store.writeVersion, v0);
+  store.docPut("issues", 1, { id: 1, title: "改一下" });
+  assert.equal(store.writeVersion > v0, true, "写库要变版本号");
+  const v1 = store.writeVersion;
+  store.docDelete("issues", 1);
+  assert.equal(store.writeVersion > v1, true, "删库也要变版本号");
+});

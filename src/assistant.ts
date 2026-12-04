@@ -518,7 +518,7 @@ export class Assistant {
     const skills = this.settings.skills().map((s) => `${s.id}（${s.name}：${s.description}）`).join("\n");
     const models = this.settings.get().models.filter((m) => m.enabled).map((m) => m.id).join("、");
     const system = `你在帮用户${input.mode === "edit" ? "调整" : "创建"}一个智能体。边聊边用 update_draft 修改右侧的草稿（只改需要改的字段），需要新技能时在 new_skills 里起草。
-可选模型：${models}；运行底座：builtin、claude-code、codex、gemini、pi（编码任务推荐 claude-code）。
+可选模型：${models}；运行底座：builtin、claude-code、codex、gemini、pi、antigravity（编码任务推荐 claude-code）。
 已有技能：\n${skills}
 名称只能用字母、数字、- 和 _。回复简洁，说明改了什么，并在信息不足时提 1–2 个问题。`;
     const messages: BetaMessageParam[] = [];

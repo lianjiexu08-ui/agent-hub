@@ -65,7 +65,7 @@ export function memAvailableMb(procDir = "/proc"): number | null {
 }
 
 /** 智能体本身（CLI）的进程：不在失控进程之列，结束它等于结束这次运行 */
-const AGENT_CLI = /^(?:\S*\/)?(?:claude|pi|codex|gemini)(?:\s|$)/;
+const AGENT_CLI = /^(?:\S*\/)?(?:claude|pi|codex|gemini|agy)(?:\s|$)/;
 
 /**
  * 列出还在跑的任务拉起的、内存超过 limitMb 的进程（智能体自测起的 vitest、nuxt、浏览器……）。

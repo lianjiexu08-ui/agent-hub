@@ -22,7 +22,7 @@ export abstract class WorkActions extends WorkDeliver {
     void this.qa.wait(runId).then(async (res0) => {
       let res = res0;
       let cur = this.getIssue(id);
-      if (!cur) return;
+      if (!cur || cur.status!=='in_review' || cur.pr?.state!=='merged' || cur.pr.mergedAt!==i.pr?.mergedAt) return;
       const key = this.key(cur);
       if (/已取消/.test(res.note)) return;
       // 没发现缺陷、只是有几条没验完：补验两次；还不行交给项目负责人裁定放行还是退回（不交给人）
@@ -39,7 +39,7 @@ export abstract class WorkActions extends WorkDeliver {
         }
         const j = await this.leadJudgeUnverified(cur, runId, res.note, "合并后页面验收");
         cur = this.getIssue(id);
-        if (!cur) return;
+        if (!cur || cur.status!=='in_review' || cur.pr?.state!=='merged' || cur.pr.mergedAt!==i.pr?.mergedAt) return;
         if (j.pick === "放行") res = { ...res, passed: true, note: `${res.note}；负责人放行${j.byDefault ? "（默认）" : ""}` };
         else res = { ...res, note: `${res.note}\n\n负责人要求：\n${j.reason}` };
       }
@@ -50,7 +50,7 @@ export abstract class WorkActions extends WorkDeliver {
         this.save(cur);
         const pre = cur.phases.findLast((r) => r.phase === "test" && r.result === "pass" && r.qaRun)?.qaRun;
         void this.postTestReport(cur.id, [...(pre ? [{ id: pre, label: "合并前检查（代码层）" }] : []), { id: runId, label: "页面验收（已合并本地 dev）" }]);
-        this.addComment(cur.id, "system", "system", `✓ 页面验收通过：${res.note}。截图在「验收」里这次验收的记录中。等人工提测：提测通过在 Linear 上改为 Done 即完成；不通过在 Linear 上打回并写明问题，会自动退回修复`);
+        this.addComment(cur.id, "system", "system", `✓ 页面验收通过：${res.note}。截图在「验收」里这次验收的记录中。等待人工提测，测试同学通过后在${cur.linear?' Linear ':cur.multica?' Multica ':' Hub '}登记完成，有问题则打回修复`);
         this.notify.push("review", `${key} 已合并本地 dev，页面验收通过，可以提测`, cur.title, key);
         void this.linearHandoff(cur.id, "deliver");
         this.emit("issue");
@@ -155,11 +155,11 @@ export abstract class WorkActions extends WorkDeliver {
       throw e;
     }
     i.pr.guard = null;
-    if (i.pr.local === "local") {
-      // 本地合并只是进了本地开发分支，还要人工提测：停在待审核，不改远端状态，不回收工作区
+    if (i.pr.local === "local" || i.linear || i.multica) {
+      // Code integration and manual testing are separate milestones.
       if (i.status !== "in_review") i.status = "in_review";
       this.save(i);
-      this.addComment(i.id, "system", "system", "已合并到本地，等待人工提测。提测通过后把状态改为「完成」");
+      this.addComment(i.id, "system", "system", "代码已合并，等待人工提测。提测通过后把状态改为「完成」");
       this.emit("issue");
       return;
     }

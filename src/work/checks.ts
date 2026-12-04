@@ -111,6 +111,7 @@ export abstract class WorkChecks extends WorkTools {
   protected async reportPhase(task: Task, input: { phase: Phase; result: "pass" | "fail" | "blocked"; note: string }, signal: AbortSignal): Promise<string> {
     const i = this.getIssue(task.issueId!);
     if (!i) throw new WorkError("工作项不存在");
+    if (i.staged && (task.agent !== 'developer' || i.staged.lane !== 'execute')) throw new WorkError('只有交接后的执行运行可以汇报执行结果');
     if (i.humanBlock) return "已登记人工阻塞，请结束本次运行，等待人工解除。";
     if (input.result === "blocked") {
       if (input.phase !== "do" || i.status !== "in_progress" || i.phase !== "do" || this.activeRun(i.id)?.id !== task.id) throw new WorkError("只有当前执行运行可以上报人工阻塞");

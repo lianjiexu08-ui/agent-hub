@@ -53,10 +53,12 @@ export function buildApi(s: Services) {
   };
   const { store, settings, notifier, work, qa, automation, assistant } = s;
   // 工作项相关的部分一次读完：固定快照，几百张单的视图不重复解析评论（见 WorkCore.reading）
-  const state = async () => ({ ...work.reading(() => ({
+  const heavy = () => work.reading(() => ({
     projects: work.projects(),
     syncLogs: Object.fromEntries(work.projectsRaw().map((p) => [p.id, work.syncLogOf(p.id)])),
     issues: work.list(),
+    boardRuns: s.runtime.boardRuns(),
+    boardProgress: work.boardProgress(),
     agents: store.listAgents(),
     skills: settings.skills(),
     settings: { ...settings.get(), multicaOrigin: settings.multicaConnection()?.origin ?? null },
@@ -89,16 +91,47 @@ export function buildApi(s: Services) {
       env: m.transport === "stdio" ? Object.fromEntries(Object.keys(m.env ?? {}).map((k) => [k, MASK])) : {},
       headers: m.transport === "http" ? Object.fromEntries(Object.keys(m.headers ?? {}).map((k) => [k, MASK])) : {},
     })),
-  })),
+  }));
+  /**
+   * 状态接口的短缓存。一次要算几百张单的完整视图 + 6MB JSON（实测单核要 3-6 秒），
+   * 而前端每个标签页每 4 秒轮询一次、SSE 事件还会再触发一次，不缓存等于把事件循环焊死。
+   * 规则：内容没变（没有写库）就一直复用；写库后最多再复用 5 秒（运行进度允许这点滞后）；
+   * RPC 写操作立刻作废，人点完马上能看到结果。
+   */
+  const STATE_TTL_MS = 8000;
+  let stateCache: { at: number; dirty: boolean; data: Record<string, unknown> } | null = null;
+  /** 后台重算中：同一时间只算一份，别让并发的轮询各算一遍 */
+  let stateRefreshing = false;
+  const refreshState = () => {
+    if (stateRefreshing) return;
+    stateRefreshing = true;
+    setImmediate(() => {
+      try { stateCache = { at: Date.now(), dirty: false, data: heavy() }; }
+      catch (e) { console.warn(`[状态缓存] 后台重算失败：${(e as Error).message}`); }
+      finally { stateRefreshing = false; }
+    });
+  };
+  const state = async () => {
+    // 过期就后台重算，本次先把手上的快照发出去：轮询不能每次都等算完（单次 2-3 秒）
+    if (stateCache && stateCache.dirty) stateCache = { at: Date.now(), dirty: false, data: heavy() };
+    else if (!stateCache) stateCache = { at: Date.now(), dirty: false, data: heavy() };
+    else if (Date.now() - stateCache.at >= STATE_TTL_MS) refreshState();
+    return { ...stateCache.data,
     simulate: s.simulate,
     runtimes: await detectRuntimes(),
     builtinTools: BUILTIN_TOOL_META,
     providerPresets: PRESETS,
     restartPending: s.restartState?.() ?? null,
-    concurrency: { ...s.runtime.concurrency(), supportsModelLimits: true, cli: (s.runtime.cli as { stats?: () => unknown } | null)?.stats?.() ?? {} },
+    concurrency: { ...s.runtime.concurrency(), supportsModelLimits: true, supportsStagedDelivery:true, supportsExecutionMode:true, supportsReviewAlternate:true, cli: (s.runtime.cli as { stats?: () => unknown } | null)?.stats?.() ?? {} },
     /** 暂时用不了、兜底时会避开的底座 + 模型 */
     modelsDown: s.runtime.downList(),
-  });
+    };
+  };
+  /**
+   * 写操作后作废状态缓存：人点了按钮不该还看到几秒前的旧快照，
+   * 所以标脏之后由紧接着的那次拉取同步重算（后台那种滞后只留给运行进度这类自己会刷新的东西）。
+   */
+  const invalidateState = () => { if (stateCache) stateCache.dirty = true; };
 
   const saveAgent = (a: Record<string, unknown>, orig?: string | null) => {
     const v = AgentSchema.parse(a);
@@ -126,6 +159,7 @@ export function buildApi(s: Services) {
     "work.run": (ref) => work.run(ref),
     "work.unblock": (ref, note) => work.unblock(ref, note),
     "work.stop": (ref) => work.stop(ref),
+    "work.handoffExecution": (pid,ref,task,rt,model) => work.handoffExecution(pid,ref,task,rt,model),
     "work.remove": (ref) => work.remove(ref),
     "work.mergePR": (ref, force) => work.mergePR(ref, !!force),
     "work.reReview": (ref) => work.reReview(ref), "work.rerunCi": (ref) => work.rerunCi(ref),
@@ -148,6 +182,8 @@ export function buildApi(s: Services) {
     },
     "work.syncMultica": (id) => work.syncMultica(id),
     "work.syncLinear": (id) => work.syncLinear(id),
+    /** 手动拉取指定 Linear 编号（可带子单）：给导入范围表达不了的「特殊情况」用 */
+    "work.pullLinear": (id, ids, children) => work.pullLinear(String(id), (Array.isArray(ids) ? ids : [ids]).map(String), { children: !!children }),
     "work.linearMembers": (id) => work.linearMembers(id),
     "work.linearMe": () => work.linearMe(),
     "work.linearTeamStates": (id) => work.linearTeamStates(id),
@@ -160,6 +196,8 @@ export function buildApi(s: Services) {
     "qa.rerun": (id) => qa.enqueue(issueOfRun(id), "manual"),
     "work.recheckPage": (key) => work.recheckPage(key),
     "work.healActiveRuns": () => work.healActiveRuns(),
+    "work.cancelSuggestedBacklog": (pid,selection) => work.cancelSuggestedBacklog(String(pid),selection),
+    "work.cancelSuggestedTodos": (pid,selection) => work.cancelSuggestedTodos(String(pid),selection),
     "work.scanBacklog": (pid) => work.scanBacklog(String(pid)),
     "work.hubDefects": () => work.hubDefects(),
     "work.hubDefectSet": (id, status) => work.hubDefectSet(String(id), status === "fixed" || status === "dismissed" ? status : "open"),
@@ -221,7 +259,7 @@ export function buildApi(s: Services) {
     "studio.deleteAgent": (n) => store.deleteAgent(n),
     /** 批量改运行底座：把用 from 的智能体都改成 to（CLI 模型留空，用该 CLI 的默认模型）。返回改了几个 */
     "studio.switchRuntime": (from, to) => {
-      if (!["builtin", "claude-code", "codex", "gemini", "pi"].includes(String(to))) throw new Error(`未知的运行底座 ${to}`);
+      if (!["builtin", "claude-code", "codex", "gemini", "pi", "antigravity"].includes(String(to))) throw new Error(`未知的运行底座 ${to}`);
       const list = store.listAgents().filter((a) => (a.runtime ?? "builtin") === from);
       for (const a of list) store.upsertAgent(AgentSchema.parse({ ...a, runtime: to, cliModel: "" }));
       return list.length;
@@ -270,8 +308,9 @@ export function buildApi(s: Services) {
     const fn = methods[method];
     if (!fn) throw new Error(`未知方法 ${method}`);
     const out = await fn(...args);
+    invalidateState();
     s.runtime.events.emit("event", { type: "work", kind: "rpc" } as never);
     return out ?? { ok: true };
   };
-  return { state, rpc };
+  return { state, rpc, invalidateState };
 }

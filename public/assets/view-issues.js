@@ -172,6 +172,7 @@ function renderIssuesView() { renderBoard(); renderCenter(); }
 setInterval(() => { if (viewActive("center")) renderCenter(); }, 15000);
 
 // ---------- 看板 ----------
+const backlogGrouping = import('./backlog-groups.js');
 let boardPaint = 0, boardCountCache = null, boardCountRequest = null;
 async function boardRunningIds(issues) {
   if (issues.every((i) => Number.isInteger(i.runningRuns))) return new Set(issues.filter((i) => i.runningRuns > 0).map((i) => i.id));
@@ -188,11 +189,12 @@ async function renderBoard() {
   const paint = ++boardPaint;
   renderProjBar();
   const cur = curProject();
+  if (!cur) fill($("#boardCapacity"));
   if (!cur) return fill($("#board"), h("div", { class: "empty-board" },
     h("div", { style: "font-size:15px;font-weight:600;margin-bottom:6px" }, "还没有项目"),
     h("div", { class: "muted", style: "font-size:13px;margin-bottom:14px" }, "项目是工作空间：工作项、看板、负责人和仓库绑定都在项目下面。先创建一个，再往里放任务。"),
     h("button", { class: "primary", onclick: () => openNewProject() }, "创建第一个项目")));
-  const all = await issuesApi.list(cur.id);
+  const [all,{backlogGroup,backlogLabels}] = await Promise.all([issuesApi.list(cur.id),backlogGrouping]);
   const scan = issuesApi.backlogScan(cur.id);
   // 分母是跨项目的并行工作项上限，分子也按全局工作项去重，不受看板筛选影响。
   const cap = settings.get().concurrency.issues;
@@ -200,47 +202,37 @@ async function renderBoard() {
   const running = runningIds?.size ?? null;
   if (paint !== boardPaint) return;
   const q = ui.q.trim().toLowerCase();
-  const collabCounts = new Map();
-  for (const i of all) for (const r of i.collaborations ?? []) if (r.status === "running") collabCounts.set(r.agent, (collabCounts.get(r.agent) ?? 0) + 1);
+  fill($("#boardCapacity"), h('a',{class:'slot-chip',href:'#view=settings&tab=capacity',title:'全平台正在运行主任务的工作项 / 并行工作项上限。同一张单只算一次；不是模型槽位数。'}, running === null ? '全平台工作项数未读到' : `全平台工作项 ${running}/${cap > 0 ? cap : '不限'} 张`));
   const visible = all.filter((i) =>
-    (!q || `${i.key} ${i.title} ${i.description} ${i.labels.join(" ")}`.toLowerCase().includes(q)) &&
+    (!q || `${i.key} ${i.multica?.identifier??''} ${i.linear?.identifier??''} ${i.title} ${i.description} ${i.labels.join(" ")}`.toLowerCase().includes(q)) &&
     (!ui.assignee || (ui.assignee === "__none" ? !i.assignee : i.assignee === ui.assignee)));
   const order = (p) => (p === 0 ? 5 : p);
-  // 按「谁在推进」分列：进行中 = 还在 Hub 手里（含测试、评审、合并进 dev、页面验收，卡片进度条看到哪一步）；
-  // 待审核 = 人的事：等你在 Hub 里验收的排前面，其余等测试同学在 Linear 上提测。状态不变，Linear 同步不受影响
+  // 阶段决定卡片位置；待派、排队、运行是阶段内的状态。投影不写回工单。
   const cols = IS.statuses.filter((s) => ui.showCanceled || s.id !== "canceled");
   const isBlocked = (i) => !!i.humanBlock && !["done", "canceled"].includes(i.status);
-  cols.splice(cols.findIndex((s) => s.id === "in_progress") + 1, 0, { id: "flow-wait", label: "等待推进" });
   cols.push({ id: "human-block", label: "阻塞" });
-  const displayCol = (i) => {
-    if (isBlocked(i)) return "human-block";
-    // 有没有真在跑：优先用服务端逐单的 runningRuns（排队的 pending 不算），拿不到时退回运行列表
-    const isRunning = Number.isInteger(i.runningRuns) ? i.runningRuns > 0 : runningIds?.has(i.id);
-    if (i.status === "in_progress" || (i.status === "in_review" && workStage(i))) return isRunning ? "in_progress" : "flow-wait";
-    return i.status;
-  };
-  const virtual = (s) => s.id === "human-block" || s.id === "flow-wait";
+  const lanes = new Map(visible.map(i=>[i.id,boardWorkLane(i,runningIds)]));
+  const displayCol = i => isBlocked(i) ? 'human-block' : lanes.get(i.id) ? 'in_progress' : i.status;
+  const virtual = s => s.id === 'human-block';
   const inCol = (i, s) => displayCol(i) === s.id;
+  const laneRuns = indexBoardRuns(S.boardRuns, cur.id, visible, displayCol, S.qa?.runs ?? [], !!(q || ui.assignee));
   fill($("#board"), ...cols.map((s) => {
     const items = visible.filter((i) => inCol(i, s)).sort((a, b) => Number(qaQueued(a)) - Number(qaQueued(b)) || Number(myReview(b)) - Number(myReview(a)) || order(a.priority) - order(b.priority) || b.updatedAt.localeCompare(a.updatedAt));
     const mine = s.id === "in_review" ? items.filter(myReview).length : 0;
-    const col = h("div", { class: "bcol", "data-status": s.id },
-      h("div", { class: "bcol-head", title: s.id === "in_progress" ? "本项目有关联任务正在运行的工作项" : s.id === "in_review" ? "开发、检查、评审、合并都走完了，交给人：你在 Hub 里最终验收，或测试同学在 Linear 上提测" : "" },
-        virtual(s) ? h("span", { class: "muted" }, s.id === "human-block" ? "!" : "◷") : sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, items.length),
-        s.id === "in_progress" ? h("a", { class: "slot-chip", href: "#view=settings&tab=capacity", title: "全平台实际运行的工作项 / 并行工作项上限。排队不计入，同一张单只算一次。点击配置上限。" }, h("b", {}, running === null ? "运行数读取失败" : `运行中 ${running}/${cap > 0 ? cap : "不限"}`)) : (() => {
-          // 分开算：真在跑的（runningRuns）和排队等名额的（activeRuns 里除 running 的部分），不再混成一个「运行中」
-          const nRun = items.reduce((k, i) => k + (Number.isInteger(i.runningRuns) ? i.runningRuns : i.activeRuns || 0), 0);
-          const nQueue = items.reduce((k, i) => k + Math.max(0, (i.activeRuns || 0) - (Number.isInteger(i.runningRuns) ? i.runningRuns : i.activeRuns || 0)), 0);
-          if (!nRun && !nQueue) return null;
-          return h("span", { class: "live", style: "font-size:11.5px;font-weight:500;display:inline-flex;gap:8px", title: `这一列：${nRun} 个运行正在跑，${nQueue} 个在排队等名额（排队的不算「进行中」）` },
-            nRun ? h("span", {}, `运行 ${nRun}`) : null, nQueue ? h("span", { class: nRun ? "muted" : "" }, `排队 ${nQueue}`) : null);
-        })(),
-        s.id === "flow-wait" && collabCounts.size ? h("small", { class: "muted bcol-note", title: `项目协作（按运行中的协作任务数统计，含其他列）：${[...collabCounts].map(([agent, n]) => `${agent} ${n}`).join("、")}` }, `⟲ ${[...collabCounts].reduce((n, [, v]) => n + v, 0)}`) : null,
-        s.id === "flow-wait" && items.some(qaQueued) ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "已合并、排队等合并后页面验收（共用 8100，一个一个来），不算在进行中" }, `排队验收 ${items.filter(qaQueued).length}`) : null,
-        s.id === "in_review" && items.length ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "等你：在 Hub 里做最终验收；其余：等测试同学在 Linear 上提测（Done = 完成，打回 = 退回智能体）" }, `需你处理 ${mine}`) : null,
+    const backlog=s.id==='backlog' ? new Map(items.map(i=>[i.id,backlogGroup(i,cur,S.boardProgress?.marks?.[i.id])])) : null;
+    const todo=s.id==='todo' && !!S.boardProgress?.marks;
+    const grouped=s.id==='in_progress' && (cur.delivery?.staged || items.length>0);
+    const col = h("div", { class: backlog ? 'bcol staged-parent backlog-parent' : todo ? 'bcol staged-parent todo-parent' : grouped ? 'bcol staged-parent' : 'bcol', "data-status": s.id },
+      h("div", { class: "bcol-head", title: s.id === "in_progress" ? "按当前环节计卡，包含待派、重试和排队；张数不等于正在运行或占槽数。" : s.id === "in_review" ? "等待交付裁定、合并或最终验收；谁接手、还缺什么见卡片。" : "" },
+        virtual(s) ? h("span", { class: "muted" }, "!") : sicon(s.id), h("span", {}, s.label), h("span", { class: "count" }, `${items.length} 张`),
+        s.id === "in_review" && items.some(qaQueued) ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "已合并、排队等合并后页面验收（共用 8100，一个一个来），不算在进行中" }, `排队验收 ${items.filter(qaQueued).length}`) : null,
+        s.id === "in_review" && items.length ? h("span", { class: "muted", style: "font-size:11.5px;font-weight:400", title: "只统计当前确实需要你处理的卡；交付收尾和验收队列不计入。" }, `需你处理 ${mine}`) : null,
         s.id === "backlog" ? scanHead(scan, items.length) : null,
         virtual(s) ? null : h("button", { class: "icon-btn", title: `在「${s.label}」新建`, onclick: () => openCreate({ status: s.id }) }, "+")),
-      h("div", { class: "bcol-body" }, items.length ? items.map((i) => issueCard(i, s.id === "flow-wait" ? { lead: cur.lead?.mode === "off" ? null : cur.lead?.agent } : null)) : h("div", { class: "bcol-empty" }, q || ui.assignee ? "没有匹配的工作项" : s.id === "flow-wait" ? "没有等待推进的工作项" : s.id === "human-block" ? "没有需要人工介入的工作项" : s.id === "in_review" ? "交付完、等你验收或等提测的会出现在这里" : "拖拽卡片到这里")));
+      s.id==='todo' && !todo ? h('small',{class:'stage-who'},'未收到扫描分类，显示全部待办') : null,
+      columnSlotStrip(cur.id, s.id, s.label, laneRuns.get(s.id) ?? [], Array.isArray(S.boardRuns)),
+      columnProgressStrip(S, cur, s.id, s.label, items, laneRuns.get(s.id) ?? [], backlog ? i=>backlogLabels[backlog.get(i.id)] : null),
+      backlog ? backlogLanes(cur,items,backlog,backlogLabels,S.boardProgress,!!(q||ui.assignee)) : todo ? todoLanes(cur,items,S.boardProgress,!!(q||ui.assignee)) : grouped ? stagedLanes(items,laneRuns.get(s.id)??[],lanes) : h("div", { class: "bcol-body" }, items.length ? items.map(i => issueCard(i)) : h("div", { class: "bcol-empty" }, q || ui.assignee ? "没有匹配的工作项" : s.id === "human-block" ? "没有需要人工介入的工作项" : s.id === "in_review" ? "交付完、等你验收或等提测的会出现在这里" : "拖拽卡片到这里")));
     col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("over"); });
     col.addEventListener("dragleave", (e) => { if (!col.contains(e.relatedTarget)) col.classList.remove("over"); });
     col.addEventListener("drop", (e) => {
@@ -252,6 +244,78 @@ async function renderBoard() {
       if (it && !isBlocked(it) && !virtual(s) && it.status !== s.id && !inCol(it, s)) issuesApi.update(k, { status: s.id }).catch(fail);
     });
     return col;
+  }));
+}
+// A group is a view of the already-filtered backlog, never an assignment, remote transition or cancellation.
+function backlogLanes(project,items,groups,labels,data,filtered) {
+  const marks=data?.marks;
+  const lanes=Object.entries(labels).flatMap(([key,label])=>{
+    const cards=items.filter(i=>groups.get(i.id)===key);
+    if (key==='other' && !cards.length) return [];
+    return [h('section',{class:'stage-lane','aria-label':label,'data-backlog-group':key},
+      h('div',{class:'bcol-head'},label,h('small',{class:'count'},`${cards.length} 张`),key==='cancel'?suggestedCancelButton(project,data,'backlog',cards,true):null),
+      h('div',{class:'bcol-body'},key==='cancel' && cards.length && !data?.supportsCancelBacklog?h('small',{class:'stage-who'},'需加载新版后端才能取消'):null,cards.length ? cards.map(i=>{
+        const mark=marks?.[i.id];
+        const note=key==='evidence' && mark?.kind==='recheck' ? '引用的前置已满足；外部证据仍待复核' :
+          key==='deps' ? (i.deps??[]).filter(d=>d.met===false).map(d=>d.key).join('、') :
+          key==='other' && !marks ? '未收到扫描分类' : '';
+        return h('div',{},note?h('small',{class:'stage-who'},note):null,issueCard(i));
+      }) : h('div',{class:'bcol-empty'},filtered?'没有匹配的工作项':'暂无工作项')) )];
+  });
+  return h('div',{class:'staged-lanes backlog-lanes'},lanes);
+}
+const cancelingSuggestions=new Set();
+function suggestedCancelButton(project,data,stage,cards,bulk) {
+    const backlog=stage==='backlog',label=backlog?'待规划':'待办';
+    const supported=backlog?data?.supportsCancelBacklog:data?.supportsCancelSuggested;
+    const selection=cards.map(i=>({id:i.id,token:data?.marks?.[i.id]?.cancelToken}));
+    const disabled=!supported || !cards.length || cards.length>500 || selection.some(x=>!x.token) || cancelingSuggestions.has(project.id);
+    const title=!supported?'加载新版后端后可取消':cards.length>500?'请先缩小筛选范围':bulk?`仅取消当前筛选下建议取消的 Hub ${label}`:'只取消这张 Hub 待办';
+    return h('button',{type:'button',class:'todo-cancel-action',title,disabled,'aria-label':bulk?'一键取消本栏':`取消 ${cards[0].key}`,onclick:async e=>{
+      e.stopPropagation();if(disabled || cancelingSuggestions.has(project.id)) return;
+      const refs=cards.map(i=>i.multica?.identifier||i.key);
+      if(!confirm(`确认仅在 Hub 取消${bulk?'当前筛选下的':'这'} ${cards.length} 张${label}卡片？\n${refs.slice(0,12).join('、')}${refs.length>12?' 等':''}\n卡片与历史保留，不修改远端原单。建议已变或已被接手的卡片将跳过。`)) return;
+      cancelingSuggestions.add(project.id);e.currentTarget.disabled=true;
+      try {
+        const r=await act(backlog?'work.cancelSuggestedBacklog':'work.cancelSuggestedTodos',project.id,selection);
+        const reasons=[...new Set(r.skipped.map(x=>x.reason))].join('；');
+        toast(`已取消 ${r.canceled.length} 张${r.skipped.length?`，跳过 ${r.skipped.length} 张：${reasons}`:''}`,r.skipped.length?'review':'ok');
+      } catch(err){fail(err);} finally{cancelingSuggestions.delete(project.id);void renderBoard();}
+    }},bulk?'一键取消本栏':'取消');
+}
+function todoLanes(project,items,data,filtered) {
+  const regular=[], cancel=[];
+  for(const i of items) (data.marks[i.id]?.kind==='cancel'?cancel:regular).push(i);
+  const cancelButton=(cards,bulk)=>suggestedCancelButton(project,data,'todo',cards,bulk);
+  const lane=(label,cards,suggested)=>h('section',{class:'stage-lane','aria-label':label},
+    h('div',{class:'bcol-head'},label,h('small',{class:'count'},`${cards.length} 张`),suggested?cancelButton(cards,true):null),
+    h('div',{class:'bcol-body'},suggested && !data.supportsCancelSuggested && cards.length?h('small',{class:'stage-who'},'需加载新版后端才能取消'):null,
+      cards.length?cards.map(i=>issueCard(i,suggested?cancelButton([i],false):null)):h('div',{class:'bcol-empty'},filtered?'没有匹配的工作项':'暂无工作项')));
+  return h('div',{class:'staged-lanes todo-lanes'},lane('常规待办',regular,false),lane('建议取消',cancel,true));
+}
+// Card, lane count and linked task rows all use the same placement. Never infer a model here.
+function boardWorkLane(i,runningIds) {
+  if (i.humanBlock || ['done','canceled'].includes(i.status)) return null;
+  const stage=i.staged?.lane, code=i.wait?.code;
+  if (i.status==='in_review') {
+    if (i.pr?.state==='merged') return null; // Post-merge QA/acceptance is not independent code review.
+    const review=i.collaborations?.some(r=>r.activity==='独立评审' && ['running','pending'].includes(r.status));
+    if (i.pr?.state==='open' && (code==='stage-review' || review || (stage==='review' && !i.pr.guard && !i.seniorSkipped))) return 'review';
+  }
+  const running=Number.isInteger(i.runningRuns) ? i.runningRuns>0 : runningIds?.has(i.id);
+  const retry=i.assignee && i.runs>0 && (code==='retry' || code==='quota');
+  if (i.status!=='in_progress' && !running && !(i.activeRuns>0) && !(i.status==='todo' && retry) && !(i.status==='in_review' && code==='orphan-start')) return null;
+  if (stage==='plan' || ['plan','understand'].includes(i.phase ?? i.resumeFrom)) return 'plan';
+  return i.phase==='review' ? 'review' : 'execute';
+}
+function stagedLanes(items, runs, lanes) {
+  return h('div',{class:'staged-lanes'}, [['plan','需求理解与规划'],['execute','执行'],['review','独立 Review']].map(([id,label])=>{
+    const cards=items.filter(i=>lanes.get(i.id)===id);
+    return h('section',{class:'stage-lane','aria-label':label},h('div',{class:'bcol-head'},label,h('small',{class:'count'},`${cards.length} 张`)),
+      h('div',{class:'bcol-body'},cards.length?cards.map(i=>{
+        const row=runs.find(r=>r.issue?.id===i.id && !r.parentId && (id==='review'?r.activity==='独立评审':r.rootSource==='issue'));
+        return h('div',{},h('small',{class:'stage-who'},row ? `${row.slot==='busy'?'运行中':row.slot==='queued'?'排队 · 拟用':'未占槽'} · ${row.model||'模型未上报'}` : i.wait?.code==='stage-review' ? (i.localReview?.retryAt || i.staged?.retryAt ? '待重试 · 尚未派发' : '待派评审') : i.wait?.reason || i.staged?.reason || '等待阶段交接', !i.staged?' · 原流程':null),issueCard(i));
+      }):h('div',{class:'bcol-empty'},'暂无工作项')));
   }));
 }
 const WAIT_TO = { agent: "智能体", qa: "验收", hub: "Hub", deps: "依赖", timer: "定时", human: "你", none: "" };
@@ -272,7 +336,7 @@ function collaborationLines(i) {
 }
 /** Multica 来源标记：和 Linear 的 OPS 编号区分开（两个平台编号可能重名） */
 const mcTag = (m) => m ? h("span", { class: "gh mc", title: `Multica ${m.identifier}${m.status ? ` · ${m.status}` : ""}` }, "◈", m.identifier) : null;
-function issueCard(i, follow = null) {
+function issueCard(i, action = null) {
   return h("div", {
       class: `icard${i.live?.tone === "run" ? " running" : ""}${i.status === "done" ? " done" : ""}${ui.openKey === i.key ? " sel" : ""}`,
       draggable: "true",
@@ -281,11 +345,11 @@ function issueCard(i, follow = null) {
       onclick: () => openIssue(i.key),
     },
     h("div", { class: "icard-top" }, prio(i.priority), h("span", { class: "ikey" }, i.key),
-      h("span", { style: "margin-left:auto" }, avatar(i.assignee))),
+      h("span", { style: "margin-left:auto" }, avatar(i.assignee)), action),
     h("div", { class: "ititle" }, i.title),
     deliveryLine(i), collaborationLines(i),
     scanMark(i),
-    follow ? h("div", { class: "iwait follow" }, h("b", {}, follow.lead ? `跟进负责人：${follow.lead}` : "未启用项目负责人"), h("span", {}, i.wait?.code === "hub-lead-decide" ? "正在决策" : i.wait?.nextAction === "lead" ? "下一步：负责人决策" : i.wait?.code?.startsWith("orphan") ? "下一步：Hub 恢复运行" : "下一步：等当前步骤返回"), i.wait?.due ? h("small", {}, `检查期限 ${new Date(i.wait.due).toLocaleTimeString()}`) : null) : null,
+    i.wait?.due && !['done','canceled'].includes(i.status) ? h('div',{class:'iwait follow'},h('b',{},i.wait.owner || '交接'),h('span',{},`检查期限 ${new Date(i.wait.due).toLocaleTimeString()}`)) : null,
     i.now && i.wait?.to === "agent" ? h("div", { class: "inow", title: `${i.now.who}${i.now.step ? ` · ${i.now.step}` : ""}\n${i.now.action}` },
       h("span", { class: "spin" }), h("b", {}, i.now.who), h("span", { class: "act" }, i.now.action),
       h("span", { class: "el", "data-since": i.now.since }, elapsed(i.now.since))) : null,

@@ -187,6 +187,35 @@ export class Linear {
     return out;
   }
 
+  /**
+   * 按编号（OPS-401）取单个 issue，可连带子单。
+   * 用途：导入范围之外的「特殊情况」需要人手动拉进看板，不能为了几个单把整个团队都导进来。
+   */
+  async issueByIdentifier(identifier: string, opts: { children?: boolean } = {}): Promise<{ issue: LinearIssue; children: LinearIssue[] } | null> {
+    const m = /^([A-Za-z][A-Za-z0-9]*)-(\d+)$/.exec(identifier.trim());
+    if (!m) return null;
+    const teamKey = m[1].toUpperCase();
+    const number = Number(m[2]);
+    type Node = Omit<LinearIssue, "labels"> & { labels: { nodes: { name: string }[] } };
+    const fields = `id identifier title description priority url updatedAt trashed archivedAt state { id name type position } creator { id name } assignee { id name } labels { nodes { name } }`;
+    const d = await this.gql<{ issues: { nodes: Node[] } }>(
+      `query IssueByNumber($filter: IssueFilter) { issues(first: 1, includeArchived: true, filter: $filter) { nodes { ${fields} } } }`,
+      { filter: { number: { eq: number }, team: { key: { eq: teamKey } } } },
+    );
+    const first = d.issues.nodes[0];
+    if (!first) return null;
+    const pick = (x: Node): LinearIssue => ({ ...x, labels: x.labels.nodes.map((l) => l.name) });
+    let children: LinearIssue[] = [];
+    if (opts.children) {
+      const c = await this.gql<{ issue: { children: { nodes: Node[] } } | null }>(
+        `query IssueChildren($id: String!) { issue(id: $id) { children(first: 100, includeArchived: true) { nodes { ${fields} } } } }`,
+        { id: first.id },
+      );
+      children = (c.issue?.children.nodes ?? []).map(pick);
+    }
+    return { issue: pick(first), children };
+  }
+
   async createIssue(input: { teamId: string; title: string; description?: string; priority?: number; stateId?: string; parentId?: string; assigneeId?: string }): Promise<LinearIssueRef> {
     const d = await this.gql<{ issueCreate: { success: boolean; issue: LinearIssueRef | null } }>(
       `mutation IssueCreate($input: IssueCreateInput!) {

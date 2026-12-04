@@ -22,7 +22,7 @@ function workStage(i) {
   if (i.status === "in_progress") return i.phase === "test" || i.phase === "review" ? "accept" : "do";
   // 待审核：Hub 或验收还在处理（交付收尾、合并、页面验收……）就还在验收段；
   // 其余是人的事：等你在 Hub 里验收（myReview），或等测试同学在 Linear 上提测
-  if (i.status === "in_review" && i.wait && (i.wait.to === "qa" || i.wait.to === "hub" || i.wait.to === "agent" || i.wait.code?.startsWith("orphan"))) return "accept";
+  if (i.status === "in_review" && i.wait && (i.wait.to === "qa" || i.wait.to === "hub" || i.wait.to === "agent" || i.wait.code==='stage-review' || i.wait.code?.startsWith("orphan"))) return "accept";
   return null;
 }
 /**
@@ -39,6 +39,8 @@ function deliveryState(i) {
   const attention = !w && S.attention?.find((a) => a.issue.key === i.key);
   const human = w ? w.to === "human" : !!attention;
   let text = w?.reason || attention?.text || i.live?.text || statusOf(i.status).label;
+  if (i.status==='in_review' && i.pr?.state==='open' && (i.staged?.rejectedKey || i.localReview?.rejectedKey) && i.pr.guard && !i.leadAccepted) text=`评审退回 · ${text}`;
+  if (i.status==='in_review' && i.pr?.state==='merged' && (w?.code==='lead-accepted' || i.leadAccepted)) text=`已合并 · 等人工提测${i.linear?'（Linear）':i.multica?'（Multica）':''}`;
   if (w?.to === "qa" && i.pr?.state === "merged") text = /排队/.test(w.reason) ? "已合并，页面验收排队中" : "已合并，正在做页面验收";
   if (w?.code === "phase-do" && !/排队/.test(text) && i.phases?.some((p) => p.cycle === i.cycle && p.phase === "test" && p.result === "fail")) text = "检查未通过，已交回执行会话修改";
   return { human, text };

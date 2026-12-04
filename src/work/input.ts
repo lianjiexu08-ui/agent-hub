@@ -10,6 +10,7 @@ import type { Task } from "../types.ts";
 import { AREA_SKILLS, devArea } from "../roles.ts";
 import { DEFAULT_SKILLS } from "../settings.ts";
 import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
+import { planSummary } from './staged-delivery.ts';
 import { WorkActions } from "./actions.ts";
 
 import { FLOW_SKILL, type Issue, deliveryOf, localDeliveryRule, PHASE_LABEL, PRIORITY_LABEL, SINGLE_GUIDE, WAITING_FOR_SOMEONE } from "./core.ts";
@@ -68,8 +69,8 @@ export abstract class WorkInput extends WorkActions {
 ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认后才能合并。只有需求确实需要时才改这些文件；不要对它们跑格式化、调整缩进或换行、做与需求无关的整理。确实需要改时，在汇报里说明改了什么、为什么。`);
     // 五个步骤写在技能里（界面上可以改）；被删了就用内置的那份
     const flow = this.settings.skill(FLOW_SKILL) ?? DEFAULT_SKILLS.find((x) => x.id === FLOW_SKILL);
-    if (flow) parts.push(flow.instructions);
-    parts.push(SINGLE_GUIDE);
+    if (i.staged?.plan) parts.push('## 已完成规划 → 执行交接', planSummary(i.staged.plan), '按上述范围实现并自测，完成后 report_phase(do)。Hub 独立执行 QA 和 Review，不要另起重复的规划或评审。');
+    else { if (flow) parts.push(flow.instructions); parts.push(SINGLE_GUIDE); }
     // 交付前 Hub 在工作目录里跑的验证命令：告诉智能体，让它汇报前自己先跑同一条
     const dv = deliveryOf(p), verify = dv.testCmd?.trim();
     if (verify && (dv.precheck !== false || dv.ci === "local")) parts.push(`## 验证命令\n你汇报 report_phase(phase="do") 后，Hub 会在工作目录里执行：\n\`\`\`\n${verify}\n\`\`\`\n退出码 0 才算通过。汇报前自己先跑一遍。`);
@@ -81,7 +82,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (task.issueId == null || task.parentId !== null) return null;
     const i = this.getIssue(task.issueId);
     // 正在等人回答（需求确认等）时不催
-    if (!i || i.humanBlock || i.lifecycleDone || !i.phase) return null;
+    if (!i || i.humanBlock || i.lifecycleDone || !i.phase || (i.staged && task.agent==='planner')) return null;
     const n = (this.nudges.get(task.id) ?? 0) + 1;
     this.nudges.set(task.id, n);
     if (n > 3) return null;
@@ -99,6 +100,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
   protected systemExtra(task: Task, agent: { skills?: string[] }): string {
     // 工作项的主运行：按这张单属于哪一块（前端 / 后端 / 运维）加挂对应技能，正文常驻
     const i = task.issueId != null && task.parentId === null ? this.getIssue(task.issueId) : null;
+    if (i?.staged && task.agent==='planner') return '\n\n只读规划任务，仅输出要求的 JSON，不修改代码或工作项、不调用 report_phase。';
     const area = i ? devArea(i) : null;
     const extra = (area ? AREA_SKILLS[area] ?? [] : []).filter((id) => !(agent.skills ?? []).includes(id));
     const all = [...(agent.skills ?? []), ...extra].map((id) => this.settings.skill(id)).filter(Boolean)
@@ -118,8 +120,9 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     const active = runs.filter((r) => !TERMINAL.has(r.status));
     const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "queued" || r.status === "running");
     if (active.length) {
-      const queued = active.every((r) => r.status === "pending");
-      if (queued) return { text: "排队中", tone: "wait", title: "并发已满，按优先级等待" };
+      const slots=active.map(r=>this.runtime.taskSlot(r));
+      if (slots.every(s=>s.slot==='queued')) return {text:'排队中',tone:'wait',title:slots.find(s=>s.reason)?.reason ?? '已提交，等待运行槽位'};
+      if (qa && slots.every(s=>s.slot==='idle')) return {text:qa.status==='queued'?'验收排队':'验收中',tone:'wait',title:'开发运行未占模型槽'};
       return { text: i.phase ? `${PHASE_LABEL[i.phase]}中` : "执行中", tone: "run" };
     }
     if (qa) return qa.status === "running" ? { text: "验收中", tone: "run" } : { text: "验收排队", tone: "wait", title: "共用测试环境，一次只跑一个" };
@@ -142,7 +145,11 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     if (i.status === "todo" && last?.status === "completed" && !i.lifecycleDone && i.assignee)
       return { text: "等待续跑", tone: "wait", title: `上次运行没有走完生命周期就结束了，哨兵会从「${PHASE_LABEL[(i.resumeFrom ?? "do") as keyof typeof PHASE_LABEL] ?? "中断处"}」自动重试` };
     if (i.status === "in_review" && this.waitingCi.has(i.id)) return { text: "等 CI", tone: "wait", title: `等 GitHub 上的 CI 跑完${i.pr?.ci?.pending?.length ? `（${i.pr.ci.pending.join("、")}）` : ""}，之后自动审核、合并` };
-    if (i.status === "in_review" && this.seniorRunning.has(i.id)) return { text: "资深评审中", tone: "wait", title: `${this.settings.guard().reviewer?.agent ?? "资深评审"} 正在评审整个 PR，通过后自动合并` };
+    if (i.status === 'in_review' && this.seniorRunning.has(i.id)) {
+      const r=this.collaborationsOf(i.id).find(r=>r.activity==='独立评审');
+      const s=r ? this.runtime.taskSlot(r) : null;
+      return {text:s?.slot==='busy'?'独立评审中':s?.slot==='queued'?'评审排队':'评审交接中',tone:s?.slot==='busy'?'run':'wait',title:s?.reason ?? '独立评审通过与否以当前提交的结论为准'};
+    }
     if (i.status === "in_review" && i.pr?.guard && i.pr.state === "open") return { text: "等你确认合并", tone: "need", title: i.pr.guard };
     if (i.status === "in_review" && i.pr?.local === "local" && i.pr.state === "merged") return { text: "待提测", tone: "wait", title: "已合并本地开发分支，等人工提测" };
     if (i.status === "todo" && i.assignee && !last) return { text: "待开始", tone: "wait" };
@@ -152,7 +159,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
    * 运行中的这张单此刻在做什么：取最深一层还在跑的任务（比如开发正在等 code-reviewer，就看 code-reviewer），
    * 读它对话记录里最后一步——调用了什么工具、或者最后说了什么。验收中的单看当前用例与最后一步浏览器操作。
    */
-  protected liveDetail(i: Issue, runs: Task[]): { who: string; action: string; since: string; step?: string } | null {
+  protected liveDetail(i: Issue, runs: Task[]): { taskId?: string; who: string; action: string; since: string; step?: string } | null {
     const root = runs.find((r) => !TERMINAL.has(r.status));
     const qa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "running") as
       { cases: { id: string; title: string; status: string | null; steps: { desc: string; cmd: string; at?: string }[] }[]; startedAt?: string } | undefined;
@@ -166,12 +173,14 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     // 最深一层还在跑的子任务
     let cur: Task = root;
     for (let d = 0; d < 5; d++) {
-      const kid = this.store.listTasks({ parentId: cur.id, limit: 50 }).find((t) => !TERMINAL.has(t.status));
+      const kid = this.store.listTasks({ parentId: cur.id, limit: 50, lean: true }).find((t) => !TERMINAL.has(t.status));
       if (!kid) break;
       cur = kid;
     }
+    const slot=this.runtime.taskSlot(cur);
+    if (slot.slot==='queued') return {taskId:cur.id,who:cur.agent,action:`排队等待${slot.reason ?? '运行槽位'}`,since:cur.createdAt};
     const msgs = this.store.getMessages(cur.id);
-    let action = cur.status === "pending" ? "排队等待运行槽位" : "思考中";
+    let action = slot.slot==='busy' ? '执行中' : '暂未报告模型活动';
     for (let k = msgs.length - 1; k >= 0 && k >= msgs.length - 4; k--) {
       const m = msgs[k];
       if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
@@ -181,7 +190,7 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
       const text = blocks.filter((b) => b.type === "text").map((b) => b.text ?? "").join(" ").trim();
       if (text) { action = text.replace(/\s+/g, " ").slice(0, 80); break; }
     }
-    return { who: cur.agent, action, since: (i.phases.at(-1)?.startedAt) ?? root.createdAt, step: i.phase ? PHASE_LABEL[i.phase] : undefined };
+    return { taskId:cur.id, who: cur.agent, action, since: (i.phases.at(-1)?.startedAt) ?? root.createdAt, step: i.phase ? PHASE_LABEL[i.phase] : undefined };
   }
   /** 这张单历次测试不通过的完整记录（按时间顺序） */
   protected testFailures(i: Issue): { cycle: number; run: string; report: string }[] {

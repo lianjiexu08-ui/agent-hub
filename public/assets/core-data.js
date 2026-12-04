@@ -12,12 +12,19 @@ let refreshing = null, refreshAgain = false;
  * 事件驱动的整体刷新：节流到最多每 2.5 秒一次（期间的事件合并到下一次）。
  * 多个智能体同时在跑时进度事件几乎不断，用防抖会变成一个刷新接一个刷新，把服务器压满。
  */
-let stateTimer = null, stateLast = 0;
+let stateTimer = null, stateLast = 0, stateStale = false;
 function throttleState() {
+  // 页面在后台（切到别的标签、最小化）：不拉状态。
+  // 一次状态接口 6 MB，开着几个标签页各自每 2.5 秒拉一遍，服务端单线程就被这一个接口占满（首页卡十几秒的主因）。
+  if (document.hidden) { stateStale = true; return; }
   if (stateTimer) return;
-  const wait = Math.max(0, 2500 - (Date.now() - stateLast));
+  const wait = Math.max(0, 4000 - (Date.now() - stateLast));
   stateTimer = setTimeout(() => { stateTimer = null; stateLast = Date.now(); refreshState(); }, wait);
 }
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !stateStale) return;
+  stateStale = false; stateLast = 0; throttleState();
+});
 function refreshState() {
   if (refreshing) { refreshAgain = true; return refreshing; }
   refreshing = (async () => {

@@ -7,14 +7,60 @@ import { CHECK_LABEL, parseJudgements } from "../breakdown.ts";
 import { failureExcerpt, type CiStatus } from "../github.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { planKey, planSummary } from './staged-delivery.ts';
 import { WorkChecks } from "./checks.ts";
 import { devArea } from "../roles.ts";
 
 import { CiAfterSync, type Issue, ME, type Project, WorkError, baseOf, ciReadError, defaultLead, deliveryOf, localDeliveryRule, globMatch, isMergeConflict, now, addRework, reworkCount } from "./core.ts";
 export abstract class WorkDeliver extends WorkChecks {
   /** 交付后：项目负责人审核、护栏检查、按合并策略处理 PR、通知 */
-  protected afterDeliver(i: Issue) { return this.op(i.id, "deliver", () => this.afterDeliverInner(i)); }
-  protected async afterDeliverInner(i: Issue) {
+  private delivering=new Map<number,Promise<void>>();
+  private recoveringReviews=new Set<number>();
+  private replayEligible(i:Issue,taskId:string) {
+    const p=this.proj(i.projectId), e=i.staged ?? i.localReview, pr=i.pr;
+    if(!p || deliveryOf(p).mode!=='local' || !taskId || e?.reviewTask!==taskId || e.reviewedSha) return false;
+    if(i.status!=='in_review' || !i.lifecycleDone || i.humanBlock || i.stuck || i.hold || i.seniorSkipped || i.linear?.hidden || this.goalPaused(i)) return false;
+    return pr?.state==='open' && pr.local==='local' && !pr.guard && !pr.simulated && pr.checks!=='failing' && pr.ci?.state!=='failing';
+  }
+  protected recoverFinishedReviews(items:Issue[]) {
+    const jobs:Promise<void>[]=[];
+    if(this.runtime.shuttingDown || this.cfg().paused || this.pauseStarts || this.memoryLow() || this.store.docGet<{watch?:{on:boolean}}>('auto','rules')?.watch?.on===false) return jobs;
+    let room=4-this.recoveringReviews.size;
+    for(const snapshot of items) {
+      if(room<=0) break;
+      const id=(snapshot.staged ?? snapshot.localReview)?.reviewTask;
+      if(!id) continue;
+      const i=this.getIssue(snapshot.id),e=i?.staged ?? i?.localReview;
+      if(!i || !e || !this.replayEligible(i,id) || (e.retryAt && Date.parse(e.retryAt)>Date.now())) continue;
+      if(this.hubOps.has(i.id) || this.recoveringReviews.has(i.id) || this.delivering.has(i.id) || this.preparing.has(i.id) || this.activeRun(i.id)) continue;
+      const status=this.store.taskStatus(id);
+      if(status==='running' || status==='pending') continue;
+      room--;
+      if(status!=='completed') {
+        delete e.reviewTask;this.deferReview(i,'原独立评审未完成，等待重新派评；不计代码返工');jobs.push(Promise.resolve());continue;
+      }
+      this.recoveringReviews.add(i.id);
+      jobs.push(this.afterDeliver(i,id).catch(()=>{
+        const cur=this.getIssue(i.id);if(cur && this.replayEligible(cur,id)) this.deferReview(cur,'暂不能核对原评审结果，稍后重查');
+      }).finally(()=>{this.recoveringReviews.delete(i.id);}));
+    }
+    return jobs;
+  }
+  protected afterDeliver(i: Issue, replay?:string) {
+    const prior=this.delivering.get(i.id); if(prior) return prior;
+    const run=this.op(i.id,'deliver',()=>this.afterDeliverInner(i,replay)).finally(()=>this.delivering.delete(i.id));
+    this.delivering.set(i.id,run); return run;
+  }
+  private deferReview(i:Issue,reason:string,notBefore=0) {
+    const e=i.staged ?? i.localReview;
+    if (!e || !i.pr) return;
+    if (i.staged) i.staged.lane='review';
+    e.reason=reason;delete e.reviewedSha;
+    e.attempts=Math.min(5,(e.attempts??0)+1);
+    e.retryAt=new Date(Math.max(notBefore, Date.now()+Math.min(60,5*2**(e.attempts-1))*60_000)).toISOString();
+    i.pr.reviewed=false;i.seniorSkipped=false;this.save(i);this.emit('issue');
+  }
+  protected async afterDeliverInner(i: Issue,replay?:string) {
     // 兜底：执行阶段那次提交可能因为 git 锁等原因失败（错误只回给了智能体），
     // 导致工作目录里有提交却没登记为交付物 —— 不会合并、依赖它的单也永远等不到。这里再登记一次
     if (!i.pr) {
@@ -32,21 +78,37 @@ export abstract class WorkDeliver extends WorkChecks {
     if (await this.missingPr(i)) return;
     const key = this.key(i);
     const lead = this.leadOf(i);
-    const hot = i.labels.includes("hotfix");
+    const hot = i.labels.includes('hotfix') && !i.staged && !i.linear && !i.multica; // Source-linked deliveries await the team's testing result.
     const lines: string[] = [];
+    // 退回方法已保存交接并启动新运行。这里的 i 仍是旧「待办」快照，只能留言，不能再写回。
+    const handedBack = () => {
+      if (lines.length) this.addComment(i.id, L.agent, "lead", lines.join("\n"));
+      this.emit("lead");
+    };
     if (i.pr && i.pr.checks !== "failing") i.pr.checks = "passing";
     // 以 GitHub 上真实的 CI 为准：还在跑就等一会儿（最多 15 分钟），结果写进 PR，护栏据此判断
     if (i.pr && !i.pr.simulated && i.pr.state === "open") {
-      i.pr.ci = await this.waitCi(i);
-      this.save(i);
+      const ci=await this.waitCi(i);
+      if(i.pr.local==='local') {
+        const fresh=this.getIssue(i.id);
+        if(!fresh?.pr || fresh.pr.state!=='open' || fresh.pr.branch!==i.pr.branch || fresh.status!==i.status || fresh.humanBlock || planKey(fresh)!==planKey(i)) return;
+        i=fresh;
+      }
+      if(replay && !this.replayEligible(i,replay)) return;
+      i.pr!.ci=ci;this.save(i);
+      if(replay && deliveryOf(this.proj(i.projectId)!).testCmd?.trim() && (ci?.state!=='passing' || !ci.sha || ci.sha!==(i.staged ?? i.localReview)?.reviewHead)) {
+        const e=i.staged ?? i.localReview!;
+        if(ci?.sha && ci.sha!==e.reviewHead) delete e.reviewTask;
+        this.deferReview(i,'当前提交没有对应的本地 CI 通过记录，暂不采用旧评审结论');return;
+      }
     }
-    if (!lead && !hot && !i.mergeApproved) {
+    if (!lead && !hot && !i.mergeApproved && !i.staged) {
       this.save(i);
       this.notify.push("review", `${key} 等你最终验收`, i.title, key);
       this.emit("issue");
       return;
     }
-    const L = lead ?? defaultLead("on_demand");
+    const L = lead ?? (i.staged ? {...defaultLead('on_demand'),mergePolicy:'manual' as const} : defaultLead('on_demand'));
     const p = this.proj(i.projectId)!;
     const lastQa = this.qa?.runsFor(this.hubKey(i)).find((r) => r.status === "passed");
     if (L.duties.testing && lastQa) lines.push(`🧪 测试：验收 ${lastQa.cases.length}/${lastQa.cases.length} 通过（见验收板块）。`);
@@ -58,10 +120,7 @@ export abstract class WorkDeliver extends WorkChecks {
       && await this.github.pr(p.repo.fullName, i.pr.number).then((r) => r.mergeable === false, () => false));
     if (i.pr && conflicted && await this.fixMergeConflict(i, L.agent)) {
       lines.push(`PR #${i.pr.number} 与主干冲突${i.pr.ci?.conflict ? "，GitHub 不会在冲突的 PR 上运行 CI" : ""}，已安排 ${i.assignee} 合并主干、解决冲突后重新提交（第 ${reworkCount(i, "conflict")} 次）。`);
-      this.addComment(i.id, L.agent, "lead", lines.join("\n"));
-      this.save(i);
-      this.emit("lead");
-      return;
+      return handedBack();
     }
     let gv = i.pr ? await this.guardCheck(i) : null;
     if (i.pr) i.pr.reviewed = true;
@@ -77,32 +136,31 @@ export abstract class WorkDeliver extends WorkChecks {
     // 资深评审代替人：只因改动大 / 涉及允许的受保护路径被拦时，交给资深评审看整个 PR
     const R = this.settings.guard().reviewer;
     let seniorDone = false;
-    if (gv && R?.agent && i.pr && !/测试未通过|CI /.test(gv)) {
+    if (gv && R?.agent && (!i.staged || R.agent==='code-reviewer') && i.pr && !/测试未通过|CI /.test(gv)) {
       const waive = { size: R.size, paths: R.paths };
       const rest = await this.guardCheck(i, waive);
       // 还有资深评审不能代替的原因：提示里把要人确认的那条放前面
       if (rest && rest !== gv) gv = `${rest}（另：${gv}）`;
       if (!rest) {
-        const verdict = await this.seniorReview(i, gv);
+        const verdict = await this.seniorReview(i, gv,replay);
         seniorDone = true;
         if (verdict === "pass") { lines.push(`🔍 ${gv}：已由 ${R.agent} 对整个 PR 做资深评审，结论通过，代替人工放行。`); gv = null; }
-        else if (verdict === "returned") { this.save(i); this.emit("lead"); return; }
+        else if (verdict === 'deferred') return;
+        else if (verdict === "returned") return handedBack();
       }
     }
     // 没有评审阶段：合并前由另一个智能体对整个 PR 做一次独立评审（护栏那边刚评审过就不重复）
-    if (!gv && !seniorDone && !hot && !approved && R?.agent && i.pr?.state === "open" && i.pr.ci?.state !== "failing" && this.store.getAgent(R.agent) && R.agent !== i.assignee) {
-      const verdict = await this.seniorReview(i, "单会话流程，合并前做一次独立评审");
-      if (verdict === "pass") lines.push(`🔍 已由 ${R.agent} 对整个 PR 做独立评审，结论通过。`);
-      else if (verdict === "returned") { this.save(i); this.emit("lead"); return; }
-      else if (i.seniorSkipped) gv = "独立评审没有放行";
+    if (!gv && !seniorDone && (i.staged || i.localReview || (!hot && !approved && R?.agent && this.store.getAgent(R.agent) && R.agent!==i.assignee)) && i.pr?.state === 'open' && i.pr.ci?.state !== 'failing') {
+      const verdict = await this.seniorReview(i, "单会话流程，合并前做一次独立评审",replay);
+      if (verdict === 'deferred') return;
+      if (verdict === "pass") lines.push(`🔍 已由 ${i.staged?'code-reviewer':R?.agent} 对整个 PR 做独立评审，结论通过。`);
+      else if (verdict === "returned") return handedBack();
+      else if (i.seniorSkipped) gv = i.localReview?.reason || i.staged?.reason || "独立评审没有放行";
     }
     // CI 没过多半是代码问题：交回开发智能体看日志修复（最多 2 次），而不是停在人这里
     if (i.pr?.ci?.state === "failing" && await this.fixCiFailure(i, L.agent)) {
       lines.push(`❌ CI 未通过（${i.pr.ci.failed.join("、")}），已交回 ${i.assignee} 查看日志并修复（第 ${reworkCount(i, "ci")} 次），修好后重新走测试和评审。`);
-      this.addComment(i.id, L.agent, "lead", lines.join("\n"));
-      this.save(i);
-      this.emit("lead");
-      return;
+      return handedBack();
     }
     if (gv) {
       i.pr!.guard = gv;
@@ -131,9 +189,13 @@ export abstract class WorkDeliver extends WorkChecks {
           }
         }
       } catch (e) {
-        if (e instanceof CiAfterSync && await this.fixCiFailure(i, L.agent)) lines.push(`${e.message}：和期间合入主干的改动合在一起出了问题，已交回 ${i.assignee} 查看日志并修复（第 ${reworkCount(i, "ci")} 次）。`);
-        else if (isMergeConflict(e) && await this.fixMergeConflict(i, L.agent)) lines.push(`合并 PR #${i.pr.number} 时与主干冲突（评审期间主干有新提交），已安排 ${i.assignee} 合并主干、解决冲突后重新走测试和评审。`);
-        else {
+        if (e instanceof CiAfterSync && await this.fixCiFailure(i, L.agent)) {
+          lines.push(`${e.message}：和期间合入主干的改动合在一起出了问题，已交回 ${i.assignee} 查看日志并修复（第 ${reworkCount(i, "ci")} 次）。`);
+          return handedBack();
+        } else if (isMergeConflict(e) && await this.fixMergeConflict(i, L.agent)) {
+          lines.push(`合并 PR #${i.pr.number} 时与主干冲突（评审期间主干有新提交），已安排 ${i.assignee} 合并主干、解决冲突后重新走测试和评审。`);
+          return handedBack();
+        } else {
           lines.push(`合并 PR #${i.pr.number} 失败：${(e as Error).message}。请手动处理。`);
           this.notify.push("review", `${key} 合并失败，需要你处理`, (e as Error).message, key);
         }
@@ -382,27 +444,74 @@ export abstract class WorkDeliver extends WorkChecks {
    * 资深评审：对整个 PR 做一次全面评审（被护栏拦下的大改动 / 受保护路径）。
    * pass：放行；returned：带着意见交回开发（已安排续跑）；skip：评审没给出结论或次数用完，交给人。
    */
-  protected seniorReview(i: Issue, why: string) { return this.op(i.id, "senior-review", () => this.seniorReviewInner(i, why)); }
-  protected async seniorReviewInner(i: Issue, why: string): Promise<"pass" | "returned" | "skip"> {
-    const R = this.settings.guard().reviewer;
+  protected seniorReview(i: Issue, why: string,replay?:string) { return this.op(i.id, "senior-review", () => this.seniorReviewInner(i, why,replay)); }
+  protected async seniorReviewInner(i: Issue, why: string,replay?:string): Promise<"pass" | "returned" | "skip" | "deferred"> {
+    const R = i.staged ? {agent:'code-reviewer'} : this.settings.guard().reviewer;
     const p = this.proj(i.projectId);
-    if (!R?.agent || !i.pr || !p || !this.store.getAgent(R.agent)) return "skip";
+    if (!i.pr || !p) return 'skip';
+    const f=i.staged;
+    // Local legacy tickets keep their role/routing. Share only the durable, versioned review gate.
+    const pinned=f ?? (i.pr.local==='local' && deliveryOf(p).mode==='local' && !i.pr.simulated && !this.simulate ? (i.localReview??={}) : undefined);
+    const sha=pinned ? await this.workspace.head(p,this.hubKey(i)) : null;
+    const requirements=pinned ? planKey(i) : '';
+    if(pinned) {
+      const fresh=this.getIssue(i.id);
+      if (!fresh || fresh.status!=='in_review' || fresh.humanBlock || fresh.pr?.state!=='open' || fresh.updatedAt!==i.updatedAt || planKey(fresh)!==requirements) return 'deferred';
+      if (i.humanBlock || i.status!=='in_review' || i.pr.state!=='open') return 'deferred';
+      if(replay && (!this.replayEligible(fresh,replay) || this.activeRun(i.id))) return 'deferred';
+      if(replay && (!sha || sha!==pinned.reviewHead || requirements!==pinned.reviewKey)) {
+        delete pinned.reviewTask;this.deferReview(i,'提交或需求已改变，旧评审结果不适用，等待重新派评');return 'deferred';
+      }
+      if(pinned.retryAt && Date.parse(pinned.retryAt)>Date.now()) return 'deferred';
+      const wait=this.budgetBlockedFor(i) || (this.settings.get().paused || this.pauseStarts?'暂停派发':'') || (this.memoryLow()?'等内存恢复':'') || (!R?.agent || R.agent===i.assignee || !this.store.getAgent(R.agent)?'缺少获授权的独立评审角色':'') || (!sha?'尚未取得待评审提交':'');
+      if(wait){this.deferReview(i,wait);return 'deferred';}
+      if (sha && pinned.reviewedSha===sha && pinned.reviewKey===requirements) return 'pass';
+      if (!pinned.reviewTask && R?.agent) {
+        const a=this.store.getAgent(R.agent)!;
+        const targets=f ? [f.policy.review,this.proj(i.projectId)?.delivery?.reviewAlternate] : [{runtime:a.runtime,model:a.cliModel},...(a.allowedModels??[])];
+        const down=new Map(this.runtime.downList().map(d=>[d.key,Date.parse(d.until)]));
+        const next=Math.min(...targets.flatMap(t=>t?[down.get(`${t.runtime}|${t.model}`)??0]:[]));
+        if (next>Date.now()) {this.deferReview(i,'获授权的评审模型仍在避让期，恢复后重试',next);return 'deferred';}
+      }
+      if(f) f.lane='review';
+      pinned.reason='等待独立 Review';delete pinned.reviewedSha;delete pinned.retryAt;i.pr.reviewed=false;this.save(i);
+    }
+    if (!R?.agent || !this.store.getAgent(R.agent)) return 'skip';
     // 次数只算「需要修改」交回的轮次；通过后因冲突 / CI 被交回、修好再交付时照常评审
-    if (reworkCount(i, "senior") >= 2) {
-      this.addComment(i.id, "system", "system", `🔍 资深评审已经 ${reworkCount(i, "senior")} 次要求修改，这次不再自动评审，交给你决定`);
+    if (reworkCount(i, "senior") >= 2 && (!pinned || pinned.rejectedKey===`${sha}:${requirements}`)) {
+      // 退回后同一提交没有新修复：再退回一次只是把同一份代码重新排一遍队（OPS-778 退回 5 次产出 0 行修复）。
+      // 先自动升级模型重做一轮；升级过仍无进展才设护栏，交负责人决定放行还是阻塞。
+      const noProgress = !!pinned && pinned.rejectedKey===`${sha}:${requirements}`;
+      if (noProgress && this.canBoost(i) && this.boost(i, `独立评审连续要求修改，退回后 ${sha?.slice(0,7) ?? "当前提交"} 没有新修复，升级模型重做`)) {
+        this.addComment(i.id, "system", "system", `🔍 资深评审已经 ${reworkCount(i, "senior")} 次要求修改，退回后同一提交没有新修复。已升级模型重做一轮，不再重复派同一个模型`);
+        delete pinned!.reviewTask; delete pinned!.reason; i.pr.guard = null; i.seniorSkipped = false;
+        i.status = "todo"; i.lifecycleDone = false; i.resumeFrom = "do";
+        this.save(i);
+        const priorRun = this.store.lastIssueRun(i.id)?.id;
+        await this.syncStatusRemote(i).catch(() => []);
+        const next = this.getIssue(i.id);
+        if (next?.status === 'todo' && next.cycle === i.cycle && next.resumeFrom === 'do' && this.store.lastIssueRun(i.id)?.id === priorRun) void this.startRun(next, '独立评审无进展升级');
+        return "returned";
+      }
+      if(pinned) {pinned.reason='独立评审已退回，同一提交和需求没有新的修复可复核';i.pr.guard=pinned.reason;}
+      // 记下被拦的提交：负责人据此判断「退回」还有没有意义
+      i.guardSha = sha ?? null;
+      this.addComment(i.id, "system", "system", `🔍 资深评审已经 ${reworkCount(i, "senior")} 次要求修改，这次不再自动评审，交给项目负责人决定放行还是阻塞`);
       i.seniorSkipped = true;
       this.save(i);
       return "skip";
     }
     const key = this.key(i);
     const dir = this.workspace.enabledFor(p, this.store.getAgent(i.assignee ?? "") ?? undefined) ? this.workspace.dir(p, this.hubKey(i)) : null;
-    this.addComment(i.id, "system", "system", `🔍 ${why}。按设置交给 ${R.agent} 对整个 PR 做资深评审（第 ${reworkCount(i, "senior") + 1} 次），通过后自动合并`);
+    if (!replay) this.addComment(i.id, "system", "system", `🔍 ${why}。按设置交给 ${R.agent} 对整个 PR 做资深评审（第 ${reworkCount(i, "senior") + 1} 次），通过后自动合并`);
     this.emit("issue");
     const input = [
       localDeliveryRule(p),
-      `请对 ${key}「${i.title}」的${i.pr.local === "local" ? "本地交付差异" : ` PR #${i.pr.number}`} （分支 ${i.pr.branch} → ${baseOf(p)}）做一次全面的资深评审。${why.startsWith("单会话") ? `这张单走${why}：开发智能体一个会话做完，Hub 的验证命令已通过，你是合并前唯一的独立检查` : `它被安全护栏拦下：${why}`}。你的结论将代替人工决定是否合并。`,
-      dir ? `代码在本机目录 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD\` 查看全部改动。` : i.pr.local === "local" ? "未取得本地工作目录，请指出缺少本地差异证据；不要用 GitHub PR 代替。" : `用 \`gh pr diff ${i.pr.number} -R ${p.repo?.fullName}\` 查看全部改动。`,
+      `请对 ${key}「${i.title}」的${i.pr.local === "local" ? "本地交付差异" : ` PR #${i.pr.number}`} （分支 ${i.pr.branch} → ${baseOf(p)}）做一次全面的资深评审。${f ? '本次是规划、执行之后的独立代码评审；只依据实际 diff 和验证证据给结论。' : why.startsWith("单会话") ? `这张单走${why}：开发智能体一个会话做完，Hub 的验证命令已通过，你是合并前唯一的独立检查` : `本次评审原因：${why}`}。你的结论将代替人工决定是否合并。`,
+      pinned && dir ? `以当前批准的 PRD 为准。待评审提交 ${sha}，工作目录 ${dir}，以本地 ${deliveryOf(p).localPath} 的 ${baseOf(p)} 为目标核查实际差异；不要使用 origin 的快照代替本地基线。` : dir ? `代码在本机目录 ${dir}，用 \`git -C ${dir} diff origin/${baseOf(p)}...HEAD\` 查看全部改动。` : i.pr.local === "local" ? "未取得本地工作目录，请指出缺少本地差异证据；不要用 GitHub PR 代替。" : `用 \`gh pr diff ${i.pr.number} -R ${p.repo?.fullName}\` 查看全部改动。`,
       `需求与验收标准：\n${i.description.slice(0, 4000)}`,
+      pinned && reworkCount(i,'senior') ? `请独立核实当前提交 ${sha} 是否解决上一轮意见，可追溯原始 PRD；勿仅因历史退回计数下结论。上次意见：\n${this.comments(i.id).findLast(c=>c.kind==='lead' && c.body.startsWith('🔍 资深评审：需要修改'))?.body.slice(-3000) ?? '无可读取记录，请核实实际差异。'}` : '',
+      f?.plan ? `规划交接：${planSummary(f.plan)}\n评审提交：${sha}；Hub 验证：${JSON.stringify(i.precheck ?? i.pr.ci ?? null)}` : '',
       ...(i.checks?.length ? [[
         "验收标准逐条的检查情况（Hub 已经跑过的附结果）：",
         ...i.checks.map((c, k) => { const r = i.checkResults?.[k]; return `标准 ${k + 1}：${c.text}（${CHECK_LABEL[c.check]}${c.how ? ` · ${c.how}` : ""}）${r ? ` —— ${r.status === "pass" ? "已通过" : r.status === "fail" ? "没通过" : "待判断"}：${r.note.split("\n")[0].slice(0, 200)}` : ""}`; }),
@@ -414,7 +523,33 @@ export abstract class WorkDeliver extends WorkChecks {
     const call = (q: string) => this.runtime.callAgent(R.agent, q, { timeoutMs: 40 * 60_000, priority: 1, collaboration: { issueId: i.id, activity: "独立评审" } }).catch((e) => ({ status: "failed", result: null as string | null, error: (e as Error).message as string | undefined }));
     this.seniorRunning.add(i.id);
     let r: Awaited<ReturnType<typeof call>>;
-    try { r = await this.seniorCall(call, input); } finally { this.seniorRunning.delete(i.id); }
+    try {
+      if (!pinned) r=await this.seniorCall(call,input);
+      else {
+        let t=pinned.reviewTask ? this.store.getTask(pinned.reviewTask) : null;
+        if (t && (t.source!=='api' || t.parentId!==null || t.agent!==R.agent || t.collaboration?.issueId!==i.id || t.collaboration.activity!=='独立评审')) t=null;
+        if(replay && (!t || t.id!==replay || t.status!=='completed')) {delete pinned.reviewTask;this.deferReview(i,'原评审任务与授权评审身份不匹配，等待重新核验');return 'deferred';}
+        if (t && (pinned.reviewHead!==sha || pinned.reviewKey!==requirements)) {if(!['completed','failed','cancelled'].includes(t.status)) this.runtime.cancel(t.id);t=null;}
+        if (!t) {
+          // Snapshot at dispatch; config edits cannot retarget an already queued or adopted reviewer.
+          if(f) f.reviewAlternate=this.proj(i.projectId)?.delivery?.reviewAlternate ?? undefined;
+          t=this.runtime.submit(R.agent,input,{source:'api',priority:1,collaboration:{issueId:i.id,activity:'独立评审'}});
+          pinned.reviewTask=t.id;pinned.reviewHead=sha!;pinned.reviewKey=requirements;this.save(i);
+        }
+        const done=await this.runtime.waitFor(t.id,40*60_000);
+        const stillAt=await this.workspace.head(p,this.hubKey(i));
+        const fresh=this.getIssue(i.id);
+        const current=fresh?.staged ?? fresh?.localReview;
+        if (!fresh || current?.reviewTask!==t.id || fresh.humanBlock || fresh.status!=='in_review' || fresh.pr?.state!=='open') return 'deferred';
+        if(replay && (!this.replayEligible(fresh,replay) || this.pauseStarts || this.memoryLow())) return 'deferred';
+        if (fresh.updatedAt!==i.updatedAt || planKey(fresh)!==requirements) {delete current.reviewTask;this.deferReview(fresh,'评审期间工作项已更新，等待重新核查');return 'deferred';}
+        if (done.status!=='completed' || !sha || stillAt!==sha || this.settings.get().paused) {
+          if (done.status==='pending'||done.status==='running') this.runtime.cancel(t.id);
+          delete pinned.reviewTask;this.deferReview(i,/429|并发|避让|concurrency limit/i.test(done.error??'')?'评审限流或模型暂不可用，退避后重试；不计返工':'评审未完成、已暂停或提交变化；不计代码返工');return 'deferred';
+        }
+        r={status:done.status,result:done.result,error:done.error??undefined};
+      }
+    } finally { this.seniorRunning.delete(i.id); }
     const lastLine = (t: string) => t.split("\n").filter((l) => l.trim()).at(-1) ?? "";
     const text = (r.result ?? "").trim();
     const last = lastLine(text);
@@ -424,11 +559,13 @@ export abstract class WorkDeliver extends WorkChecks {
       const js = parseJudgements(text);
       this.recordChecks(i, "review", (_c, k) => { const j = js.get(k + 1); return j && (i.checkResults?.[k]?.status !== "pass") ? { pass: j.pass, note: `独立评审：${j.why}` } : null; });
     }
-    if (r.status === "completed" && /结论[:：]\s*通过/.test(last)) {
+    if (r.status === 'completed' && (pinned ? /^\s*结论[:：]\s*通过[。.]?\s*$/.test(last) : /结论[:：]\s*通过/.test(last))) {
+      if(pinned) {pinned.reviewedSha=sha!;if(f) f.lane='delivered';delete pinned.reason;delete pinned.rejectedKey;delete pinned.attempts;i.pr.reviewed=true;this.save(i);}
       this.addComment(i.id, R.agent, "lead", `🔍 资深评审通过\n\n${text.slice(-3000)}`);
       return "pass";
     }
-    if (r.status === "completed" && /结论[:：]\s*需要修改/.test(last) && i.assignee) {
+    if (r.status === 'completed' && (pinned ? /^\s*结论[:：]\s*需要修改[。.]?\s*$/.test(last) && !!text.slice(0,-last.length).trim() : /结论[:：]\s*需要修改/.test(last)) && i.assignee) {
+      if(pinned){pinned.rejectedKey=`${sha}:${requirements}`;delete pinned.attempts;delete pinned.reviewTask;delete pinned.reason;if(f) f.lane='execute';}
       addRework(i, "senior", R.agent);
       this.addComment(i.id, R.agent, "lead", `🔍 资深评审：需要修改，已交回 ${i.assignee}\n\n${text.slice(-6000)}`);
       this.learn(i, "资深评审要求修改", text.slice(-6000));
@@ -436,10 +573,13 @@ export abstract class WorkDeliver extends WorkChecks {
       i.lifecycleDone = false;
       i.resumeFrom = "do";
       this.save(i);
+      const priorRun=this.store.lastIssueRun(i.id)?.id;
       await this.syncStatusRemote(i).catch(() => []);
-      void this.startRun(this.getIssue(i.id)!, "资深评审");
+      const next=this.getIssue(i.id);
+      if(next?.status==='todo' && next.cycle===i.cycle && next.resumeFrom==='do' && this.store.lastIssueRun(i.id)?.id===priorRun) void this.startRun(next,'资深评审');
       return "returned";
     }
+    if(pinned){delete pinned.reviewTask;this.deferReview(i,'评审没有明确结论或具体修改意见；等待重新评审');return 'deferred';}
     this.addComment(i.id, "system", "system", `🔍 资深评审没有给出明确结论（${r.error ?? "最后一行不是「结论：…」"}），交给你决定`);
     i.seniorSkipped = true;
     this.save(i);
@@ -488,11 +628,17 @@ export abstract class WorkDeliver extends WorkChecks {
     if (!i.pr || i.pr.state !== "open") return;
     const p = this.proj(i.projectId)!;
     if (deliveryOf(p).mode === "local" && i.pr.local !== "local") throw new WorkError("当前只交付本地分支；旧 PR 记录不能触发远端合并，请重新核验本地交付差异");
+    const evidence=i.staged ?? i.localReview;
+    if (evidence) {
+      const head=await this.workspace.head(p,this.hubKey(i));
+      const fresh=this.getIssue(i.id),current=fresh?.staged ?? fresh?.localReview;
+      if (!head || head!==evidence.reviewedSha || evidence.reviewKey!==planKey(i) || !fresh || current?.reviewedSha!==head || planKey(fresh)!==evidence.reviewKey || fresh.humanBlock || fresh.status!=='in_review' || fresh.pr?.state!=='open' || fresh.pr.local!=='local' || fresh.pr.checks==='failing' || this.cfg().paused) throw new WorkError('当前提交没有通过独立 Review 或交付状态已变，不能合并');
+    }
     let postMerge = false;
     if (i.pr.local === "branch") throw new WorkError(`交付方式是「只推分支」，Hub 不负责合并：请在 GitHub 上处理分支 ${i.pr.branch}`);
     if (i.pr.local === "local") {
       const dv = deliveryOf(p);
-      const out = await this.workspace.mergeLocal(p, this.hubKey(i), dv.localPath, baseOf(p), `${this.key(i)}: ${i.title}`);
+      const out = await this.workspace.mergeLocal(p, this.hubKey(i), dv.localPath, baseOf(p), `${this.key(i)}: ${i.title}`, evidence?.reviewedSha);
       this.addComment(i.id, "system", "system", `↘ 已合并到本地 ${dv.localPath}（${baseOf(p)}）${out.commit ? `，提交 ${out.commit.slice(0, 9)}` : ""}`);
       postMerge = true;
       if (dv.afterMerge.trim()) {

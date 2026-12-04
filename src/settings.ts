@@ -23,6 +23,8 @@ export const RUNTIME_TEMPLATES: Record<string, string> = {
   codex: 'codex exec --json -m {model} "{prompt}"',
   gemini: 'gemini -p "{prompt}" -o stream-json -m {model} --approval-mode yolo',
   pi: 'pi -p --mode json --model {model} --append-system-prompt "{system}" "{prompt}"',
+  // agy 没有追加系统提示词的参数（同 codex）：{system} 不出现在模板里时由 promptWithSystem 并进 prompt
+  antigravity: 'agy -p "{prompt}" --output-format stream-json --model {model} --dangerously-skip-permissions',
 };
 
 export interface Provider {

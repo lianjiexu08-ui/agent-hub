@@ -6,26 +6,34 @@ import { byPriority} from "../priority.ts";
 import { devArea, pickDevRole } from "../roles.ts";
 import { createHash} from "node:crypto";
 import { PRIORITY_LABEL, STATUS_LABEL, TERMINAL, WorkError, defaultLead, defaultLinear, deliveryOf, localDeliveryRule, flowOf, normalizeAutoRun, now, sinceFor } from "./model.ts";
-import type     { BacklogScan, BacklogScanBrief, Delivery, Flow, Handoff, Issue, Lead, LinearBinding, Project} from "./model.ts";
+import type     { BacklogScan, BacklogScanBrief, Delivery, Flow, Handoff, Issue, Lead, LearnEvent, LinearBinding, Project} from "./model.ts";
 import { validMulticaId } from "../multica.ts";
 import { AgentSchema } from "../types.ts";
+import { scanPolicy, tightenTestCmd, type FlowScanPolicy } from './scan-policy.ts';
 import { WorkCore } from "./core.ts";
+import { stagePolicy, stageTarget, executionMode } from './staged-delivery.ts';
+
+import { projectIssueSource } from '../../public/assets/board-policy.js';
+
+/** 一次批处理最多几条经历：一次调用给太多，模型容易只看最后几条 */
+const LEARN_BATCH = 12;
 
 export abstract class WorkProjects extends WorkCore {
   // ======================= 项目 =======================
   projects() {
     return this.projectsRaw().map((p) => {
       const its = this.issues().filter((i) => i.projectId === p.id);
-      return { ...p, simRemote: undefined, counts: { total: its.length, open: its.filter((i) => !["done", "canceled"].includes(i.status)).length, inProgress: its.filter((i) => i.status === "in_progress").length, review: its.filter((i) => i.status === "in_review").length } };
+      return { ...p, flowScan: scanPolicy(p.flowScan), simRemote: undefined, counts: { total: its.length, open: its.filter((i) => !["done", "canceled"].includes(i.status)).length, inProgress: its.filter((i) => i.status === "in_progress").length, review: its.filter((i) => i.status === "in_review").length } };
     });
   }
-  saveProject(input: { name: string; key: string; description?: string; sync?: Partial<Project["sync"]>; multica?: Project["multica"]; linear?: Partial<LinearBinding> | null; env?: Partial<Project["env"]>; delivery?: Partial<Delivery>; flow?: { agentPush?: Partial<Flow["agentPush"]>; start?: Partial<Handoff>; deliver?: Partial<Handoff> } }, origId?: string): Project {
+  saveProject(input: { name: string; key: string; description?: string; flowScan?: Partial<FlowScanPolicy>; sync?: Partial<Project["sync"]>; multica?: Project["multica"]; linear?: Partial<LinearBinding> | null; env?: Partial<Project["env"]>; delivery?: Partial<Delivery>; flow?: { agentPush?: Partial<Flow["agentPush"]>; start?: Partial<Handoff>; deliver?: Partial<Handoff> } }, origId?: string): Project {
     const key = String(input.key ?? "").trim().toUpperCase();
     if (!input.name?.trim()) throw new WorkError("项目名称不能为空");
     if (!/^[A-Z][A-Z0-9]{1,5}$/.test(key)) throw new WorkError("前缀为 2–6 位大写字母或数字，且以字母开头");
     if (this.projectsRaw().some((p) => p.key === key && p.id !== origId)) throw new WorkError(`前缀 ${key} 已被其他项目使用`);
     let p = origId ? this.proj(origId) : undefined;
     if (!p) p = { id: "p_" + Math.random().toString(36).slice(2, 8), name: "", key, description: "", createdAt: now(), nextNumber: 1, repo: null, sync: { mode: "off", importScope: "all", importLabel: "agent", pushNew: true, postDeliverable: true, source: "manual" }, linear: null, lastSyncAt: null, pendingRemote: 0, lead: defaultLead(), env: { baseUrl: "", preview: "", accounts: [] } };
+    if (input.flowScan) p.flowScan = scanPolicy({ ...p.flowScan, ...input.flowScan });
     p.name = input.name.trim();
     p.key = key;
     p.description = input.description ?? p.description;
@@ -42,7 +50,22 @@ export abstract class WorkProjects extends WorkCore {
       p.flow = { agentPush: { ...f.agentPush, ...(input.flow.agentPush ?? {}) }, start: { ...f.start, ...(input.flow.start ?? {}) }, deliver: { ...f.deliver, ...(input.flow.deliver ?? {}) } };
     }
     if (input.delivery) {
+      // 门禁命令只能改严：智能体可以给验证命令追加检查，但不能删减或放宽现有门禁
+      if (input.delivery.testCmd !== undefined) {
+        const bad = tightenTestCmd(deliveryOf(p).testCmd, input.delivery.testCmd);
+        if (bad) throw new WorkError(bad);
+      }
       const d = { ...deliveryOf(p), ...input.delivery };
+      if (input.delivery.reviewAlternate != null) {
+        d.reviewAlternate=stageTarget.parse(input.delivery.reviewAlternate);
+        if (!d.staged || d.mode!=='local') throw new WorkError('备用评审模型仅适用于本地三阶段交付');
+      }
+      if (input.delivery.executionMode !== undefined) d.executionMode=executionMode.parse(input.delivery.executionMode);
+      if (input.delivery.staged != null) {
+        d.staged = stagePolicy.parse(input.delivery.staged);
+        if (d.mode !== 'local') throw new WorkError('分阶段交付目前只支持本地交付项目');
+        for (const role of ['planner','developer','code-reviewer']) if (!this.store.getAgent(role)) throw new WorkError(`分阶段交付缺少角色：${role}`);
+      }
       d.baseBranch = String(d.baseBranch ?? "").trim();
       if (d.baseBranch && !/^[\w./-]+$/.test(d.baseBranch)) throw new WorkError("基线分支名不合法");
       d.localPath = String(d.localPath ?? "").trim();
@@ -54,7 +77,7 @@ export abstract class WorkProjects extends WorkCore {
       if (p.linear?.autoRun) p.linear.autoRun = normalizeAutoRun(p.linear.autoRun);
       if (p.linear?.teamId) this.linearStates.delete(p.linear.teamId);
     }
-    this.saveProj(p, { source: input.sync?.source ? "explicit" : undefined, binding: !!input.multica });
+    this.saveProj(p, { source: input.sync?.source ? "explicit" : undefined, binding: !!input.multica, flowScan: !!input.flowScan, staged:input.delivery?.staged!==undefined, executionMode:input.delivery?.executionMode!==undefined, reviewAlternate:input.delivery?.reviewAlternate!==undefined });
     this.emit("project");
     // 改了自动执行范围：立即按新范围过一遍已导入的 issue，不必等下次同步
     if (input.linear?.autoRun) void this.linearAutoPass(p.id).catch(() => {});
@@ -143,12 +166,7 @@ export abstract class WorkProjects extends WorkCore {
    * 也说不清哪边改了算数，所以这里不提供 both。老数据里的 both 折算成有 Linear 就用 Linear。
    */
   protected sourceOf(p?: Project): "github" | "linear" | "multica" | "manual" {
-    const v = p?.sync.source as string | undefined;
-    if (v === "github" || v === "linear" || v === "multica" || v === "manual") return v;
-    if (v === "both") return p?.linear ? "linear" : "github";
-    if (p?.linear) return "linear";
-    if (p?.repo) return "github";
-    return "manual";
+    return projectIssueSource(p);
   }
 
   protected sourceLabel(p?: Project) {
@@ -296,7 +314,7 @@ export abstract class WorkProjects extends WorkCore {
     const p = this.proj(i.projectId);
     if (!p) return false;
     if (i.pr?.local === "local" && i.pr.state === "merged") return true;
-    return this.sourceOf(p) === "linear" && !!i.linear && !i.pr;
+    return !i.pr && ((this.sourceOf(p) === 'linear' && !!i.linear) || !!i.multica);
   }
 
   /**
@@ -343,14 +361,16 @@ export abstract class WorkProjects extends WorkCore {
       const human = cs.filter((c) => Date.parse(c.createdAt) >= since && !/交付：\*\*|^\*\*\S+ 交付/.test(c.body)).slice(-5);
       feedback = human.map((c) => `[${c.user}] ${c.body.slice(0, 1500)}`).join("\n\n");
     }
-    const cur = this.getIssue(id)!;
+    const cur = this.getIssue(id);
+    if (!cur || cur.status!=='in_review' || !cur.lifecycleDone) return;
+    cur.leadAccepted=null;
     if (cur.pr?.state === "merged") cur.pr.state = "open"; // 修复的新提交会再合一次
     cur.status = "todo";
     cur.lifecycleDone = false;
     cur.resumeFrom = "do";
     cur.linear = cur.linear ? { ...cur.linear, localStatus: "todo" } : cur.linear;
     this.save(cur);
-    this.addComment(cur.id, "lead", "lead", `提测未通过（${why}）。${feedback ? `提测反馈：\n${feedback}` : "Linear 上没有找到文字反馈，请先复查验收标准与截图，必要时在讨论里问清楚。"}\n\n请在原分支上修复，修好后照常提交，会重新测试、合并并做页面验收。`);
+    this.addComment(cur.id, "lead", "lead", `提测未通过（${why}）。${feedback ? `提测反馈：\n${feedback}` : "任务系统未提供文字反馈，请先复查验收标准与截图，必要时在讨论里问清楚。"}\n\n请在原分支上修复，修好后照常提交，会重新测试、合并并做页面验收。`);
     this.emit("issue");
     void this.startRun(this.getIssue(id)!, "提测打回");
   }
@@ -421,14 +441,15 @@ export abstract class WorkProjects extends WorkCore {
     const key = this.key(cur);
     // 关联了 Linear 的：Linear 上留在 In Review、指派给测试同学提测（流转规则），Hub 这边记为负责人已验收、不再等人。
     // 测试同学在 Linear 上改 Done 时同步过来关单；改回 In Progress 就是提测打回，照常退回开发
-    if (cur.linear) {
+    if (cur.linear || cur.multica) {
+      const source=cur.linear?'Linear':'Multica';
       cur.leadAccepted = { by: L.agent, at: now() };
       this.save(cur);
-      this.addComment(cur.id, L.agent, "lead", `✅ 负责人验收完成：测试、评审均已通过，代码已合并${cur.pr!.local ? "本地 dev，合并后页面验收通过" : ` PR #${cur.pr!.number}`}（${why}）。Hub 这边结束；Linear 上留在 In Review 等测试同学提测，打回会自动退回开发。`);
-      if (!cur.linear.hidden && this.linear.available()) await this.linear.comment(cur.linear.id, `**✅ 已由项目负责人（${L.agent}）自动验收**\n\n测试、评审均已通过，代码已合并${cur.pr!.local ? "到 dev，合并后的页面验收也已通过（截图见上一条测试报告）" : `（PR #${cur.pr!.number}）`}。请提测抽查：通过改为 Done；有问题改回 In Progress 并写明原因，会自动退回开发。`).catch(() => {});
+      this.addComment(cur.id, L.agent, "lead", `✅ 负责人验收完成：测试、评审均已通过，代码已合并${cur.pr!.local==='local'?'本地开发分支':` PR #${cur.pr!.number}`}（${why}）。Hub 这边结束；工作项留在待审核，等测试同学提测后在 ${source} 登记结果。`);
+      if (cur.linear && !cur.linear.hidden && this.linear.available()) await this.linear.comment(cur.linear.id, `**✅ 已由项目负责人（${L.agent}）自动验收**\n\n测试、评审均已通过，代码已合并${cur.pr!.local ? "到 dev，合并后的页面验收也已通过（截图见上一条测试报告）" : `（PR #${cur.pr!.number}）`}。请提测抽查：通过改为 Done；有问题改回 In Progress 并写明原因，会自动退回开发。`).catch(() => {});
       void this.linearHandoff(cur.id, "deliver");
       const p = this.proj(cur.projectId);
-      if (p) this.leadLog(p, `✅ ${key} 已由负责人验收完成，等测试同学在 Linear 上提测`);
+      if (p) this.leadLog(p, `✅ ${key} 已由负责人验收完成，等测试同学在 ${source} 上登记提测结果`);
       this.emit("issue");
       return;
     }
@@ -461,15 +482,25 @@ export abstract class WorkProjects extends WorkCore {
    * start = 需求和验收标准清楚、不依赖没完成的单，可以进待办；wait = 要等别的单（给出编号）；
    * clarify = 需求或验收标准不清楚，写明缺什么；cancel = 重复或已经不需要。只给建议，由人在界面上确认后执行
    */
-  scanBacklog(projectId: string): BacklogScan {
-    const p = this.proj(projectId);
-    if (!p) throw new WorkError("项目不存在");
+  protected flowScanning = new Set<string>();
+  protected scanAgent(p: Project) {
     const agent = "backlog-scanner";
     if (!this.store.getAgent(agent)) {
       const template = this.store.getAgent(p.lead?.agent || "project-lead") ?? this.store.getAgent("planner");
       if (!template) throw new WorkError("请先配置 backlog-scanner 或项目负责人智能体");
       this.store.upsertAgent(AgentSchema.parse({ name: agent, description: "待规划扫描：判断可开工性与依赖", system: "只分析输入的工作项快照并返回 JSON，不操作仓库、不修改工作项、不委派。", runtime: template.runtime, model: template.model, cliModel: template.cliModel, effort: template.effort }));
     }
+    return agent;
+  }
+  protected abstract priorScanAdvice(i:Issue): Pick<BacklogScan['items'][number],'verdict'|'reason'|'waitFor'>|null;
+  protected abstract scanFingerprint(i:Issue):string;
+  protected abstract flowEligible(i:Issue,p:Project,active:Set<number>):boolean;
+  protected abstract rememberScanAdvice(i:Issue,it:BacklogScan['items'][number]):void;
+  scanBacklog(projectId: string): BacklogScan {
+    const p = this.proj(projectId);
+    if (!p) throw new WorkError("项目不存在");
+    if (this.flowScanning.has(projectId)) throw new WorkError('自动扫描正在进行，请稍后再手动全量扫描');
+    const agent = this.scanAgent(p);
     const cur = this.backlogScans.get(projectId);
     if (cur?.running) return cur;
     const all = this.issues().filter((x) => x.projectId === projectId);
@@ -489,8 +520,15 @@ ${(x.description || "（没有描述）").slice(0, 1200)}`;
     };
     // 分批判断（每批 8 张、同时 3 批）：一批回来就落一批结果，界面能看到进度，单批失败也不拖累其他批
     const SIZE = 8, PAR = 3;
+    // A full scan includes cached dispositions in its report, not in the model prompt for rejudgment.
+    const signatures=new Map<number,string>();
+    const inspect=this.reading(()=>backlog.filter(x=>{
+      const prior=this.priorScanAdvice(x);
+      if(prior) {scan.items.push({key:this.key(x),title:x.title,...prior});return false;}
+      signatures.set(x.id,this.scanFingerprint(x));return true;
+    }));
     const batches: Issue[][] = [];
-    for (let k = 0; k < backlog.length; k += SIZE) batches.push(backlog.slice(k, k + SIZE));
+    for (let k = 0; k < inspect.length; k += SIZE) batches.push(inspect.slice(k, k + SIZE));
     scan.progress = { batches: batches.length, done: 0, judging: [] };
     this.leadLog(p, `开始扫描待规划 ${backlog.length} 张（分 ${batches.length} 批判断）`);
     const byKey = new Map(backlog.map((x) => [this.key(x).toUpperCase(), x]));
@@ -519,7 +557,7 @@ ${(x.description || "（没有描述）").slice(0, 1200)}`;
       ].join("\n\n");
       const seen = new Set<number>();
       try {
-        const r = await this.runtime.callAgent(agent, prompt, { timeoutMs: 15 * 60_000, priority: 2 });
+        const r = await this.runtime.callAgent(agent, prompt, { timeoutMs: 15 * 60_000, priority: 2, boardScope: {projectId, column:'backlog', activity:'手动扫描待规划', issueIds:batch.map(i=>i.id)} });
         if (r.timedOut) this.runtime.cancel(r.taskId);
         if (r.status !== "completed") throw new WorkError(`没有完成：${r.error || r.status}`);
         const m = (r.result ?? "").match(/\[[\s\S]*\]/);
@@ -544,13 +582,20 @@ ${(x.description || "（没有描述）").slice(0, 1200)}`;
       scan.items.push(it);
       const x = this.getIssue(snapshot.id);
       if (!x || x.status !== "backlog") return;
-      const deps = this.depsPending(x).map(d => this.key(d));
-      if (deps.length || (it.verdict === "start" && it.waitFor.length)) { it.verdict = "wait"; it.waitFor = [...new Set([...deps, ...it.waitFor])]; it.reason = `依赖未满足：${it.waitFor.join("、")}`; }
-      else if (x.humanBlock || x.updatedAt !== snapshot.updatedAt) { it.verdict = "clarify"; it.reason = x.humanBlock?.reason || "扫描期间工作项有更新，请重新扫描"; }
-      if (it.verdict === "start") {
-        try { await this.update(x.id, { status: "todo", ...(x.assignee ? {} : { assignee: pickDevRole(this.store, x, "developer") }) }, scan.agent); it.moved = true; }
-        catch (e) { it.reason += `（推进失败：${(e as Error).message}）`; }
-      }
+      if (x.humanBlock || x.updatedAt !== snapshot.updatedAt || signatures.get(x.id)!==this.scanFingerprint(x)) { it.verdict='clarify';it.reason=x.humanBlock?.reason || '扫描期间输入已改变，保留待规划';return; }
+      const prior=this.priorScanAdvice(x);
+      if(prior) {Object.assign(it,prior);return;}
+      const deps=this.depsPending(x).map(d=>this.key(d));
+      if(deps.length || (it.verdict==='start' && it.waitFor.length)) {it.verdict='wait';it.waitFor=[...new Set([...deps,...it.waitFor])];it.reason=`依赖未满足：${it.waitFor.join('、')}`;}
+      if(it.verdict==='start') {
+        const project=this.proj(projectId),role=x.assignee || pickDevRole(this.store,x,'developer');
+        if(!project || !role || !this.store.getAgent(role) || !this.flowEligible(x,project,this.store.activeIssueIds())) {it.verdict='clarify';it.reason='来源、依赖、角色或工作目录不满足本地推进条件';}
+        else {
+          // This is intake, not execution: never use update(), which can sync or immediately launch a writer.
+          x.status='todo';x.assignee=role;if(x.multica)x.multica.scanLocalStatus='todo';
+          this.save(x);this.emit('issue');it.moved=true;
+        }
+      } else this.rememberScanAdvice(x,it);
       const note = `待规划扫描 · ${{ start: it.moved ? "已进待办" : "推进失败", wait: "等依赖", clarify: "需澄清", cancel: "建议取消，未改状态" }[it.verdict]}：${it.reason}`;
       if (this.comments(x.id).findLast(c => c.author === agent && c.body.startsWith("待规划扫描 ·"))?.body !== note) this.addComment(x.id, agent, "agent", note);
     };
@@ -575,34 +620,98 @@ ${(x.description || "（没有描述）").slice(0, 1200)}`;
       if (what === "评审未通过") this.settings.addKnowledge(i.projectId, "教训", `${key}：${detail}（评审未通过的原因，后续同类工作需避免）`, "自动沉淀");
       return;
     }
-    const known = this.settings.knowledge(i.projectId).filter((k) => k.kind === "教训" || k.kind === "约定");
+    // 不立刻起一条运行：经验归纳每小时整点批处理一次（同批一条运行、一次调用），
+    // 否则每张单一条协作运行，会跟开发抢同一条底座队列。
+    this.loadLearning();
+    const qk = `${i.projectId}|${L.agent}`;
+    const q = this.learningQueue.get(qk) ?? [];
+    if (!q.some((e) => e.issueId === i.id && e.what === what && e.detail === detail.slice(0, 6000))) {
+      q.push({ projectId: i.projectId, issueId: i.id, key, title: i.title, what, detail: detail.slice(0, 6000), agent: L.agent, at: now() });
+      this.learningQueue.set(qk, q);
+      this.saveLearning();
+    }
+    this.scheduleLearning();
+  }
+  /** 整点跑：一次批处理消化排队的经验，期间新进队的留到下一个整点 */
+  scheduleLearning() {
+    if (this.learnTimer) return;
+    const delay = 3_600_000 - (Date.now() % 3_600_000);
+    this.learnTimer = setTimeout(() => { this.learnTimer = null; void this.flushLearning(); }, delay);
+    this.learnTimer.unref?.();
+  }
+  /** 立刻把排队的经验交负责人归纳（整点自动调用；测试、手动触发也用它） */
+  async flushLearning() {
+    this.loadLearning();
+    const jobs: Promise<unknown>[] = [];
+    for (const [qk, events] of [...this.learningQueue]) {
+      this.learningQueue.delete(qk);
+      const batch = events.slice(0, LEARN_BATCH);
+      if (events.length > LEARN_BATCH) this.learningQueue.set(qk, events.slice(LEARN_BATCH));
+      const job = this.learnBatch(batch).catch(() => {});
+      jobs.push(job);
+      this.learning.add(job);
+      void job.finally(() => this.learning.delete(job));
+    }
+    this.saveLearning();
+    await Promise.all(jobs);
+    if (this.learningQueue.size) this.scheduleLearning();
+  }
+  private loadLearning() {
+    if (this.learningLoaded) return;
+    this.learningLoaded = true;
+    // 重启不丢：整点前攒下的经历落在 meta 文档里，下一次 flush 接着归纳
+    for (const e of this.store.docGet<{ items?: LearnEvent[] }>("meta", "learnQueue")?.items ?? []) {
+      const qk = `${e.projectId}|${e.agent}`;
+      const q = this.learningQueue.get(qk) ?? [];
+      q.push(e);
+      this.learningQueue.set(qk, q);
+    }
+  }
+  private saveLearning() {
+    const items = [...this.learningQueue.values()].flat();
+    if (items.length) this.store.docPut("meta", "learnQueue", { id: "learnQueue", items, at: now() });
+    else this.store.docDelete("meta", "learnQueue");
+  }
+  /** 一批经历一次调用：负责人逐条判断 merge / new / skip，结果按编号回填 */
+  private async learnBatch(events: LearnEvent[]) {
+    if (!events.length) return;
+    const first = events[0];
+    const known = this.settings.knowledge(first.projectId).filter((k) => k.kind === "教训" || k.kind === "约定");
+    const evText = events.map((e, n) => `${n + 1}. [${e.what}] ${e.key}「${e.title}」\n   ${e.detail.replace(/\s+/g, " ").slice(0, 1500)}`).join("\n");
     const prompt = [
-      `你是项目负责人，负责沉淀团队经验。${key}「${i.title}」刚出现一次「${what}」，经过如下：`,
-      detail.slice(0, 6000),
+      `你是项目负责人，负责沉淀团队经验。下面是${events.length > 1 ? `刚发生的 ${events.length} 次经历（同一批，一起判断）` : "刚发生的一次经历"}：`,
+      evText,
       known.length ? `## 已有经验（编号：内容）\n${known.map((k) => `${k.id}：${k.text}`).join("\n")}` : "## 已有经验\n（无）",
       [
-        "判断这次经历能不能归纳成对之后其他工作项也有用的做法：",
-        "- 和已有某条经验是同一类问题：merge，给出那条的编号；如果这次让它可以说得更准确，在 text 里给出改写后的完整表述，否则 text 留空。",
+        "逐条判断这次经历能不能归纳成对之后其他工作项也有用的做法：",
+        "- 和已有某条经验是同一类问题：merge，id 给那条的编号；如果这次让它可以说得更准确，在 text 里给出改写后的完整表述，否则 text 留空。",
         "- 是新的、可推广的问题：new，text 写一条经验：一两句话，说清在什么情况下要怎么做（例：并行开发时新增数据库迁移，交付前先 fetch 主干，编号接在主干最新迁移之后，确认 alembic heads 只有一个）。不写这张单的具体字段、文件名。",
         "- 只和这张单的具体需求有关、或是偶发的环境问题：skip。",
-        '只输出一个 JSON：{"action":"merge"|"new"|"skip","id":编号或null,"text":"…"}',
-      ].join("\n"),
+        events.length > 1 ? "- 同一批里同类问题只输出一次 new，其余 skip，别把同一类问题记两遍。" : null,
+        '只输出一个 JSON 数组，按经历编号逐条给出：[{"i":1,"action":"merge"|"new"|"skip","id":编号或null,"text":"…"}]',
+      ].filter(Boolean).join("\n"),
     ].join("\n\n");
-    const job = this.runtime.callAgent(L.agent, prompt, { timeoutMs: 5 * 60_000, priority: 2, collaboration: { issueId: i.id, activity: "经验归纳" } }).then((r) => {
-      const m = (r.result ?? "").match(/\{[\s\S]*\}/);
-      const out = m ? JSON.parse(m[0]) as { action?: string; id?: number | null; text?: string } : null;
-      const p = this.proj(i.projectId);
+    const r = await this.runtime.callAgent(first.agent, prompt, { timeoutMs: Math.min(15, 5 + events.length) * 60_000, priority: 2, collaboration: { issueId: first.issueId, activity: "经验归纳" } });
+    // callAgent 会收起没启动的协作；已经在跑的接着等它的结论，别把答案丢掉
+    const done = r.timedOut ? await this.runtime.waitFor(r.taskId) : r;
+    if (done.status !== "completed") return;
+    const text = done.result ?? "";
+    let items: { i?: number; action?: string; id?: number | null; text?: string }[] = [];
+    const arr = text.match(/\[[\s\S]*\]/), obj = text.match(/\{[\s\S]*\}/);
+    try { items = arr ? JSON.parse(arr[0]) : obj ? [JSON.parse(obj[0])] : []; } catch { items = []; }
+    const p = this.proj(first.projectId);
+    for (const [n, out] of items.entries()) {
+      const ev = typeof out?.i === "number" ? events[Number(out.i) - 1] : events[n];
+      if (!ev) continue;
       if (out?.action === "merge" && out.id != null && known.some((k) => k.id === Number(out.id))) {
         // 只累加次数，不进负责人动态：一张单一条，会把首页的动态刷满（次数在项目知识里看得到）
-        this.settings.reinforceKnowledge(Number(out.id), key, out.text);
+        this.settings.reinforceKnowledge(Number(out.id), ev.key, out.text);
       } else if (out?.action === "new" && out.text?.trim()) {
-        const v = this.settings.addLearned(i.projectId, "教训", out.text, key);
-        if (v && p) this.leadLog(p, `从 ${key} 沉淀了一条经验：${v.text.slice(0, 80)}`);
+        const v = this.settings.addLearned(ev.projectId, "教训", out.text, ev.key);
+        if (v && p) this.leadLog(p, `从 ${ev.key} 沉淀了一条经验：${v.text.slice(0, 80)}`);
       }
-      this.emit("project");
-    }).catch(() => {});
-    this.learning.add(job);
-    void job.finally(() => this.learning.delete(job));
+    }
+    this.emit("project");
   }
   /**
    * 智能体取消工作项：只用于收拾重复或已不需要的单。只能取消自己建的单（负责人可以取消本项目任何一张），
@@ -632,7 +741,7 @@ ${(x.description || "（没有描述）").slice(0, 1200)}`;
       if (L.runsDay !== day) { L.runsDay = day; L.runsToday = 0; this.saveProj(p); }
       if (L.runsToday >= L.dailyRuns) continue;
       const its = this.issues().filter((i) => i.projectId === p.id);
-      const bug = L.duties.bugs && its.filter((i) => i.labels.includes("bug") && !i.assignee && ["backlog", "todo"].includes(i.status) && this.linearAutoAllows(i)).sort(byPriority)[0];
+      const bug = L.duties.bugs && its.filter((i) => i.labels.includes("bug") && !i.assignee && ["backlog", "todo"].includes(i.status) && this.linearAutoAllows(i) && !this.outsideLocalWork(i,p)).sort(byPriority)[0];
       if (bug) {
         bug.assignee = pickDevRole(this.store, bug, L.agent);
         this.addComment(bug.id, L.agent, "lead", `分诊：判定为 bug，指派给 ${bug.assignee} 修复。`);

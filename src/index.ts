@@ -135,7 +135,7 @@ const previews = new Previews({
 qa.previews = simulate ? null : previews;
 // 验收记录、工作目录都按 Hub 内部编号（hubKey），不按显示的编号——后者以来源系统为准，会变
 qa.worktreeFor = (key) => {
-  const v = work.list().find((i) => i.hubKey === key);
+  const v = work.workspaceIssue(key);
   const p = v && work.proj(v.projectId);
   if (!v || !p?.repo) return null;
   const dir = workspace.dir(p, v.hubKey);
@@ -155,19 +155,19 @@ const cliRunner = new CliRunner(settings, {
   // 委派出去的子任务沿任务树找根任务；测试任务按测试记录反查被测工作项
   issueKeyFor: (task) => {
     const root = task.parentId ? store.getTask(task.rootId) ?? task : task;
-    if (root.issueId != null) return work.list().find((i) => i.id === root.issueId)?.hubKey ?? null;
+    if (root.issueId != null) return work.workspaceIssue(root.issueId)?.hubKey ?? null;
     return root.source === ("qa" as typeof root.source) ? qa.issueKeyOfTask(root.id) : null;
   },
   cwdFor: (task) => {
     // 测试任务不挂工作项（否则会被当成工作项的主运行），按测试记录反查，在被测工作项的 worktree 里跑
     const qaKey = task.issueId == null && task.source === ("qa" as typeof task.source) ? qa.issueKeyOfTask(task.id) : null;
     if (qaKey) {
-      const v = work.list().find((i) => i.hubKey === qaKey);
+      const v = work.workspaceIssue(qaKey);
       const p = v && work.proj(v.projectId);
       return v && p && workspace.enabledFor(p, store.getAgent(task.agent)) ? workspace.dir(p, v.hubKey) : null;
     }
     if (task.issueId == null) return null;
-    const v = work.list().find((i) => i.id === task.issueId);
+    const v = work.workspaceIssue(task.issueId);
     const p = v && work.proj(v.projectId);
     return v && p && workspace.enabledFor(p, store.getAgent(task.agent)) ? workspace.dir(p, v.hubKey) : null;
   },
@@ -212,6 +212,7 @@ assistant.cli = new CliChat({
   taskToken: (id) => taskToken(id, internalSecret),
   tmpDir: join(dataDir, "tmp"),
 });
+work.restoreBoardMarkLabels();
 const automation = new Automation(store, runtime, work, qa, assistant, { sentinelMs: simulate ? 8000 : 60_000, leadMs: simulate ? 12_000 : 300_000 });
 
 // 演示模式铺一套示例数据；正式模式下不自动建项目，由用户在界面上创建第一个项目

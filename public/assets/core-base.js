@@ -465,7 +465,8 @@ function connect() {
     if (e.kind === "phase" && e.result === "fail") toast(`${e.key} ${e.phase === "test" ? "检查未通过，交回执行修复" : "没通过，开始新一轮"}`, "err");
     throttleState();
   });
-  es.addEventListener("task", (ev) => { const { task } = JSON.parse(ev.data); if (task.issueId != null || task.source === "qa") throttleState(); });
+  es.addEventListener('board-slots', () => { if (viewActive('issues')) throttleState(); });
+  es.addEventListener("task", (ev) => { const { task } = JSON.parse(ev.data); if (task.issueId != null || task.source === "qa" || task.collaboration || task.boardScope || (task.parentId && viewActive('issues'))) throttleState(); });
 }
 
 async function loadAll() {

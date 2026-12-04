@@ -80,7 +80,9 @@ test("资深评审需要修改：不合并，交回开发", async () => {
   const s = await scenario("1. 迁移编号冲突\n结论：需要修改");
   assert.deepEqual(s.merged, []);
   assert.equal(reworkCount(s.i, "senior"), 1);
-  assert.equal(s.i.resumeFrom, "do");
+  assert.equal(s.i.status, 'in_progress');
+  assert.equal(s.i.phase, 'do');
+  assert.equal(s.i.phases.at(-1)?.result, 'active');
   assert.match(s.log, /需要修改，已交回 developer/);
 });
 
@@ -135,7 +137,8 @@ test("PR 与主干冲突导致 CI 没跑：不干等也不当成「CI 没有运�
   assert.equal(s.asked.length, 0);
   assert.deepEqual(s.merged, []);
   assert.equal(reworkCount(s.i, "conflict"), 1);
-  assert.equal(s.i.resumeFrom, "do");
+  assert.equal(s.i.status, 'in_progress');
+  assert.equal(s.i.phase, 'do');
   assert.match(s.log, /GitHub 不会在冲突的 PR 上运行 CI/);
   assert.doesNotMatch(s.i.pr?.guard ?? "", /CI 没有运行/);
 });
@@ -189,7 +192,8 @@ test("只用本地验证：不看 GitHub CI；本地失败交回开发，带上�
   const s = await scenario("结论：通过", undefined, { dv: { ci: "local", testCmd: "echo 'FAILED tests/test_x.py::test_a'; exit 1" } });
   assert.deepEqual(s.merged, []);
   assert.equal(reworkCount(s.i, "ci"), 1);
-  assert.equal(s.i.resumeFrom, "do");
+  assert.equal(s.i.status, 'in_progress');
+  assert.equal(s.i.phase, 'do');
   assert.match(s.log, /本地验证没有通过/);
   assert.match(s.log, /FAILED tests\/test_x\.py::test_a/);
 });
@@ -206,7 +210,8 @@ test("单会话流程：没被护栏拦下的单，合并前也做一次独立�
 test("单会话流程：独立评审要求修改就交回开发，不合并", async () => {
   const s = await scenario("1. 漏了空值处理\n结论：需要修改", ["src/a.ts"], { preset: { single: true, express: true, pr: smallPr() } });
   assert.deepEqual(s.merged, []);
-  assert.equal(s.i.resumeFrom, "do");
+  assert.equal(s.i.status, 'in_progress');
+  assert.equal(s.i.phase, 'do');
 });
 
 test("单会话流程：被护栏拦下已经做过资深评审的，不重复评审", async () => {

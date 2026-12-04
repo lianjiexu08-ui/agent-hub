@@ -8,8 +8,9 @@ import { deniedWrites, sandboxAvailable, wrapInSandbox, writablePaths } from "./
 import { spawn, type ChildProcess } from "node:child_process";
 import { execFileSync, execFile } from "node:child_process";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {randomUUID} from 'node:crypto';
 import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import type { CliExecutor } from "./runtime.ts";
 import type { Settings } from "./settings.ts";
@@ -94,8 +95,14 @@ export function compactEnv(runtime: string): Record<string, string> {
 
 /** 进程还在、而且确实是那个 CLI（防止进程号被复用后误认） */
 function cliAlive(pid: number, bin: string): boolean {
+  // 直接读 /proc：以前用 execFileSync("ps") 判断，接管 20 多个运行后每 300ms 每单 fork 一次 ps，
+  // 事件循环被同步子进程堵死（实测 spawn + 阻塞占掉一个多核，接口响应十几秒）。
   let cmd = "";
-  try { cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).trim(); } catch { return false; }
+  try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean).join(" "); } catch { cmd = ""; }
+  if (!cmd) {
+    // macOS 没有 /proc：退回 ps，但只在真的要判断时调用
+    try { cmd = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).trim(); } catch { return false; }
+  }
   const name = bin.split("/").pop() ?? bin;
   return !!cmd && cmd.split(/\s+/)[0].endsWith(name);
 }
@@ -177,6 +184,19 @@ export class CliRunner implements CliExecutor {
   private children = new Map<number, { child: ChildProcess; bin: string }>();
   /** 正在跑的 CLI 运行（任务 → 交接信息 + 停止读取输出的函数） */
   private runs = new Map<string, Handoff & { stop: () => void; at: () => number }>();
+  /** Capture the original process group before an operator requests a writer handoff. */
+  writerFence(id:string): (()=>boolean)|null {
+    const pid=this.runs.get(id)?.pid;
+    if(!pid || process.platform!=='linux') return null;
+    return ()=>{
+      try { process.kill(-pid,0); } catch(e) { return (e as NodeJS.ErrnoException).code==='ESRCH'; }
+      // A reparented zombie cannot write. Fail closed on inaccessible /proc entries.
+      return !readdirSync('/proc').filter(n=>/^\d+$/.test(n)).some(n=>{
+        try { const s=readFileSync(`/proc/${n}/stat`,'utf8'),[state,,group]=s.slice(s.lastIndexOf(')')+2).split(' '); return Number(group)===pid && state!=='Z' && state!=='X'; }
+        catch(e){return (e as NodeJS.ErrnoException).code!=='ENOENT' && (e as NodeJS.ErrnoException).code!=='ESRCH';}
+      });
+    };
+  }
   /** 上一个 Hub 进程交接过来、等着接回的运行 */
   private adoptable = new Map<string, Handoff>();
   /** 已交接给新进程的任务：这边不再收尾（不删临时目录、不还原文件） */
@@ -326,6 +346,12 @@ export class CliRunner implements CliExecutor {
     writeFileSync(mcpFile, JSON.stringify(mcp, null, 2));
     // 没有 --mcp-config 参数的 CLI：把 Hub 的 MCP 桥写进工作目录里它会读的配置文件（运行结束还原，提交时排除，见 HUB_FILES）
     if (agent.runtime === "gemini") restoreFiles.push(placeHubFile(cwd, ".gemini/settings.json", mcp));
+    // Antigravity CLI：读工作区的 .agents/mcp_config.json（全局那份在 ~/.gemini/config/mcp_config.json，不动它）
+    if (agent.runtime === "antigravity") {
+      // .agents/ 里的文件含任务令牌、只为这次运行存在：从 git 排除，免得智能体 git add -A 时提交进去
+      this.excludeFromGit(cwd, ".agents/");
+      restoreFiles.push(placeHubFile(cwd, ".agents/mcp_config.json", mcp));
+    }
     // pi：读项目里的 .pi/mcp.json，需要 -a（信任本次运行的项目文件）才会加载。
     // 注意 pi 的 timeout 单位是秒（默认 60 秒，report_phase 等测试会超时）；按毫秒填会让定时器溢出、连接立刻失败
     if (agent.runtime === "pi") {
@@ -345,7 +371,7 @@ export class CliRunner implements CliExecutor {
     const skillsDir = adopted ? (adopted.skills ? "adopted" : null) : agent.runtime === "claude-code" ? this.writeSkills(agent, cwd) : null;
 
     // pi 的 MCP 工具藏在 codemode 后面，告诉它去哪找 Hub 的工具
-    const system = agent.runtime === "pi" ? `${ctx.system}\n\n## Hub 工具\nreport_phase、comment_issue、load_skill 等 Hub 工具由 MCP 服务器「hub」提供，工具名形如 mcp__hub__report_phase。单会话交付流程：需求理解、计划、执行、测试、评审都在会话内自己完成，全部做完后调用一次 report_phase(phase=\"do\", result=\"pass\")。` : ctx.system;
+    const system = agent.runtime === "pi" ? `${ctx.system}\n\n## Hub 工具\nreport_phase、comment_issue、load_skill 等 Hub 工具由 MCP 服务器「hub」提供，工具名形如 mcp__hub__report_phase。只按本次任务的阶段和职责使用工具：仅执行交付的开发主任务调用 report_phase；只读规划、扫描、评审只返回所要求的结论。` : ctx.system;
     // 会话：同一底座用主会话；兜底换了底座时，由 sessionFor 给出这张单在这个底座上的会话（没有就新开，并补上任务背景）
     const sess = this.sessionFor?.(task, agent) ?? null;
     const input = sess?.preamble ? `${sess.preamble}\n\n${task.input}` : task.input;
@@ -365,6 +391,11 @@ export class CliRunner implements CliExecutor {
     let args = splitArgs(template);
     // 模型留空时去掉 --model / -m 参数
     if (!agent.cliModel) args = args.filter((a, i) => !(a === "{model}" || (["--model", "-m"].includes(a) && args[i + 1] === "{model}")));
+    // Linux limits the bytes in each argv entry, independently of ARG_MAX. Pi print mode accepts
+    // the same prompt on stdin. Do not reinterpret positional arguments of custom wrappers.
+    const promptIndex=args.indexOf('{prompt}');
+    const viaStdin=agent.runtime==='pi' && basename(args[0]??'')==='pi' && (args.includes('-p') || args.includes('--print')) && promptIndex>0 && args.filter(a=>a.includes('{prompt}')).length===1 && Buffer.byteLength(finalPrompt)>96*1024;
+    if (viaStdin) args.splice(promptIndex,1);
     args = args.map((a) => a.replace(/\{(prompt|system|model|mcp_config)\}/g, (_, k) => vars[k] ?? ""));
     // 会话：pi 用 --session-id（有就续、没有就建）；Claude Code 首次 --session-id、续跑 --resume
     // fresh：兜底换了底座，原会话属于另一个 CLI，不能续，开新会话
@@ -386,6 +417,8 @@ export class CliRunner implements CliExecutor {
     const saved = adopted ? this.store?.getMessages(task.id) : null;
     const transcript: BetaMessageParam[] = saved?.length ? [...saved] : [{ role: "user", content: input }];
     let result = "", cost: number | undefined, inTok = 0, outTok = 0, lastText = "", raw = "", stderr = "";
+    /** 边跑边读 stderr：stderr 变量要等进程退出才有值，而事件流里就要用它判断失败原因 */
+    let readErr: () => string = () => stderr;
     /** pi 最近一次模型请求的错误；后续有成功的回复就清掉 */
     let piError: string | null = null;
     // 花销边跑边算、边跑边报：运行被打断（重启、网络、取消）时已经花掉的也要记账。
@@ -475,6 +508,54 @@ export class CliRunner implements CliExecutor {
       } else if (ev.type === "agent_end") {
         if (piError) throw new Error(piError);
         result = lastText;
+      } else if (ev.event === "step_update" && ev.step_update) {
+        // Antigravity CLI（agy --output-format stream-json）：每个步骤一条事件，ACTIVE 是中间态、DONE 才算数
+        const st = ev.step_update;
+        if (st.state !== "DONE") return;
+        const u = st.usage;
+        if (u) {
+          // 逐步骤累加。cache_read_tokens 已包含在 input_tokens 里（total = input + output），不重复计
+          inTok += u.input_tokens ?? 0;
+          outTok += u.output_tokens ?? 0;
+          // agy 的 cache_read_tokens 是 input_tokens 的子集（total = input + output），两个都原样传会把缓存部分算两遍
+          const spent = cliCostOf(String(agent.cliModel || ""), { input: Math.max(0, (u.input_tokens ?? 0) - (u.cache_read_tokens ?? 0)), output: u.output_tokens ?? 0, cacheRead: u.cache_read_tokens ?? 0 });
+          if (spent) cost = (cost ?? 0) + spent;
+          report();
+        }
+        if (st.step_type === "agent_response" && typeof st.text_delta === "string" && st.text_delta.trim()) {
+          transcript.push({ role: "assistant", content: [{ type: "text", text: String(st.text_delta) }] as never });
+          lastText = String(st.text_delta);
+        } else if (st.step_type === "tool" && st.tool_info) {
+          const id = `agy_${st.conversation_id ?? ""}_${st.step_index ?? transcript.length}`;
+          const name = String(st.tool_name ?? st.tool_info.name ?? "tool");
+          transcript.push({ role: "assistant", content: [{ type: "tool_use", id, name, input: st.tool_info.parameters ?? {} }] as never });
+          const out = st.tool_info.output;
+          transcript.push({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content: (typeof out === "string" ? out : JSON.stringify(out ?? "")).slice(0, 4000) }] as never });
+        }
+      } else if (ev.event === "result" && ev.result) {
+        // agy 的收尾事件：status 不是 SUCCESS 就当失败，把原因抛出去交给上层兜底
+        const r = ev.result;
+        const status = String(r.status ?? "");
+        if (status && status.toUpperCase() !== "SUCCESS") {
+          // agy 把账号不可用、未登录这类原因只写在 stderr 和自己的日志里，result 事件只给一句
+          // "context canceled"：拼上 stderr 才看得出到底是什么挡住了，不然排查只能靠猜
+          const why = String(r.error ?? r.message ?? r.response ?? `agy 返回 ${status}`);
+          const err = readErr();
+          const hint = /eligibility check failed|not eligible/i.test(err) ? "：账号不可用（Antigravity 在该账号所在地区未开放）"
+            : /sign in|not signed in|authentication/i.test(err) ? "：未登录（在服务器上跑一次 agy 登录）" : "";
+          throw new Error(`${why}${hint}`);
+        }
+        result = String(r.response ?? lastText ?? "");
+        // 逐步骤没统计到用量时（没有 usage 字段）用汇总的兜底
+        if (!inTok && !outTok && r.usage) {
+          inTok = r.usage.input_tokens ?? 0;
+          outTok = r.usage.output_tokens ?? 0;
+          const spent = cliCostOf(String(agent.cliModel || ""), { input: Math.max(0, inTok - (r.usage.cache_read_tokens ?? 0)), output: outTok, cacheRead: r.usage.cache_read_tokens ?? 0 });
+          if (spent) cost = (cost ?? 0) + spent;
+          report();
+        }
+      } else if (ev.event === "init") {
+        // 运行配置（cwd / tools / permission_mode），没有要记的内容
       } else {
         // 其他 CLI：尽量提取文本
         const t = ev.response ?? ev.text ?? ev.content ?? ev.message?.content ?? ev.delta?.text;
@@ -497,8 +578,16 @@ export class CliRunner implements CliExecutor {
       let pid = adopted?.pid ?? 0;
       if (!adopted) {
         const o = openSync(outFile, "w"), e = openSync(errFile, "w");
-        try { child = spawn(cmd, rest, { cwd, env: { MCP_TOOL_TIMEOUT: String(HUB_TOOL_TIMEOUT_MS), ...compactEnv(agent.runtime), ...process.env, ...this.settings.secretEnv(), ...hubEnv }, stdio: ["ignore", o, e], detached: process.platform !== "win32" }); }
-        finally { closeSync(o); closeSync(e); }
+        let inputFd:number|undefined;
+        try {
+          if (viaStdin) {
+            const file=join(work,`stdin-${randomUUID()}`);
+            const fd=openSync(file,'wx',0o600);
+            try { writeFileSync(fd,finalPrompt);inputFd=openSync(file,'r'); }
+            finally { closeSync(fd);rmSync(file,{force:true}); }
+          }
+          child = spawn(cmd, rest, { cwd, env: { MCP_TOOL_TIMEOUT: String(HUB_TOOL_TIMEOUT_MS), ...compactEnv(agent.runtime), ...process.env, ...this.settings.secretEnv(), ...hubEnv }, stdio: [inputFd ?? 'ignore', o, e], detached: process.platform !== "win32" }); }
+        finally { if(inputFd!==undefined)closeSync(inputFd); closeSync(o); closeSync(e); }
         this.track(child, cmd);
         pid = child.pid ?? 0;
       }
@@ -537,6 +626,7 @@ export class CliRunner implements CliExecutor {
         } catch { /* 没有 stderr 文件 */ }
       };
       const errTail = () => { try { return readFileSync(errFile, "utf8").slice(-4000); } catch { return ""; } };
+      readErr = errTail;
       const finish = (code: number | null) => {
         if (settled) return;
         try { drain(); if (buf.trim()) onLine(buf.trim()); } catch (e) { return done(e as Error); }
@@ -546,11 +636,13 @@ export class CliRunner implements CliExecutor {
         const ok = code === null ? !!result || !!lastText : code === 0;
         done(ok ? undefined : new Error(code === null ? `${cmd} 已结束但没有给出结果（Hub 重启期间接管）：${stderr.trim().split("\n").slice(-3).join(" ") || "（无输出）"}` : `${cmd} 退出码 ${code}：${stderr.trim().split("\n").slice(-3).join(" ") || "（无输出）"}`));
       };
+      // 接回来的运行靠轮询判断存活：300ms 一次 × 20 多个运行太费，1.5s 足够发现已经结束的
+      const pollMs = child ? 300 : 1500;
       const poll = setInterval(() => {
         try { drain(); } catch (e) { killProcessTree(target, "SIGKILL"); done(e as Error); return; }
         // 接回来的进程不是这个 Hub 的子进程，收不到 close 事件：看进程还在不在
         if (!child && !cliAlive(pid, adopted!.bin)) finish(null);
-      }, 300);
+      }, pollMs);
       // 接回来的运行没有子进程句柄撑着事件循环：轮询本身就是在等它，不能 unref（否则没有 HTTP 服务时进程会提前退出）
       if (!adopted) poll.unref?.();
       this.runs.set(task.id, {

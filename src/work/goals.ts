@@ -7,10 +7,10 @@ import { breakdownPrompt, parsePlan, planDescription, planLayers, retryPrompt, v
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { WorkMultica } from "./multica-sync.ts";
+import { WorkFlowScan } from './flow-scan.ts';
 
 import { type Issue, ME, type Project, baseOf, deliveryOf, now, WorkError } from "./core.ts";
-export abstract class WorkGoals extends WorkMultica {
+export abstract class WorkGoals extends WorkFlowScan {
   // ---------- 目标：一次拆分计划建出来的一组工作项（docs/frontend-redesign.md） ----------
   /** 拆分计划创建前先建目标；之后逐张 create 时带上 goal: { id, index } 挂上来。planLayers 是计划里的序号（从 1 开始）按批分组 */
   createGoal(input: { projectId: string; title?: string; text?: string; planLayers?: number[][]; planCost?: number }, actor = ME): Goal {

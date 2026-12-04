@@ -31,6 +31,29 @@ test("简单：已经进了「执行」阶段也照样判断（开工时先进�
   assert.equal(asked(), 1, "只判一次");
 });
 
+test("开关打开前就开工过的老单：没有难易记录也补判一次，简单的照样走小单模型", async () => {
+  const { s, key, rate, target, asked } = await setup('{"level":"simple","reason":"改一处"}');
+  const i = s.work.find(key);
+  // 之前跑过一次（旧门槛下这种单永远不会被判定）
+  s.store.insertTask({ id: "old-run", rootId: "old-run", agent: "developer", input: "x", status: "failed", result: null, error: "中断", parentId: null, depth: 0, hops: 0, source: "issue", issueId: i.id, priority: 2 });
+  await rate(s.work.find(key));
+  assert.equal(asked(), 1);
+  assert.equal(s.work.find(key).difficulty?.level, "simple");
+  assert.deepEqual(target(s.work.find(key)), { runtime: "pi", model: "ds/flash" });
+});
+
+test("返工 ≥2 次：不补判难易，照旧用智能体自己的模型", async () => {
+  const { s, key, rate, target, asked } = await setup('{"level":"simple","reason":"改一处"}');
+  const i = s.work.find(key);
+  const at = new Date().toISOString();
+  i.phases = [{ phase: "test", cycle: 1, result: "fail", startedAt: at, endedAt: at, note: "用例没过" }, { phase: "review", cycle: 2, result: "fail", startedAt: at, endedAt: at, note: "评审退回" }];
+  s.store.docPut("issues", i.id, i);
+  await rate(s.work.find(key));
+  assert.equal(asked(), 0, "返工多的单不补判");
+  assert.equal(s.work.find(key).difficulty, undefined);
+  assert.equal(target(s.work.find(key)), null);
+});
+
 test("普通 / 判断失败：照旧用智能体自己的模型", async () => {
   const a = await setup('{"level":"normal","reason":"跨两个模块"}');
   await a.rate(a.s.work.find(a.key));

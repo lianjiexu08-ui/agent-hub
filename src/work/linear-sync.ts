@@ -8,6 +8,8 @@ import { pickDevRole } from "../roles.ts";
 import { pickState, type LinearIssue, type LinearState } from "../linear.ts";
 import { type Issue, type LinearAutoRun, ME, PRIORITY_LABEL, type Project, STATUS_LABEL, defaultLinear, flowOf, normalizeAutoRun, now, remoteStatusOf, sinceFor, WorkError } from "./core.ts";
 
+import { linearAutoAllowsCard, linearWhoMatches } from '../../public/assets/board-policy.js';
+
 export abstract class WorkLinear extends WorkProjects {
   // ======================= Linear 同步 =======================
   protected canPushLinear(p?: Project): boolean { return !!p?.linear && (p.linear.mode === "two_way" || p.linear.mode === "push"); }
@@ -41,19 +43,19 @@ export abstract class WorkLinear extends WorkProjects {
   protected linearAuto(p?: Project): LinearAutoRun { return normalizeAutoRun(p?.linear?.autoRun); }
   /** 这个 issue 的 Linear 指派人是否在自动执行范围内 */
   protected linearWhoOk(A: LinearAutoRun, i: Issue): boolean {
-    if (A.scope === "all") return true;
-    if (A.scope !== "assignees") return false;
-    const who = i.linear?.assignee?.id;
-    return !!who && A.assignees.some((x) => x.id === who);
+    return linearWhoMatches(A,i);
   }
   /** 项目是否启用了自动执行范围（来源含 Linear、同步未关闭、范围不是 off） */
   protected linearAutoOn(p?: Project): p is Project { return !!p?.linear && this.fromLinear(p) && p.linear.mode !== "off" && this.linearAuto(p).scope !== "off"; }
   /** 是否允许智能体不经人指派就接手这个工作项。非 Linear 工作项、或项目没启用范围时不限制 */
   protected linearAutoAllows(i: Issue): boolean {
-    const p = this.proj(i.projectId);
-    if (!i.linear || !this.linearAutoOn(p)) return true;
-    const A = this.linearAuto(p);
-    return this.linearWhoOk(A, i) && A.states.includes(i.status);
+    return linearAutoAllowsCard(this.proj(i.projectId),i);
+  }
+  /** Existing in-progress, assigned writer only. Intake states gate new claims, not
+   * the same operator-approved execution round; the current assignee scope still applies. */
+  protected linearAllowsContinuation(i:Issue) {
+    const p=this.proj(i.projectId);
+    return this.linearAutoAllows(i) || (i.status==='in_progress' && !!i.assignee && this.linearAutoOn(p) && this.linearWhoOk(this.linearAuto(p),i));
   }
   /** 曾被自动接手、现在已不在范围内 */
   protected linearAutoOut(i: Issue): boolean { return !!i.linear?.auto?.claimed && !this.linearAutoAllows(i); }
@@ -98,7 +100,7 @@ export abstract class WorkLinear extends WorkProjects {
           this.save(i);
           continue;
         }
-        if (!A.states.includes(i.status) || i.assignee || st.fired || this.activeRun(i.id)) continue;
+        if (!A.states.includes(i.status) || i.assignee || st.fired || this.activeRun(i.id) || this.outsideLocalWork(i,p)) continue;
         const agent = pickDevRole(this.store, i, null);
         if (!agent) continue;
         i.assignee = agent;
@@ -193,7 +195,7 @@ export abstract class WorkLinear extends WorkProjects {
         // 「不在导入范围」只对从 Linear 导入的单成立：Hub 自己建、推到 Linear 的单（负责人分诊、拆单）在 Linear 上没有指派人，
         // 按「只导入指派给我的」判会被误藏（12-02 OPS-529 进行中被藏、运行被拒）
         const imported = i.createdBy === "Linear 导入";
-        const hidden = r.trashed ? "deleted" : r.archivedAt ? "archived" : imported && !matchesScope(r) ? "out_of_scope" : undefined;
+        const hidden = r.trashed ? "deleted" : r.archivedAt ? "archived" : imported && !i.linear.manual && !matchesScope(r) ? "out_of_scope" : undefined;
         const visibilityChanged = i.linear.hidden !== hidden;
         if (!stateChanged && !prioChanged && !whoChanged && !visibilityChanged) continue;
         const notes: string[] = [];
@@ -229,20 +231,7 @@ export abstract class WorkLinear extends WorkProjects {
         if (r.trashed || r.archivedAt || r.state?.type === "completed" || r.state?.type === "canceled") continue;
         if (mine.some((i) => i.linear?.id === r.id)) continue;
         if (!matchesScope(r)) { skipped++; continue; }
-        // 导入时必须按远端状态映射本地状态：否则本地默认「待规划」，
-        // 紧接着的回推会把 Linear 上原本 Todo / In Progress 的 issue 覆盖成 Backlog。
-        const mapped = remoteStatusOf(r.state) ?? "backlog";
-        const i = this.newIssue(p, { title: r.title || "(无标题)", description: r.description ?? "", labels: r.labels, priority: r.priority ?? 0, status: mapped, createdBy: "Linear 导入" });
-        i.linear = {
-          id: r.id, identifier: r.identifier, url: r.url, state: "open", stateId: r.state?.id,
-          priority: r.priority ?? 0, localStatus: mapped, syncedAt: now(),
-          // 只读镜像：记下 Linear 上的真名，供展示。不写进 i.assignee（那是智能体名），也不回推
-          creator: r.creator ? { id: r.creator.id, name: r.creator.name } : null,
-          assignee: r.assignee ? { id: r.assignee.id, name: r.assignee.name } : null,
-        };
-        this.save(i);
-        this.addComment(i.id, "system", "system", `从 Linear ${r.identifier} 导入`);
-        touched.add(i.id); // 本轮回推跳过，避免把刚导入的状态写回去
+        this.importLinearIssue(p, r, { manual: false });
         imported++;
       }
     }
@@ -262,6 +251,68 @@ export abstract class WorkLinear extends WorkProjects {
     const auto = await this.linearAutoPass(id).catch(() => 0);
     const text = `Linear 同步完成：导入 ${imported} 个${skipped ? `（${skipped} 个不在导入范围内，已跳过）` : ""}、拉回远端变更 ${pulled} 个、写回 ${pushed} 个${auto ? `、自动开始执行 ${auto} 个` : ""}`;
     this.syncLog(id, "ok", text);
+    this.emit("sync");
+    return text;
+  }
+
+  /** 把一条远端 issue 建成本地工作项（同步与手动拉取共用）。parent 用于手动拉子单时挂到父单下面 */
+  protected importLinearIssue(p: Project, r: LinearIssue, opts: { manual?: boolean; parentId?: number | null } = {}): Issue {
+    // 已导入过（可能被范围藏了）：恢复出来，不重复建单
+    const exist = this.snapshot().issues.find((x) => x.linear?.id === r.id);
+    if (exist) {
+      const cur = this.getIssue(exist.id)!;
+      cur.linear = { ...cur.linear!, hidden: undefined, manual: opts.manual ?? cur.linear?.manual ?? false, syncedAt: now() };
+      if (opts.parentId != null) cur.parentId = opts.parentId;
+      this.save(cur);
+      return cur;
+    }
+    // 导入时必须按远端状态映射本地状态：否则本地默认「待规划」，
+    // 紧接着的回推会把 Linear 上原本 Todo / In Progress 的 issue 覆盖成 Backlog。
+    const mapped = remoteStatusOf(r.state) ?? "backlog";
+    const i = this.newIssue(p, { title: r.title || "(无标题)", description: r.description ?? "", labels: r.labels, priority: r.priority ?? 0, status: mapped, createdBy: "Linear 导入", parentId: opts.parentId ?? null });
+    i.linear = {
+      id: r.id, identifier: r.identifier, url: r.url, state: "open", stateId: r.state?.id,
+      priority: r.priority ?? 0, localStatus: mapped, syncedAt: now(),
+      ...(opts.manual ? { manual: true } : {}),
+      // 只读镜像：记下 Linear 上的真名，供展示。不写进 i.assignee（那是智能体名），也不回推
+      creator: r.creator ? { id: r.creator.id, name: r.creator.name } : null,
+      assignee: r.assignee ? { id: r.assignee.id, name: r.assignee.name } : null,
+    };
+    this.save(i);
+    this.addComment(i.id, "system", "system", `从 Linear ${r.identifier} 导入${opts.manual ? "（手动拉取，不受导入范围限制）" : ""}`);
+    return i;
+  }
+
+  /**
+   * 手动把指定编号的 Linear issue 拉进看板（可带子单）。
+   * 导入范围是按「指派给谁 / 标签」批量的，团队里偶发的特殊情况没法用范围表达；
+   * 手动拉进来的打上 manual 标记，后续同步不会再把它们按范围藏起来。
+   */
+  async pullLinear(projectId: string, identifiers: string[], opts: { children?: boolean } = {}): Promise<string> {
+    const p = this.proj(projectId);
+    if (!p) throw new WorkError("项目不存在", 404);
+    const cfg = p.linear;
+    if (!cfg) throw new WorkError("项目尚未绑定 Linear 团队");
+    if (!Array.isArray(identifiers) || !identifiers.length) throw new WorkError("请给出要拉取的 Linear 编号，如 OPS-401");
+    const done: string[] = [], missing: string[] = [];
+    for (const raw of identifiers) {
+      // 走代理访问 Linear 偶发 ECONNRESET：重试两次再判「没找到」，别让人以为自己编号打错了
+      let got: Awaited<ReturnType<typeof this.linear.issueByIdentifier>> = null, err = "";
+      for (let n = 0; n < 3 && !got; n++) {
+        if (n) await new Promise((r) => setTimeout(r, 1500 * n));
+        got = await this.linear.issueByIdentifier(raw, { children: !!opts.children }).catch((e: Error) => { err = e.message; return null; });
+      }
+      if (!got) { missing.push(`${raw}${err ? `（${err}）` : "（Linear 上没这个编号）"}`); continue; }
+      const parent = this.importLinearIssue(p, got.issue, { manual: true });
+      done.push(got.issue.identifier);
+      for (const c of got.children) {
+        if (c.trashed || c.state?.type === "canceled") continue;
+        this.importLinearIssue(p, c, { manual: true, parentId: parent.id });
+        done.push(c.identifier);
+      }
+    }
+    const text = `手动拉取 Linear：${done.length ? `已导入 ${[...new Set(done)].join("、")}` : "没有可导入的单"}${missing.length ? `；没拉到 ${missing.join("、")}` : ""}`;
+    this.syncLog(projectId, missing.length ? "warn" : "ok", text);
     this.emit("sync");
     return text;
   }

@@ -9,18 +9,18 @@ import { randomUUID } from "node:crypto";
 import { HOG_MB, ME, TERMINAL, WorkError, now, reworkTotal} from "./core.ts";
 import { WorkHandoff } from "./handoff.ts";
 
-import { type HubDefect, type Issue, PHASE_LABEL, type Phase, migrateHold, migrateReworks, modelLabel } from "./core.ts";
+import { type CostRow, type HubDefect, type Issue, PHASE_LABEL, type Phase, migrateHold, migrateReworks, modelLabel } from "./core.ts";
 export abstract class WorkSentinel extends WorkHandoff {
   // ======================= 哨兵用 =======================
   // testing：智能体在等 Hub 干活（验收、视觉评审、交付收尾、等 CI…），不是卡住——它的运行在这期间没有心跳。
   // 12-01 OPS-376：测试刚过、视觉评审还在做，哨兵判「无响应」把运行停了，评审阶段没建起来，评审结论登记不进去
   health() {
-    return this.store.listTasks({ status: "running", limit: 500 }).filter((t) => t.issueId != null && t.parentId === null).map((t) => {
+    return this.store.listTasks({ status: "running", limit: 500, lean: true }).filter((t) => t.issueId != null && t.parentId === null).map((t) => {
       const i = this.getIssue(t.issueId!);
       if (!i) return null;
       const rec = i.phases.findLast((p) => p.result === "active");
       const mins = (iso: string) => (Date.now() - new Date(iso).getTime()) / 60000;
-      const lastChild = this.store.listTasks({ rootId: t.id, limit: 1 })[0];
+      const lastChild = this.store.listTasks({ rootId: t.id, limit: 1, lean: true })[0];
       const beat = [t.updatedAt, lastChild?.updatedAt].filter(Boolean).sort().at(-1)!;
       return { key: this.key(i), title: i.title, projectId: i.projectId, agent: t.agent, phase: rec?.phase ?? null, phaseMin: rec ? mins(rec.startedAt) : 0, idleMin: mins(beat), testing: rec?.phase === "test" || this.hubOps.has(i.id), canBoost: this.canBoost(i) };
     }).filter(Boolean);
@@ -70,17 +70,29 @@ export abstract class WorkSentinel extends WorkHandoff {
   budgetBlockedFor(i: Issue): string | null {
     return this.settings.budgetBlocked(i.projectId, this.runsOf(i.id).reduce((s, r) => s + this.runCost(r), 0), this.costs());
   }
+  /** One projected cost snapshot per scan batch, not a history query per open card. */
+  protected scanBudget(projectId: string): (i: Issue) => boolean {
+    const b=this.cfg().budget, costs=this.reading(()=>this.costs());
+    const daily=b.daily && this.settings.spent(costs)>=b.daily;
+    const project=b.perProject[projectId] && this.settings.spent(costs,projectId)>=b.perProject[projectId];
+    const ok=new Map<number,boolean>();
+    return i=>{
+      if (daily || project) return false;
+      if (!b.perIssue || !this.store.lastIssueRun(i.id)) return true;
+      if (!ok.has(i.id)) ok.set(i.id,this.runsOf(i.id).reduce((n,t)=>n+this.runCost(t),0)<b.perIssue);
+      return ok.get(i.id)!;
+    };
+  }
   async retryFailed(ref: string) {
     const i = this.find(ref);
-    if (i.status !== "todo" || !i.assignee || this.activeRun(i.id)) return false;
+    if (i.status !== "todo" || !i.assignee || i.humanBlock || this.goalPaused(i) || this.pauseStarts || this.cfg().paused || this.memoryLow() || this.activeRun(i.id) || this.preparing.has(i.id) || this.depsPending(i).length || this.fileBlockers(i).length) return false;
     // 预算挡着：停在原地等恢复，不反复宣布「自动重试」（重试也起不来，只会刷屏）
     if (this.budgetBlockedFor(i)) return false;
     const last = this.runsOf(i.id).at(-1);
     this.addComment(i.id, "sentinel", "system", last?.status === "completed" ? "🛡 哨兵：上次运行没有走完生命周期就结束了，自动重试"
       : last?.status === "cancelled" ? `🛡 哨兵：上次运行被中断（服务重启等），从「${PHASE_LABEL[i.resumeFrom ?? ""] ?? "中断处"}」继续`
       : "🛡 哨兵：上次运行失败（非需求问题），自动重试");
-    await this.startRun(i, "哨兵");
-    return true;
+    return !!(await this.startRun(i, "哨兵"));
   }
   /** 升级后用的底座和模型；没开、底座没配置、或智能体本来就在用它时返回 null */
   protected boostTarget(agent: string | null | undefined): { runtime: string; model: string } | null {
@@ -133,8 +145,9 @@ export abstract class WorkSentinel extends WorkHandoff {
   }
   protected async rateDifficulty(i: Issue): Promise<void> {
     const S = this.cfg(), T = S.smallTickets;
-    // 「第一次」= 这张单之前没有任何运行（开工时会先进「执行」阶段，所以不能看阶段记录）
-    if (this.simulate || !T?.on || !this.smallAllowed(i) || i.scope || i.difficulty || this.runsOf(i.id).length) return;
+    // 每张单只判一次。早就在跑的老单（开关打开之前就开工过）没记录也补判，
+    // 但返工 ≥2 次说明便宜模型撑不住，不补判；拆过单的走 smallTarget 的 scope 分支
+    if (this.simulate || !T?.on || !this.smallAllowed(i) || i.scope || i.difficulty || this.reworks(i).total > 1) return;
     if (i.assignee === "frontend-dev" || devArea(i) === "frontend-dev") return;
     const prompt = [
       "判断这张开发工作项的难度，决定交给便宜模型还是强模型做。",
@@ -153,7 +166,7 @@ export abstract class WorkSentinel extends WorkHandoff {
       if (!level) return;
       i.difficulty = { level, reason: String(o.reason ?? "").slice(0, 200), at: now() };
       this.save(i);
-      if (level === "simple") this.addComment(i.id, "system", "system", `🪶 开工前判断为简单任务（${i.difficulty.reason}），交给 ${T.runtime} ${T.model ?? ""} 做；返工 ${S.escalation?.reworks || 2} 次会升级回强模型`);
+      if (level === "simple") this.addComment(i.id, "system", "system", `🪶 ${this.runsOf(i.id).length ? "补判（之前没记录难易）" : "开工前判断"}为简单任务（${i.difficulty.reason}），交给 ${T.runtime} ${T.model ?? ""} 做；返工 ${S.escalation?.reworks || 2} 次会升级回强模型`);
     } catch { /* 判断失败：按普通处理 */ }
   }
   /** 测试 / 评审未通过、CI 修复、资深评审退回，合计返工了几次 */
@@ -166,6 +179,10 @@ export abstract class WorkSentinel extends WorkHandoff {
   canBoost(i: Issue) { return !i.boost && !!this.boostFor(i); }
   /** 这张单升级后用什么：设置里的升级模型；小单的升级模型和智能体自己的一样时，升级就是回到智能体自己的模型 */
   protected boostFor(i: Issue): { runtime: string; model: string } | null {
+    // 分阶段的单：执行层固定用项目的执行模型（现在是 deepseek），返工不再升级回强模型——
+    // 返工多说明需求理解/规划不到位（已改为规划层出细活 + 不合格规划打回），不是换模型能修的。
+    // 以前这里回 policy.strong，卡片上会写「改由 claude-opus 接手」而实际还在 deepseek 上跑（agentFor 又拦了回去），纯误导。
+    if (i.staged) return null;
     const b = this.boostTarget(i.assignee);
     if (b) return b;
     const a = this.smallTarget(i) && i.assignee ? this.store.getAgent(i.assignee) : null;
@@ -280,7 +297,15 @@ export abstract class WorkSentinel extends WorkHandoff {
     }
     return done;
   }
-  costs() {
+  /**
+   * 花费明细：要扫上千条任务，而状态接口、预算判定、看板都会叫它（实测占首页 CPU 的 10%）。
+   * 一次读取期间只算一遍；跨请求不复用——预算判定要看到刚结束那笔花费，不能喂它几秒前的旧账。
+   */
+  costs(): CostRow[] {
+    if (this.pin) return (this.pin.costs ??= this.computeCosts());
+    return this.computeCosts();
+  }
+  private computeCosts(): CostRow[] {
     // 每条运行都要找到所属工作项：用快照里的工作项和一次算好的编号，不再逐条查库（原来要一秒多）
     const byId = new Map(this.issues().map((i) => [i.id, i]));
     const keys = new Map<number, string>();

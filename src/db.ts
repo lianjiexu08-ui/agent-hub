@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import type { StatementSync } from "node:sqlite";
 import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import {
   AgentSchema,
@@ -18,6 +19,16 @@ const now = () => new Date().toISOString();
 
 export class Store {
   db: DatabaseSync;
+  /**
+   * 预编译语句缓存。状态接口一次要跑上千条查询，每次都 prepare 一遍要白烧几个百分点的 CPU。
+   * 语句本身无状态（绑定参数每次都给），sqlite 在表结构变化时会自动重编译，缓存安全。
+   */
+  private stmts = new Map<string, StatementSync>();
+  private prep(sql: string): StatementSync {
+    let s = this.stmts.get(sql);
+    if (!s) { s = this.db.prepare(sql); this.stmts.set(sql, s); }
+    return s;
+  }
   /** 工作项编号前缀，如 HUB-12 */
   readonly issuePrefix: string;
 
@@ -26,6 +37,8 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      -- WAL 下每次写入都 fsync 太贵（几十个运行同时回写时肉眼可见地慢），NORMAL 只在崩溃时可能丢最后几次事务，不会损坏库
+      PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS agents (
         name TEXT PRIMARY KEY,
         config TEXT NOT NULL,
@@ -100,7 +113,9 @@ export class Store {
     if (!cols.some((c) => c.name === "issue_id")) this.db.exec(`ALTER TABLE tasks ADD COLUMN issue_id INTEGER`);
     if (!cols.some((c) => c.name === "priority")) this.db.exec(`ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0`);
     // 每次运行实际用的底座和模型（兜底、升级后可能与智能体配置不同）
+    if (!cols.some((c) => c.name === "board_scope")) this.db.exec(`ALTER TABLE tasks ADD COLUMN board_scope TEXT`);
     if (!cols.some((c) => c.name === "collaboration")) this.db.exec(`ALTER TABLE tasks ADD COLUMN collaboration TEXT`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_board_active_tasks ON tasks(created_at,id) WHERE status IN ('running','pending')`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_active_collaborations ON tasks(status) WHERE collaboration IS NOT NULL AND status IN ('running','pending')`);
     if (!cols.some((c) => c.name === "route")) this.db.exec(`ALTER TABLE tasks ADD COLUMN route TEXT`);
     if (!cols.some((c) => c.name === "runtime")) this.db.exec(`ALTER TABLE tasks ADD COLUMN runtime TEXT`);
@@ -245,10 +260,10 @@ export class Store {
     const ts = now();
     this.db
       .prepare(
-        `INSERT INTO tasks(id, agent, input, status, result, error, parent_id, root_id, depth, hops, source, issue_id, priority, created_at, updated_at, collaboration)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks(id, agent, input, status, result, error, parent_id, root_id, depth, hops, source, issue_id, priority, created_at, updated_at, collaboration, board_scope)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(t.id, t.agent, t.input, t.status, t.result, t.error, t.parentId, t.rootId, t.depth, t.hops, t.source, t.issueId, t.priority, ts, ts, t.collaboration ? JSON.stringify(t.collaboration) : null);
+      .run(t.id, t.agent, t.input, t.status, t.result, t.error, t.parentId, t.rootId, t.depth, t.hops, t.source, t.issueId, t.priority, ts, ts, t.collaboration ? JSON.stringify(t.collaboration) : null, t.boardScope ? JSON.stringify(t.boardScope) : null);
     return this.getTask(t.id)!;
   }
 
@@ -293,25 +308,60 @@ export class Store {
     return new Map(rows.map((r) => [r.root_id, r.c ?? 0]));
   }
   getMessages(id: string): BetaMessageParam[] {
-    const row = this.db.prepare(`SELECT messages FROM tasks WHERE id = ?`).get(id) as { messages: string } | undefined;
+    const row = this.prep(`SELECT messages FROM tasks WHERE id = ?`).get(id) as { messages: string } | undefined;
     return row ? JSON.parse(row.messages) : [];
   }
 
+  taskStatus(id:string):Task['status']|undefined {
+    return (this.db.prepare('SELECT status FROM tasks WHERE id=?').get(id) as {status:Task['status']}|undefined)?.status;
+  }
   getTask(id: string): Task | undefined {
     const row = this.db.prepare(`SELECT ${TASK_COLS} FROM tasks WHERE id = ?`).get(id);
     return row ? rowToTask(row) : undefined;
   }
 
   /** 花销统计用：只取需要的几列（不带提示词和结果正文，几千条也很快） */
+  /** One narrow row per active task. Never load prompts, tool output or transcripts to build column headers. */
+  activeBoardTasks() {
+    const rows = this.db.prepare(`SELECT t.id, t.agent, t.status, t.runtime, t.model, t.parent_id AS parentId, t.root_id AS rootId,
+      coalesce(t.issue_id,json_extract(t.collaboration,'$.issueId'),r.issue_id,json_extract(r.collaboration,'$.issueId')) AS issueId,
+      coalesce(json_extract(t.collaboration,'$.activity'),json_extract(r.collaboration,'$.activity')) AS activity,
+      coalesce(t.board_scope,r.board_scope) AS scope, r.source AS rootSource
+      FROM tasks t LEFT JOIN tasks r ON r.id=t.root_id WHERE t.status IN ('running','pending')
+      AND (issueId IS NOT NULL OR scope IS NOT NULL OR r.source='qa') ORDER BY t.created_at,t.id`).all() as unknown as {
+        id:string;agent:string;status:'running'|'pending';runtime:string|null;model:string|null;parentId:string|null;rootId:string;
+        issueId:number|null;activity:string|null;scope:string|null;rootSource:string|null;
+      }[];
+    return rows.map(({scope,...row}) => ({...row, boardScope: scope ? JSON.parse(scope) as NonNullable<Task['boardScope']> : null}));
+  }
+  /** Only positively identified queue timeouts; older generic leases are intentionally not reclassified. */
+  flowScanQueueRetries() {
+    return this.db.prepare(`SELECT CAST(m.id AS INTEGER) id, json_extract(m.data,'$.queue.projectId') projectId,
+        json_extract(m.data,'$.retryAt') AS at FROM docs m JOIN docs i ON i.col='issues' AND i.id=m.id
+      WHERE m.col='flow_scan_marks' AND json_extract(m.data,'$.queue.projectId')=json_extract(i.data,'$.projectId')
+        AND json_extract(m.data,'$.queue.stage')=json_extract(i.data,'$.status') ORDER BY at,id`).all() as unknown as {id:number;projectId:string;at:number}[];
+  }
+  activeIssueIds(runningOnly = false): Set<number> {
+    const status = runningOnly ? "status='running'" : "status IN ('running','pending')";
+    const rows = this.db.prepare(`SELECT DISTINCT issue_id AS id FROM tasks WHERE parent_id IS NULL AND issue_id IS NOT NULL AND ${status}`).all();
+    return new Set(rows.map(row => Number(row.id)));
+  }
+  lastIssueRun(issueId: number) {
+    return this.db.prepare(`SELECT id, status, error FROM tasks WHERE issue_id=? AND parent_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(issueId) as {id:string;status:string;error:string|null} | undefined;
+  }
   activeCollaborations() {
-    return this.db.prepare(`SELECT id, agent, status, json_extract(collaboration,'$.issueId') AS issueId, json_extract(collaboration,'$.activity') AS activity FROM tasks WHERE collaboration IS NOT NULL AND status IN ('running','pending') ORDER BY created_at, id`).all() as {id:string;agent:string;status:string;issueId:number;activity:string}[];
+    return this.db.prepare(`SELECT id, agent, status, json_extract(collaboration,'$.issueId') AS issueId, json_extract(collaboration,'$.activity') AS activity FROM tasks WHERE collaboration IS NOT NULL AND status IN ('running','pending') ORDER BY created_at, id`).all() as {id:string;agent:string;status:'running'|'pending';issueId:number;activity:string}[];
   }
   listTaskCosts(limit: number): { id: string; agent: string; status: string; parentId: string | null; rootId: string; issueId: number | null; cost: number; runtime: string | null; model: string | null; createdAt: string }[] {
     return (this.db.prepare(`SELECT id, agent, status, parent_id, root_id, issue_id, cost, runtime, model, created_at FROM tasks ORDER BY created_at DESC LIMIT ?`).all(limit) as any[])
       .map((r) => ({ id: r.id, agent: r.agent, status: r.status, parentId: r.parent_id, rootId: r.root_id, issueId: r.issue_id ?? null, cost: r.cost ?? 0, runtime: r.runtime ?? null, model: r.model ?? null, createdAt: r.created_at }));
   }
+  /**
+   * 列 task。lean：不要 input / result 两个大字段——看板给每张单查历次运行时，
+   * 一个运行光 input（整份任务书）就几十 KB，几百张单一遍就是几百 MB 的字符串，纯粹白烧 CPU 和 GC。
+   */
   listTasks(
-    filter: { status?: string; rootId?: string; parentId?: string; rootsOnly?: boolean; issueId?: number; limit?: number } = {},
+    filter: { status?: string; rootId?: string; parentId?: string; rootsOnly?: boolean; issueId?: number; limit?: number; lean?: boolean } = {},
   ): Task[] {
     const where: string[] = [];
     const vals: (string | number)[] = [];
@@ -321,8 +371,9 @@ export class Store {
     if (filter.rootId) (where.push("root_id = ?"), vals.push(filter.rootId));
     if (filter.parentId) (where.push("parent_id = ?"), vals.push(filter.parentId));
     vals.push(filter.limit ?? 100);
-    const sql = `SELECT ${TASK_COLS} FROM tasks ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT ?`;
-    return this.db.prepare(sql).all(...vals).map(rowToTask);
+    const cols = filter.lean ? TASK_COLS.split(", ").filter((c) => c !== "input" && c !== "result").join(", ") : TASK_COLS;
+    const sql = `SELECT ${cols} FROM tasks ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY created_at DESC LIMIT ?`;
+    return this.prep(sql).all(...vals).map(rowToTask);
   }
 
   /** 启动时把上次进程中断的任务标记为失败；keep 里的（上一个进程交接过来、接着跑的 CLI 运行）除外 */
@@ -465,17 +516,44 @@ export class Store {
 
   // ---------- 通用文档（项目、工作项、评论、测试记录、设置等） ----------
   docGet<T = any>(col: string, id: string | number): T | undefined {
-    const r = this.db.prepare(`SELECT data FROM docs WHERE col = ? AND id = ?`).get(col, String(id)) as { data: string } | undefined;
+    const r = this.prep(`SELECT data FROM docs WHERE col = ? AND id = ?`).get(col, String(id)) as { data: string } | undefined;
     return r ? JSON.parse(r.data) : undefined;
   }
-  docPut(col: string, id: string | number, data: unknown) {
-    this.db.prepare(`INSERT INTO docs(col, id, data, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(col, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`).run(col, String(id), JSON.stringify(data), now());
+  /**
+   * 状态接口的缓存版本号：内容相关的列被写入就 +1，缓存立刻作废。
+   * 日志、会话、序号这类高频又不进看板的列不算，否则一秒钟就变几十次，缓存等于没有
+   * （滞后由状态接口自己的 5 秒 TTL 兜底）。
+   */
+  writeVersion = 0;
+  private static readonly NO_STATE_COLS = new Set(["seq", "autolog", "sessions", "session_msgs", "meta", "uploads", "receipts"]);
+  private bumpWrite(col: string) {
+    this.colVersion.set(col, (this.colVersion.get(col) ?? 0) + 1);
+    if (!Store.NO_STATE_COLS.has(col)) this.writeVersion++;
   }
+  /** 每一列的写入次数：docList 按它判定缓存是否还能用 */
+  private colVersion = new Map<string, number>();
+  private colRows = new Map<string, { v: number; rows: unknown[] }>();
+  docPut(col: string, id: string | number, data: unknown) {
+    this.bumpWrite(col);
+    this.prep(`INSERT INTO docs(col, id, data, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(col, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`).run(col, String(id), JSON.stringify(data), now());
+  }
+  /**
+   * 整列读取。看板状态接口一次要读 500 张单、2 万条评论、4000 个任务，
+   * 每次都重新 JSON.parse 一遍要 600ms 以上，所以整列结果按列版本号缓存：
+   * 这一列没被写过就直接复用（返回的是浅拷贝，调用方怎么排序/删元素都不影响缓存）。
+   * 注意：里面的对象是共享的，改它等于改缓存——要改就走 docPut。
+   */
   docList<T = any>(col: string): T[] {
-    return (this.db.prepare(`SELECT data FROM docs WHERE col = ? ORDER BY rowid`).all(col) as { data: string }[]).map((r) => JSON.parse(r.data));
+    const v = this.colVersion.get(col) ?? 0;
+    const hit = this.colRows.get(col);
+    if (hit && hit.v === v) return (hit.rows as T[]).slice();
+    const rows = (this.prep(`SELECT data FROM docs WHERE col = ? ORDER BY rowid`).all(col) as { data: string }[]).map((r) => JSON.parse(r.data)) as T[];
+    this.colRows.set(col, { v, rows });
+    return rows.slice();
   }
   docDelete(col: string, id: string | number) {
-    this.db.prepare(`DELETE FROM docs WHERE col = ? AND id = ?`).run(col, String(id));
+    this.bumpWrite(col);
+    this.prep(`DELETE FROM docs WHERE col = ? AND id = ?`).run(col, String(id));
   }
   docDeleteWhere(col: string, pred: (d: any) => boolean) {
     for (const d of this.docList(col)) if (pred(d)) this.docDelete(col, d.id);
@@ -510,7 +588,7 @@ export class Store {
 }
 
 /** 任务表里除 messages 之外的列。messages 动辄几十 MB，而 Task 里没有这个字段，SELECT * 等于白读一遍 */
-const TASK_COLS = "id, agent, input, status, result, error, parent_id, root_id, depth, hops, source, priority, turns, input_tokens, output_tokens, cost, runtime, model, route, issue_id, created_at, updated_at";
+const TASK_COLS = "id, agent, input, status, result, error, parent_id, root_id, depth, hops, source, priority, turns, input_tokens, output_tokens, cost, runtime, model, route, issue_id, created_at, updated_at, collaboration, board_scope";
 
 export interface HandoffRow { id: number; issueId: number; seq: number; to: string; owner: string; code: string; reason: string; at: string; due: string | null; rescue: string | null; handled: number; endedAt: string | null; outcome: string | null }
 function rowToHandoff(r: any): HandoffRow {
@@ -520,9 +598,9 @@ function rowToTask(r: any): Task {
   return {
     id: r.id,
     agent: r.agent,
-    input: r.input,
+    input: r.input ?? "",
     status: r.status,
-    result: r.result,
+    result: r.result ?? null,
     error: r.error,
     parentId: r.parent_id,
     rootId: r.root_id,
@@ -537,6 +615,7 @@ function rowToTask(r: any): Task {
     cost: r.cost ?? 0,
     route: r.route ? JSON.parse(r.route) : null,
     collaboration: r.collaboration ? JSON.parse(r.collaboration) : null,
+    boardScope: r.board_scope ? JSON.parse(r.board_scope) : null,
     runtime: r.runtime ?? null,
     model: r.model ?? null,
     createdAt: r.created_at,

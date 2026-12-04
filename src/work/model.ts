@@ -6,7 +6,8 @@ import type { WorkCore } from "./core.ts";
 import { type CheckResult, type PlanCriterion, type PlanScope } from "../breakdown.ts";
 import { type CiStatus } from "../github.ts";
 import { quotaReset } from "../transient.ts";
-export { quotaReset };
+import { externalFollowUpReason, requestsRemoteDelivery } from '../../public/assets/board-policy.js';
+export { quotaReset, requestsRemoteDelivery, externalFollowUpReason };
 
 export const PHASES = ["understand", "plan", "do", "test", "review"] as const;
 export type Phase = (typeof PHASES)[number];
@@ -64,13 +65,21 @@ export const now = () => new Date().toISOString();
 
 export interface PhaseRec { cycle: number; phase: Phase; result: "active" | "pass" | "fail" | "blocked" | "cancelled"; note: string; startedAt: string; endedAt: string | null; qaRun?: string }
 export interface PR { number: number; branch: string; state: "open" | "merged" | "closed" | "reverted"; checks: "pending" | "passing" | "failing"; tests: string | null; additions: number; deletions: number; /** GitHub 上的真实 CI 结果（PR 最新提交） */ ci?: CiStatus | null; /** 锁文件等生成文件的改动（不计入 additions / deletions） */ generated?: { files: number; lines: number }; /** 其中测试代码的改动（计入 additions / deletions，但不计入护栏的行数上限） */ testLines?: { files: number; lines: number }; files: number; reviewed?: boolean; guard?: string | null; mergedAt?: string; revert?: number; simulated?: boolean; /** 交付方式为 local / branch 时没有 GitHub PR，number 为 0 */ local?: "local" | "branch" }
+/** Evidence for an independent review; not a grant to use any additional model. */
+export interface ReviewEvidence {
+  reviewTask?:string; reviewHead?:string; reviewKey?:string; reviewedSha?:string;
+  rejectedKey?:string; retryAt?:string; reason?:string; attempts?:number;
+}
 export interface Issue {
+  localReview?:ReviewEvidence;
+  staged?: import('./staged-delivery.ts').StagedWork;
   id: number; projectId: string; number: number; title: string; description: string; status: string; priority: number;
   assignee: string | null; labels: string[]; parentId: number | null; createdBy: string; createdAt: string; updatedAt: string;
   github: { number: number; state: "open" | "closed"; syncedAt: string; /** 是否已打上「待审核」标签 */ reviewed?: boolean } | null;
   /** creator / assignee 是 Linear 侧的真名，只读镜像：Hub 的 assignee 是智能体名，两者不能互相覆盖 */
-  multica?: { id: string; identifier: string; workspace: string; project: string; status: string };
-  linear: { id: string; identifier: string; url: string; state: "open" | "closed"; hidden?: "deleted" | "archived" | "out_of_scope"; stateId?: string; priority?: number; syncedAt: string; localStatus?: string; creator?: { id: string; name: string } | null; assignee?: { id: string; name: string } | null;
+  multica?: { id: string; identifier: string; workspace: string; project: string; status: string; scanLocalStatus?: string };
+  /** manual：人手动拉的「特殊情况」，不受导入范围（指派给谁/标签）限制，后续同步也不会按范围藏起来 */
+  linear: { id: string; identifier: string; url: string; state: "open" | "closed"; manual?: boolean; hidden?: "deleted" | "archived" | "out_of_scope"; stateId?: string; priority?: number; syncedAt: string; localStatus?: string; creator?: { id: string; name: string } | null; assignee?: { id: string; name: string } | null;
     /** 自动执行记录：claimed = 当前的智能体指派来自自动执行；fired = 本次进入范围已触发过（离开范围后清零）；warned = 运行中离开范围已提示过 */
     auto?: { claimed?: boolean; fired?: boolean; warned?: boolean };
     /** 最近一次按流转规则交接的阶段与轮次，如 "deliver:1"（同一阶段同一轮只交接一次） */
@@ -104,6 +113,8 @@ export interface Issue {
   ciFixRejects?: number;
   /** 资深评审这次没给结论 / 次数用完，已交给人：重启时不再自动重评 */
   seniorSkipped?: boolean;
+  /** 被安全护栏拦下时待评审的提交：负责人退回后如果提交没变，再退回一次只是把同一份代码重排一遍队列 */
+  guardSha?: string | null;
   /** 验收被重启打断，退回执行阶段等智能体重新 report_phase(do) */
   retest?: boolean;
   /** 运行结束时还在进行的验收：续跑时智能体重新汇报执行完成，直接接上这次的结果（不重新排队） */
@@ -164,6 +175,8 @@ export const modelLabel = (t: { runtime?: string | null; model?: string | null }
 export interface Comment { id: number; issueId: number; author: string; kind: "user" | "agent" | "lead" | "system"; body: string; runId: string | null; createdAt: string }
 /** 待规划扫描：负责人逐张判断能不能开工 */
 export interface BacklogScan { at: string; doneAt?: string; running: boolean; agent: string; total: number; error?: string; /** 分批进度：共几批、完成几批、正在判断哪些单 */ progress?: { batches: number; done: number; judging: string[] }; items: { key: string; title: string; verdict: "start" | "wait" | "clarify" | "cancel"; reason: string; waitFor: string[]; /** 判为可以开工、已自动移到待办 */ moved?: boolean }[] }
+/** 一条排队等归纳的经验：哪张单、什么问题、经过是什么。整点批处理时一起交负责人判断 */
+export interface LearnEvent { projectId: string; issueId: number; key: string; title: string; what: string; detail: string; agent: string; at: string }
 /** 待规划扫描的进度摘要：随 /api/state 下发，看板、首页等处显示进度用（明细仍走 work.backlogScan） */
 export interface BacklogScanBrief { projectId: string; at: string; doneAt?: string; running: boolean; agent: string; total: number; judged: number; moved: number; counts: Record<"start" | "wait" | "clarify" | "cancel", number>; error?: string; progress?: { batches: number; done: number; judging: string[] }; /** 每张单的结论（编号 → 结论），卡片上标出来 */ verdicts: Record<string, "start" | "wait" | "clarify" | "cancel"> }
 /** Hub 自身的缺陷（不是项目里的工作项）：智能体或人记录，Hub 维护者直接处理 */
@@ -214,6 +227,12 @@ export function flowOf(p: Pick<Project, "flow" | "linear">): Flow {
   };
 }
 export interface Delivery {
+  /** Opt-in for first starts only; each enrolled item retains its exact stage grants. */
+  staged?: import('./staged-delivery.ts').StagePolicy | null;
+  /** Only affects staged developer execution; planning/review have independent grants. */
+  executionMode?: import('./staged-delivery.ts').ExecutionMode;
+  /** Optional, exact grant for the independent review task only; never inferred from planner/developer grants. */
+  reviewAlternate?: import('./staged-delivery.ts').StageTarget | null;
   baseBranch: string; mode: "pr" | "branch" | "local"; localPath: string; afterMerge: string;
   /** 合并前的测试门禁：github = 等 GitHub CI（跑不起来时有本地验证命令就改用本地）；local = 只在本地 worktree 跑验证命令 */
   ci?: "github" | "local";
@@ -223,6 +242,7 @@ export interface Delivery {
   precheck?: boolean;
 }
 export interface Project {
+  flowScan?: import('./scan-policy.ts').FlowScanPolicy;
   /** 这个仓库出现过 CI 检查（之后新提交上暂时没有检查时，当成还没开始而不是没有 CI） */
   ciSeen?: boolean;
   id: string; name: string; key: string; description: string; createdAt: string; nextNumber: number;
@@ -292,18 +312,13 @@ export function deliveryOf(p: Pick<Project, "repo" | "delivery">): Delivery {
 export function baseOf(p: Pick<Project, "repo" | "delivery"> | undefined): string {
   return (p && deliveryOf(p).baseBranch) || p?.repo?.defaultBranch || "main";
 }
-// 识别明确把对外发布当作下一步的指令，而不是一律禁止工单提到 GitHub。
-export function requestsRemoteDelivery(text: string): boolean {
-  const action = /(?:回填|推送(?:到|至)?|合入|合并到|同步到)\s*(?:真实\s*)?(?:GitHub|远程|远端)|(?:需要|需先|必须|请先|等待|等)\s*(?:有权限的人.{0,10})?(?:推送远端|开(?:启)?\s*(?:GitHub\s*)?PR|合并\s*PR\s*#?\d+)|(?:GitHub|远端|远程)\s*(?:dev|分支)?\s*(?:缺少|没有|落后于)\s*(?:本地|本机)/i;
-  return text.split(/[。；;\n]/).some(s => action.test(s) && !/(?:不需要|无需|禁止|不要|不必|不用|不应|不再|不得).{0,12}(?:推送|回填|合入|合并|同步|开\s*PR)/i.test(s));
-}
 // 外部回填分支的拓扑并非本地交付门禁。不能把真正的本地冲突/迁移错误一概忽略。
 export function needsLocalVerification(reason: string): boolean {
   return requestsRemoteDelivery(reason) || (/(?:Draft\s*PR|GitHub\s*(?:dev|PR)|backfill\/)/i.test(reason) && /(?:主干同步检查|origin\/dev.{0,40}(?:非祖先|没有\s*merge-base|没有共同祖先)|(?:不适用|豁免).{0,12}门禁)/is.test(reason));
 }
 export function localDeliveryRule(p: Pick<Project, "repo" | "delivery">): string {
   const d = deliveryOf(p);
-  return d.mode === "local" ? `项目交付边界：${d.localPath || "配置的本地仓库"} 的本地 ${baseOf(p)} 是最终目标。以该分支实际代码及项目本地验证、验收为准。不要把 GitHub 分支差异、远端 CI、开/合 PR 或回填当成前置条件，不要为此拆单、阻塞或推送。旧工单、历史评论中的远端要求不改变项目策略；另行发布须由用户明确授权并独立跟踪。不能仅凭远端状态判定本地已完成。` : "";
+  return d.mode === "local" ? `项目交付边界：${d.localPath || "配置的本地仓库"} 的本地 ${baseOf(p)} 是最终目标。以该分支实际代码及项目本地验证、验收为准。不要把 GitHub 分支差异、远端 CI、开/合 PR 或回填当成前置条件，不要为此拆单、阻塞或推送。只为上线或远端合并后由人再测一遍的事项，在原单提测说明里写明本地已验证内容、远端未验证内容，不新建开发单或挂为本地前置。真实的本地缺陷、测试缺口仍要修复。旧工单、历史评论中的远端要求不改变项目策略；另行发布须由用户明确授权并独立跟踪。不能仅凭远端状态判定本地已完成。` : "";
 }
 export const defaultLead = (mode: Lead["mode"] = "off"): Lead => ({ agent: "project-lead", mode, duties: { flow: true, review: true, bugs: true, testing: true }, mergePolicy: "auto", dailyRuns: 20, runsToday: 0, activity: [] });
 

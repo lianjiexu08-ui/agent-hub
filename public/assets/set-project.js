@@ -5,14 +5,21 @@ function renderProjectPage() {
   const p = curProject();
   if (!p) return fill($("#projectPage"), h("div", { class: "empty" }, "还没有项目"), h("div", { style: "text-align:center" }, h("button", { class: "primary", onclick: openNewProject }, "新建项目")));
   if (pg.pid !== p.id) pg.newRepo = null;
-  if (pg.pid !== p.id || !pg.draft) { pg.pid = p.id; pg.draft = { name: p.name, key: p.key, description: p.description, multica: p.multica ? { ...p.multica } : undefined, sync: { ...p.sync }, delivery: { baseBranch: "", mode: "pr", localPath: "", afterMerge: "", ...(p.delivery ?? {}) } }; pg.orig = JSON.stringify(pg.draft); }
+  if (pg.pid !== p.id || !pg.draft) { pg.pid = p.id; pg.draft = { name: p.name, key: p.key, description: p.description, flowScan: p.flowScan && { ...p.flowScan }, multica: p.multica ? { ...p.multica } : undefined, sync: { ...p.sync }, delivery: { baseBranch: "", mode: "pr", localPath: "", afterMerge: "", ...structuredClone(p.delivery ?? {}) } }; pg.orig = JSON.stringify(pg.draft); }
   const d = pg.draft;
   const dirty = () => JSON.stringify(d) !== pg.orig;
   const bar = h("div", { class: "savebar" + (dirty() ? "" : " clean"), id: "pgSave" }, h("span", { class: "hint" }, "有未保存的修改"),
     h("button", { onclick: () => { pg.draft = null; renderProjectPage(); } }, "放弃修改"),
     h("button", { class: "primary", onclick: async () => { try { const original = JSON.parse(pg.orig);
         // 修改其他设置时不回写旧草稿里的来源或绑定。
-        const patch = { ...d, sync: Object.fromEntries(Object.entries(d.sync).filter(([k,v]) => original.sync[k] !== v)) };
+        const patch = { ...d, delivery: {...d.delivery}, sync: Object.fromEntries(Object.entries(d.sync).filter(([k,v]) => original.sync[k] !== v)) };
+        if (d.flowScan) {
+          patch.flowScan = Object.fromEntries(Object.entries(d.flowScan).filter(([k,v]) => original.flowScan?.[k] !== v));
+          if (!Object.keys(patch.flowScan).length) delete patch.flowScan;
+        }
+        if (JSON.stringify(d.delivery.reviewAlternate)===JSON.stringify(original.delivery.reviewAlternate)) delete patch.delivery.reviewAlternate;
+        if (d.delivery.executionMode === original.delivery.executionMode) delete patch.delivery.executionMode;
+        if (JSON.stringify(d.delivery.staged) === JSON.stringify(original.delivery.staged)) delete patch.delivery.staged;
         if (JSON.stringify(d.multica) === JSON.stringify(original.multica)) delete patch.multica;
         await issuesApi.saveProject(patch, p.id); pg.draft = null; renderProjectPage(); renderProjectSwitch(); renderBoard(); toast("项目设置已保存", "ok"); } catch (e) { fail(e); } } }, "保存"));
   const touchP = () => $("#pgSave")?.classList.toggle("clean", !dirty());
@@ -85,6 +92,8 @@ function renderProjectPage() {
       field("名称", inp(d, "name")),
       field("编号前缀", inp(d, "key", { upper: 1, style: "max-width:180px;text-transform:uppercase" }), "2–6 位大写字母或数字"),
       field("描述", inp(d, "description"))),
+    S.concurrency?.supportsStagedDelivery && d.delivery.mode==='local' ? stagedPolicySection(d.delivery,touchP) : null,
+    d.flowScan ? flowScanSection(d.flowScan, touchP) : null,
     section("GitHub 仓库", "一个项目对应一个仓库（一个仓库也只能绑定一个项目）。绑定是为了让智能体在这里改代码、推分支、提 PR；issue 是否从 GitHub 导入，由下面的「工作项来源」单独决定。", repoBlock),
     p.repo ? section("仓库检查", "Hub 检查仓库，给出验证命令、测试门禁、受保护路径和项目知识的初稿，逐项采纳。新绑定仓库时自动做一次静态检查（不执行任何命令）。", onboardBlock(p)) : null,
     section("交付策略", "智能体改完的代码合到哪、怎么合。不同项目流程不同：有的开 PR 进主干，有的只合本地开发分支、再由人提测。提测与发版始终由人完成，Hub 不会触发。", (() => {
@@ -204,6 +213,37 @@ function renderProjectPage() {
       renderProjectPage();
     } }, "删除项目"))),
     bar));
+}
+function stagedPolicySection(delivery,touch) {
+  const cfg=delivery.staged, box=h('div',{});
+  const fields=[['strong','规划 / 困难执行'],['alternate','规划 / 困难执行的备用模型'],['execution','执行模型（首选）'],['review','独立 Review 首选模型']];
+  if(S.concurrency?.supportsReviewAlternate) fields.push(['reviewAlternate','独立 Review 备用模型（可选）']);
+  if(cfg){
+    const sources=Object.keys(settings.get().runtimes).filter(k=>k!=='builtin');
+    fill(box,'读取模型目录…');
+    Promise.all(sources.map(async runtime=>{
+      const data=await api(`/runtimes/${encodeURIComponent(runtime)}/models`).catch(()=>({models:[]}));
+      return (data.models??[]).map(m=>({runtime,model:m.id}));
+    })).then(lists=>{
+      const choices=lists.flat();fill(box,...fields.map(([k,label])=>{
+        const optional=k==='reviewAlternate', owner=optional?delivery:cfg, current=owner[k];
+        const opts=[...choices];if(current?.model && !opts.some(m=>m.model===current.model && m.runtime===current.runtime)) opts.push(current);
+        const ix=opts.findIndex(m=>m.model===current?.model && m.runtime===current?.runtime);
+        return field(label,select([['',optional?'无备用（只用主评）':'选择目录中的模型'],...opts.map((m,j)=>[String(j),`${m.runtime} · ${m.model}`])],ix<0?'':String(ix),v=>{if(v!=='' || optional){owner[k]=v===''?null:opts[Number(v)];touch();}},{'aria-label':label}));
+      }));
+    });
+  }
+  return section('进行中 · 分阶段交付','仅对首次开工的 developer 工单生效。模型许可仅限本项目对应阶段，不改变角色默认模型、兜底或容量。停用后已开工单按原交接收尾。',checkboxP(!!cfg,on=>{delivery.staged=on?{}:null;touch();renderProjectPage();},'规划 → 执行 → 独立 Review'),cfg && S.concurrency?.supportsExecutionMode ? field('执行模型分派',select([['conservative','保守：简单 / 普通且低风险'],['difficulty','按难度：简单 / 普通'],['planned','按难度与方案：含设计完备的复杂单']],delivery.executionMode??'conservative',v=>{delivery.executionMode=v;touch();},{'aria-label':'执行模型分派'}),'后两种不按风险标签改派。复杂单交接须含 PRD 依据、设计、实施步骤、验收用例，且没有未决设计；保留 QA、独立 Review 和返工升级。') : null,box);
+}
+function flowScanSection(policy, touch) {
+  const qty = (k, label) => {
+    const input = h('input', { type:'number', min:1, max:100, step:1, 'aria-label':label, style:'max-width:100px', oninput:e=>{policy[k]=e.target.valueAsNumber; touch();} });
+    input.value=policy[k]; return field(label,input);
+  };
+  return section('自动扫描与补单','每 5 分钟检查水位。先待办、后待规划，两栏合计每轮最多检查 10 张；各栏目标或上限先到就停。未通过或超时也计数。只排队未启动的批次 1 分钟后单独重试，不重扫全板。人工阻塞和未满足的依赖不会被绕过。',
+    checkboxP(policy.on,on=>{policy.on=on;touch();},'启用自动扫描','项目负责人关闭时不运行。手动全量扫描不受此处限制。'),
+    h('div',{class:'fields'},h('b',{},'待办 → 开工'),qty('runLow','进行中低于多少张时启动'),qty('runTarget','进行中补到多少张停止'),qty('todoMax','待办每轮最多检查几张')),
+    h('div',{class:'fields'},h('b',{},'待规划 → 待办'),qty('readyLow','可开工待办低于多少张时启动'),qty('readyTarget','可开工待办补到多少张停止'),qty('backlogMax','待规划每轮最多检查几张')));
 }
 const LINEAR_MODES = [["two_way", "双向同步"], ["import", "仅从 Linear 导入"], ["push", "仅推送到 Linear"], ["off", "关闭同步"]];
 const lg = { teamPick: "", members: {}, loading: {} };

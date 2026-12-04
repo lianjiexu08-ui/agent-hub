@@ -85,6 +85,18 @@ test("后台持有旧项目快照时写回，不回滚用户刚选的来源和 M
   assert.equal(work.proj(p.id)?.sync.source,'linear');
 });
 
+test('Multica 单合并后停在待审核；人工提测通过才完成，打回只派一次修复', async()=>{
+  const {work,p}=setup();work.setLead(p.id,{mode:'on_demand',acceptance:'lead'});
+  let first='in_review',second='in_review';work.multicaClient.list=async()=>[issue(3,first),issue(4,second)];
+  work.multicaClient.setStatus=async()=>assert.fail('只读项目不回写');await work.syncMultica(p.id);
+  const ids=work.list(p.id).map(i=>i.id);const starts:number[]=[];work.startRun=async i=>{starts.push(i.id);return null;};
+  for(const id of ids){const i=work.find(id);Object.assign(i,{assignee:'developer',title:'后端计算',lifecycleDone:true,pr:{number:0,branch:'agent/fix',local:'local',state:'merged',checks:'passing'}});work['save'](i);
+    await work['leadAccept'](i,'合并后检查通过');await work['leadAccept'](i,'重复通知');assert.equal(work.find(id).status,'in_review');assert.ok(work.find(id).leadAccepted);
+    assert.equal(work['track'](id,true)?.w.code,'lead-accepted');assert.equal(work.detail(id).activity.filter(c=>c.body.startsWith('✅ 负责人验收完成')).length,1);
+  }
+  assert.deepEqual(starts,[]);first='done';second='in_progress';await work.syncMultica(p.id);await work.syncMultica(p.id);
+  assert.equal(work.find(ids[0]).status,'done');assert.equal(work.find(ids[1]).status,'todo');assert.equal(work.find(ids[1]).pr?.state,'open');assert.equal(work.find(ids[1]).leadAccepted,null);assert.deepEqual(starts,[ids[1]]);
+});
 test("只读同步：重复导入去重，未知状态不新建，不撤销本地变更，不写回", async () => {
   const { work, p } = setup(); let status = "todo";
   work.multicaClient.list = async () => [issue(3, status), issue(4, "custom")];

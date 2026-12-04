@@ -47,7 +47,8 @@ export function sandboxProfile(paths: string[], home = homedir()): string {
     "(allow default)",
     "(deny file-write* (subpath \"/\"))",
     `(allow file-write* ${paths.map((p) => `(subpath ${q(p)})`).join(" ")})`,
-    // 命令行工具及其插件在 HOME 下的目录和文件：~/.claude*、~/.pi*（如 pi 插件 pi-lens 写 ~/.pi-lens）、~/.codex*、~/.gemini*
+    // 命令行工具及其插件在 HOME 下的目录和文件：~/.claude*、~/.pi*（如 pi 插件 pi-lens 写 ~/.pi-lens）、~/.codex*、
+    // ~/.gemini*（Gemini CLI 与 Antigravity CLI 共用，后者还写 ~/.gemini/antigravity-cli 和 ~/.gemini/config）
     `(allow file-write* (regex #"^${h}/\\.(claude|pi|codex|gemini)[^/]*(/|$)"))`,
   ].join("\n");
 }
