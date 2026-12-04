@@ -1,5 +1,12 @@
 import {linearAutoAllowsCard,requestsRemoteDelivery,externalFollowUpReason} from './board-policy.js';
 
+/** 人工事项是看板投影，不修改真实 status，也不产生远端状态写回。 */
+export function displayBoardStatus(i,hasActiveLane) {
+  if (['done','canceled'].includes(i.status)) return i.status;
+  if (i.humanBlock) return i.humanBlock.kind==='clarify' ? 'clarify' : 'human-block';
+  return hasActiveLane ? 'in_progress' : i.status;
+}
+
 export const backlogLabels = {
   clarify:'需澄清', evidence:'等依赖 / 外部证据', deps:'前置单未完成',
   remote:'远端回填 / 环境复测', linear:'Linear 认领范围外', cancel:'建议取消', other:'待分诊 / 复查',

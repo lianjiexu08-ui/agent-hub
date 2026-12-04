@@ -47,6 +47,7 @@ async function scenario(verdict: string | null | string[], files = ["backend/app
   const github = new GitHub(() => "tok", `http://127.0.0.1:${(srv.address() as { port: number }).port}`);
   const wsRoot = tmpWs();
   const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github, linear: new Linear(() => null), workspace: new OfflineWorkspace(wsRoot, () => null), simulate: false });
+  work.memAvailable = () => null;
   const p = work.saveProject({ name: "演示", key: "SR" });
   await work.connectRepo(p.id, "x/y");
   if (opt.dv) { const pp = work.proj(p.id)!; pp.delivery = { baseBranch: "", mode: "pr", localPath: "", afterMerge: "", ...opt.dv } as never; work["saveProj"](pp); mkdirSync(join(wsRoot, "worktrees/x__y/SR-1"), { recursive: true }); }

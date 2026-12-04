@@ -7,6 +7,8 @@ import { breakdownPrompt, parsePlan, planDescription, planLayers, retryPrompt, v
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { parseProjectAnalysis, type ProjectAnalysis } from '../project-analysis.ts';
+import { presentHumanBlock } from './attention.ts';
 import { WorkFlowScan } from './flow-scan.ts';
 
 import { type Issue, ME, type Project, baseOf, deliveryOf, now, WorkError } from "./core.ts";
@@ -93,6 +95,58 @@ export abstract class WorkGoals extends WorkFlowScan {
   protected goalPaused(i: Issue): boolean {
     if (!i.goalId) return false;
     return this.store.docGet<Goal>("goals", i.goalId)?.state === "paused";
+  }
+  // ---------- 全项目分析：独立的只读蓝图，不直接改 Issue 或正式 Goal ----------
+  projectAnalysis(projectId: string): ProjectAnalysis | null { return this.store.docGet<ProjectAnalysis>('project_analyses', projectId) ?? null; }
+  projectAnalyses() { return this.store.docList<ProjectAnalysis>('project_analyses').sort((a, b) => b.startedAt.localeCompare(a.startedAt)); }
+  analyzeProject(projectId: string): ProjectAnalysis {
+    const p = this.proj(projectId);
+    if (!p) throw new WorkError('项目不存在');
+    const current = this.projectAnalysis(projectId);
+    if (current?.status === 'running' && Date.now() - Date.parse(current.startedAt) < 30 * 60_000) return current;
+    const running: ProjectAnalysis = { id: `pa_${randomUUID().slice(0, 8)}`, projectId, status: 'running', summary: '', goals: [], unassigned: [], duplicates: [], warnings: [], startedAt: now() };
+    this.store.docPut('project_analyses', projectId, running);
+    this.emit('issue');
+    void this.runProjectAnalysis(p, running);
+    return running;
+  }
+  private async runProjectAnalysis(p: Project, running: ProjectAnalysis) {
+    const projectId = p.id;
+    const save = (a: ProjectAnalysis) => {
+      // 超时后允许重新发起；旧分析晚到不能覆盖新快照。
+      if (this.projectAnalysis(projectId)?.id !== running.id) return;
+      this.store.docPut('project_analyses', projectId, a); this.emit('issue');
+    };
+    try {
+      const who = this.store.getAgent('planner') ? 'planner' : this.store.getAgent('architect') ? 'architect' : null;
+      if (!who) throw new WorkError('没有项目分析智能体（需要 planner 或 architect）');
+      const raw = this.issues().filter(i => i.projectId === projectId && !['done', 'canceled'].includes(i.status));
+      const byId = new Map(raw.map(i => [i.id, i]));
+      const cards = raw.map(i => ({
+        id: i.id, key: this.key(i), hubKey: this.hubKey(i), title: i.title, status: i.status,
+        description: i.description.slice(0, 800), labels: i.labels, parent: i.parentId ? this.key(byId.get(i.parentId)!) : null,
+        dependsOn: (i.dependsOn ?? []).map(id => byId.has(id) ? this.key(byId.get(id)!) : null).filter(Boolean),
+        scope: i.scope, humanBlock: i.humanBlock ? presentHumanBlock(i)?.summary : null,
+      }));
+      const execute = async () => {
+        let dir = '';
+        if (p.repo && !this.simulate) dir = await this.withDir(projectId, 'ANALYZE', () => this.workspace.prepare(p, 'ANALYZE'));
+        const prompt = [
+          `你是项目 ${p.name} 的规划负责人。分析整个项目和当前全部 ${cards.length} 张未完成 Issue，形成可执行的目标蓝图。`,
+          dir ? `项目代码在 ${dir}，先读相关目录、README 和关键模块。只读：不要修改文件、运行构建或测试，不要修改任何 Issue。` : '只依据给出的 Issue 和项目知识分析，不修改任何数据。',
+          '把相互关联、共同交付一个结果的 Issue 归成目标；识别重复、父子关系和真实依赖，给目标排先后。不要把每张单机械地各立一个目标。不能确定的放入 unassigned，不要猜。所有输入 Issue 必须被目标或未归组列表覆盖。',
+          '输出一个 JSON 代码块：{"summary":"整体判断","goals":[{"id":"base","title":"目标名","reason":"归组理由","issue_keys":["APP-1"],"depends_on":[]}],"unassigned":[{"issue_keys":["APP-2"],"reason":"原因"}],"duplicates":[{"issue_keys":["APP-3","APP-4"],"reason":"重复依据"}]}',
+          `## 当前 Issue（含现有依赖）\n${JSON.stringify(cards)}`,
+        ].join('\n\n');
+        return this.runtime.callAgent(who, prompt, { timeoutMs: 30 * 60_000, priority: 2 });
+      };
+      const r = await execute();
+      if (r.status !== 'completed') throw new Error(`项目分析运行失败：${r.error ?? r.status}`);
+      const plan = parseProjectAnalysis(r.result ?? '', raw.map(i => ({ id: i.id, key: this.key(i), hubKey: this.hubKey(i), title: i.title, status: i.status, parentId: i.parentId, dependsOn: i.dependsOn })));
+      save({ ...running, ...plan, status: 'done', doneAt: now(), agent: who, taskId: r.taskId });
+    } catch (e) {
+      save({ ...running, status: 'failed', doneAt: now(), error: (e as Error).message.slice(0, 1000) });
+    }
   }
   /**
    * 目标拆单：在项目仓库的专用工作目录里，让拆单智能体（planner，没有就用 architect）读代码后把目标拆成工作项，

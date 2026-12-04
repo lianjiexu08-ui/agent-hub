@@ -10,7 +10,7 @@ import type { Task } from "../types.ts";
 import { AREA_SKILLS, devArea } from "../roles.ts";
 import { DEFAULT_SKILLS } from "../settings.ts";
 import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
-import { planSummary } from './staged-delivery.ts';
+import { planKey, planSummary } from './staged-delivery.ts';
 import { WorkActions } from "./actions.ts";
 
 import { FLOW_SKILL, type Issue, deliveryOf, localDeliveryRule, PHASE_LABEL, PRIORITY_LABEL, SINGLE_GUIDE, WAITING_FOR_SOMEONE } from "./core.ts";
@@ -58,6 +58,10 @@ export abstract class WorkInput extends WorkActions {
     if (knowledge.length) parts.push(`## 项目知识（务必遵守）\n${knowledge.map((k) => `- [${k.kind}] ${k.text}${(k.hits ?? 1) > 1 ? `（已发生 ${k.hits} 次）` : ""}`).join("\n")}`);
     const comments = this.comments(i.id).filter((c) => c.kind === "user" || c.kind === "lead").slice(-10);
     if (comments.length) parts.push(`## 讨论记录（较早 → 较新）\n${comments.map((c) => `[${c.author}] ${c.body.slice(0, 1500)}`).join("\n\n")}`);
+    const review = i.reviewFeedback;
+    if (review && (!review.requirementKey || review.requirementKey === planKey(i))) parts.push(
+      `## 独立评审退回（提交 ${review.sha?.slice(0, 12) ?? "当前工作区"}）\n${review.body}\n\n逐条修复其中的阻塞项，并分别给出修改与验证证据。只有合并主干、改写提交或重复原交付说明不算修复。`,
+    );
     if (resume && i.phase) parts.push(`## 进度\n这是第 ${i.cycle} 轮，此前阶段的结论：\n${i.phases.filter((r) => r.cycle === i.cycle && r.result === "pass").map((r) => `- ${PHASE_LABEL[r.phase]}：${r.note}`).join("\n") || "（无）"}\n请从「${PHASE_LABEL[i.phase]}」阶段继续（工作目录里保留着之前的改动，先查看现状再接着做，不要从头重来）。`);
     const owed = (i.followUps ?? []).filter((f) => !f.done);
     if (owed.length) parts.push(`## 别的工作项在等你的数据\n下面这些验收标准要用这张单取回的数据 / 环境才能验证。这张单拿到数据后，在执行阶段里顺带用它重跑这几条，把结论（通过 / 仍然出现，附证据）用 comment_issue 写到对应的工作项上：\n${owed.map((f) => { const s = this.getIssue(f.fromId); return `- ${s ? this.key(s) : "?"}「${f.title}」：${f.note.slice(0, 600)}`; }).join("\n")}`);
@@ -212,6 +216,12 @@ ${G.protectedPaths.map((g) => `\`${g}\``).join("、")} 下的改动要人确认�
     ].filter(Boolean).join("\n");
   }
   protected continueInput(i: Issue): string {
+    const review = i.reviewFeedback;
+    if (review && (i.phase ?? i.resumeFrom) === "do" && (!review.requirementKey || review.requirementKey === planKey(i))) return [
+      `这次不是网络中断：${this.key(i)} 的独立评审没有通过。评审基于提交 ${review.sha?.slice(0, 12) ?? "当前工作区"}，以下是完整退回意见：`,
+      review.body,
+      "先逐条处理其中的阻塞项，并分别写明修改位置和验证证据。只有合并主干、改写提交或重复原交付说明都不算修复；没有实质修改时不要重新汇报。完成后照常调用 report_phase(phase=\"do\")。",
+    ].join("\n\n");
     if (i.retest && (i.phase ?? i.resumeFrom) === "do") return [
       `（上次运行在等 Hub 对 ${this.key(i)} 的验收结果时中断了（服务重启或工具调用超时），不是你的问题。上面是你之前的完整过程，工作目录里的改动都还在。）`,
       "测试阶段由 Hub 执行（验收队列），不由你汇报。请确认改动都已提交、工作区干净后，直接再调用一次 report_phase(phase=\"do\")，Hub 会重新跑验收并告诉你结果；单独调用它、超时设 1 小时（如 // @options: {\"timeout_ms\":3600000}）；验收还在进行的话 Hub 会直接接上，不会重测。不要重做执行阶段，也不要自己测试或汇报测试阶段。",

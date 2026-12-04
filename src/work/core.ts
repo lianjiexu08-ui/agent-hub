@@ -18,7 +18,7 @@ import { pickDevRole } from "../roles.ts";
 import { type Goal } from "../goals.ts";
 import { type CheckResult, type PlanCriterion, type PlanScope } from "../breakdown.ts";
 import { type Wait } from "../handoff.ts";
-import { opsOnlyReason } from './scan-policy.ts';
+import { presentHumanBlock } from './attention.ts';
 import type { HandoffRow } from "../db.ts";
 import type { Notifier } from "../notify.ts";
 import { type Settings } from "../settings.ts";
@@ -120,6 +120,8 @@ export abstract class WorkCore {
   protected preparing = new Set<number>();
   /** 续跑提醒次数（按任务） */
   protected nudges = new Map<string, number>();
+  /** 同一运行正在执行的 report_phase：桥重试 / 重复事件共享同一个 Promise，不能并行提交和排队。 */
+  protected phaseReports = new Map<string, Promise<string>>();
 
   constructor(store: Store, runtime: Runtime, deps: { notify: Notifier; settings: Settings; github: GitHub; linear: Linear; workspace: Workspace; simulate: boolean }) {
     this.store = store;
@@ -523,6 +525,8 @@ export abstract class WorkCore {
       .map((d) => ({ key: this.key(d), title: d.title, status: d.status, met: this.depMet(d) }));
     return {
       ...i, key: this.key(i), hubKey: this.hubKey(i), projectName: p?.name ?? "", projectKey: p?.key ?? "",
+      // 人工事项的分类与短摘要是展示投影；旧数据不改库，真实 status 也不受它影响。
+      humanBlock: i.humanBlock ? { ...i.humanBlock, ...presentHumanBlock(i) } : i.humanBlock,
       // 界面和目标统计还按这几个数读（一次通过率、冲突次数）
       ciFixes: reworkTotal(i, "ci"), mergeFixes: reworkTotal(i, "conflict"), seniorReviews: reworkTotal(i, "senior"),
       deps, waitingDeps: deps.some((d) => !d.met),
@@ -810,7 +814,7 @@ export abstract class WorkCore {
 
   /** 需要人处理的事项：卡住交给人的与最终验收（负责人关闭时，失败也需要人处理） */
   attention(projectId?: string) {
-    const out: { kind: string; issue: ReturnType<WorkCore["view"]>; text: string }[] = [];
+    const out: { kind: string; issue: ReturnType<WorkCore["view"]>; text: string; category?: string }[] = [];
     for (const i of this.issues().filter((x) => !projectId || x.projectId === projectId)) {
       const v = this.view(i);
       const leadOff = this.proj(i.projectId)?.lead.mode === "off";
@@ -818,8 +822,10 @@ export abstract class WorkCore {
       // 放在「等提测」判断之前——已合并到本地的单卡住了，不能当成在等测试同学
       if (i.humanBlock && i.status !== "done" && i.status !== "canceled") {
         // 纯人工运维动作（轮换密钥、浏览器授权、上线后再验）智能体做不了：只单独标记，不改状态、不派单
-        const ops = opsOnlyReason(i.title, i.description);
-        out.push(ops ? { kind: "ops-only", issue: v, text: `待人工运维：${ops}` } : { kind: "human-block", issue: v, text: `阻塞：${i.humanBlock.reason}` });
+        const block = presentHumanBlock(i)!;
+        out.push(block.kind === "ops"
+          ? { kind: "ops-only", category: block.kind, issue: v, text: block.summary }
+          : { kind: "human-block", category: block.kind, issue: v, text: block.summary });
       }
       else if (i.stuck && v.wait?.code === "stuck" && v.wait.to === "human") out.push({ kind: "stuck", issue: v, text: `卡住了：${i.stuck.reason}` });
       else if (this.waitingCi.has(i.id)) continue; // Hub 在等 CI，结果出来后自动审核、合并或拦下，不需要人操作
@@ -1175,11 +1181,19 @@ export abstract class WorkCore {
     }
     i.checkResults = res;
   }
+  /** 这个完成事件仍属于工作项的最新主运行；旧运行晚到或已有新运行时不得再推进生命周期。 */
+  private currentRunFinished(task: Task): boolean {
+    // 多个任务常在同一毫秒创建，只按 created_at 排序无法区分新旧；lastIssueRun 使用 rowid 决胜。
+    return this.store.lastIssueRun(task.issueId!)?.id === task.id;
+  }
   protected async onRunFinished(task: Task) {
     const i = this.getIssue(task.issueId!);
-    if (!i) return;
+    if (!i || !this.currentRunFinished(task)) return;
     this.nudges.delete(task.id);
     if (this.replacing.has(task.id) || i.humanBlock) { this.emit("issue"); return; }
+    // Runtime 自身会避免重复 finish，但进程接管、手工恢复和未来其他事件入口不能依赖这一点。
+    // 回执存在 SQLite 中：即便另一个 Work 实例或重启后的进程收到同一事件，也不会重复交付。
+    if (!this.store.claimEvent("work.run-finished", task.id)) return;
     if (i.staged && task.agent==='planner') {
       const f=i.staged;
       if (f.planTask!==task.id || f.lane!=='plan' || i.status!=='in_progress' || i.linear?.hidden) return;
@@ -1189,7 +1203,7 @@ export abstract class WorkCore {
       if (rec) {rec.endedAt=now();rec.result=plan?.decision==='ready'?'pass':plan?.decision==='clarify'?'blocked':'cancelled';rec.note=f.reason ?? planSummary(plan as NonNullable<typeof f.plan>);}
       i.phase=null;i.status='todo';
       if (plan?.decision==='ready') {f.plan=plan;f.lane='execute';f.planTries=0;i.resumeFrom='do';i.difficulty={level:plan.difficulty,reason:plan.reason,at:now()};}
-      if (plan?.decision==='clarify') i.humanBlock={at:now(),reason:plan.question};
+      if (plan?.decision==='clarify') i.humanBlock={at:now(),reason:plan.question,kind:'clarify'};
       // 规划不合格（没有可执行结论 / 复杂单缺设计交接）就不下放。连续 3 次停下来要人补需求或设计，
       // 否则它会一直重规划：这里几乎都是需求没理解对，继续自动重试只会白烧模型。
       if (!plan && f.lane==='plan') {
@@ -1199,7 +1213,7 @@ export abstract class WorkCore {
           if (this.canBoost(i) && this.boost(i, `规划连续 ${f.planTries} 次没有可执行结论，升级模型重新规划`)) {
             f.planTries=0;
             this.addComment(i.id,'system','system',`🧭 规划连续 ${f.planTries+3} 次没有可执行结论，已升级模型重新规划一轮`);
-          } else i.humanBlock={at:now(),reason:`规划连续 ${f.planTries} 次没有可执行的结论（复杂单缺设计交接或方案无法核验），已停下：请补充需求与设计后再重试`};
+          } else i.humanBlock={at:now(),reason:`规划连续 ${f.planTries} 次没有可执行的结论（复杂单缺设计交接或方案无法核验），已停下：请补充需求与设计后再重试`,kind:'clarify',summary:'规划连续未产出可执行方案，请补充需求或设计'};
         }
       }
       this.save(i);this.addComment(i.id,'planner','agent',f.reason ?? planSummary(f.plan!),task.id);this.emit('issue');
@@ -1219,13 +1233,18 @@ export abstract class WorkCore {
         await this.linear.comment(i.linear.id, `**${task.agent} 交付：**\n\n${task.result ?? ""}`).catch(() => {});
         this.addComment(i.id, "system", "system", `↗ 交付内容已评论到 Linear ${i.linear.identifier}`);
       }
-      if (i.status === "in_progress") i.status = "in_review";
-      this.save(i);
-      await this.syncStatusRemote(i);
-      await this.afterDeliver(i);
+      // 远端评论可能很慢。等待期间若已有人工返工、哨兵改派或新运行接管，旧快照不能覆盖它。
+      const latest = this.getIssue(i.id);
+      if (!latest || !this.currentRunFinished(task)) { this.emit("issue"); return; }
+      if (latest.status === "in_progress") latest.status = "in_review";
+      this.save(latest);
+      await this.syncStatusRemote(latest);
+      const beforeDeliver = this.getIssue(i.id);
+      if (!beforeDeliver || !this.currentRunFinished(task)) { this.emit("issue"); return; }
+      await this.afterDeliver(beforeDeliver);
       // 非本地交付：交付审核完就可以提测；本地交付要等合并后的页面验收通过（见 postMergeQa）
-      const dvp = this.proj(i.projectId);
-      if (dvp && deliveryOf(dvp).mode !== "local" && this.getIssue(i.id)?.status === "in_review") void this.linearHandoff(i.id, "deliver");
+      const dvp = this.proj(latest.projectId);
+      if (dvp && deliveryOf(dvp).mode !== "local" && this.getIssue(latest.id)?.status === "in_review") void this.linearHandoff(latest.id, "deliver");
     } else if (task.status === "failed" && i.session && /No conversation found|already in use|session.{0,20}not found/i.test(task.error ?? "") && i.assignee) {
       // 会话恢复本身失败（会话丢了 / ID 被占用）：换一个新会话，从当前阶段开头接着做
       i.session = null;

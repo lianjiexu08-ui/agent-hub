@@ -70,8 +70,21 @@ export interface ReviewEvidence {
   reviewTask?:string; reviewHead?:string; reviewKey?:string; reviewedSha?:string;
   rejectedKey?:string; retryAt?:string; reason?:string; attempts?:number;
 }
+/** 一次独立评审退回的完整交接。正文不按评论展示长度截断，开发续跑必须读到同一版本。 */
+export interface ReviewFeedback {
+  sha: string | null;
+  requirementKey: string;
+  reviewer: string;
+  body: string;
+  at: string;
+  /** 这份退回意见已经尝试过一次全新会话；再次无进展就停止自动重启。 */
+  freshSession?: boolean;
+}
+export type HumanBlockKind = "clarify" | "authorize" | "action" | "platform" | "ops";
 export interface Issue {
   localReview?:ReviewEvidence;
+  /** 最近一次独立评审的退回原因；通过时清除。 */
+  reviewFeedback?:ReviewFeedback;
   staged?: import('./staged-delivery.ts').StagedWork;
   id: number; projectId: string; number: number; title: string; description: string; status: string; priority: number;
   assignee: string | null; labels: string[]; parentId: number | null; createdBy: string; createdAt: string; updatedAt: string;
@@ -143,7 +156,7 @@ export interface Issue {
   /** 最近一次验收前的本地验证：在哪个提交上、是否通过（同一提交上合并门禁不再重跑） */
   precheck?: { sha: string; ok: boolean; at: string } | null;
   /** 自动恢复两次仍然卡住，已交给人（下次开始运行或有人处理时清掉） */
-  humanBlock?: { at: string; reason: string } | null;
+  humanBlock?: { at: string; reason: string; kind?: HumanBlockKind; summary?: string } | null;
   stuck?: { at: string; reason: string } | null;
   /**
    * 兜底到其他底座时用的会话（按底座记）：同一张单、同一个智能体、同一轮里再兜底到同一个底座，接着之前的对话，

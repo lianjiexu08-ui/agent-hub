@@ -106,6 +106,8 @@ export function setupWork(opts: SetupOpts = {}): SetupResult {
   const linear = opts.linear ?? new Linear(() => opts.linearToken ?? null, opts.linearEndpoint);
   const workspace = opts.workspace ?? new OfflineWorkspace(opts.wsRoot ?? tmpWs(), () => null);
   const work = new Work(store, runtime, { notify, settings, github, linear, workspace, simulate: opts.simulate ?? false });
+  // 普通流程测试不能随开发机的可用内存波动而随机被开工闸门拦截；内存专项测试会显式替换它。
+  work.memAvailable = () => null;
   let qa: QA | null = null;
   if (opts.qa) {
     const o = typeof opts.qa === "object" ? opts.qa : {};

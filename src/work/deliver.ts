@@ -445,6 +445,18 @@ export abstract class WorkDeliver extends WorkChecks {
    * pass：放行；returned：带着意见交回开发（已安排续跑）；skip：评审没给出结论或次数用完，交给人。
    */
   protected seniorReview(i: Issue, why: string,replay?:string) { return this.op(i.id, "senior-review", () => this.seniorReviewInner(i, why,replay)); }
+  /** 评审后的 first-parent 链上没有非合并提交，才算无进展；读取 Git 证据失败时放行给评审，不误拦。 */
+  private async reviewNoProgress(i: Issue, sha: string | null, requirements: string): Promise<boolean> {
+    const feedback = i.reviewFeedback;
+    if (!feedback || feedback.requirementKey !== requirements) return false;
+    if (feedback.sha && feedback.sha === sha) return true;
+    if (!feedback.sha || !sha || !/^[0-9a-f]{40}$/i.test(feedback.sha)) return false;
+    const p = this.proj(i.projectId);
+    if (!p) return false;
+    const out = await this.workspace.runIn(this.workspace.dir(p, this.hubKey(i)), `git log --first-parent --no-merges --format=%H ${feedback.sha}..HEAD`, 30_000).catch(() => null);
+    // 合并主干会在 first-parent 上留下 merge commit，但 --no-merges 不算实质修复；其它分支合入的提交也不靠它冒充进展。
+    return !!out?.ok && !out.output.trim();
+  }
   protected async seniorReviewInner(i: Issue, why: string,replay?:string): Promise<"pass" | "returned" | "skip" | "deferred"> {
     const R = i.staged ? {agent:'code-reviewer'} : this.settings.guard().reviewer;
     const p = this.proj(i.projectId);
@@ -478,11 +490,26 @@ export abstract class WorkDeliver extends WorkChecks {
     }
     if (!R?.agent || !this.store.getAgent(R.agent)) return 'skip';
     // 次数只算「需要修改」交回的轮次；通过后因冲突 / CI 被交回、修好再交付时照常评审
-    // 同一提交被反复退回，或者已经改了 6 轮还没过（每轮都有新提交也同样停）：都停下来交负责人
-    if (reworkCount(i, "senior") >= 2 && (!pinned || pinned.rejectedKey===`${sha}:${requirements}` || reworkCount(i, "senior") >= 6)) {
+    // 同一提交无进展时进入全新会话；即便每轮有提交，连续 6 次退回也必须停，保留服务器新加的上限。
+    const noProgress = !!pinned && (pinned.rejectedKey===`${sha}:${requirements}` || await this.reviewNoProgress(i, sha, requirements));
+    if (reworkCount(i, "senior") >= 2 && (!pinned || noProgress || reworkCount(i, "senior") >= 6)) {
       // 退回后同一提交没有新修复：再退回一次只是把同一份代码重新排一遍队（OPS-778 退回 5 次产出 0 行修复）。
-      // 先自动升级模型重做一轮；升级过仍无进展才设护栏，交负责人决定放行还是阻塞。
-      const noProgress = !!pinned && pinned.rejectedKey===`${sha}:${requirements}`;
+      // 每份退回意见先允许一次全新会话：旧会话可能反复复述旧结论，单纯催促没有新信息。
+      if (noProgress && i.assignee && i.reviewFeedback && !i.reviewFeedback.freshSession) {
+        i.reviewFeedback.freshSession = true;
+        i.session = null;
+        i.altSessions = {};
+        delete pinned!.reviewTask; delete pinned!.reason; i.pr.guard = null; i.seniorSkipped = false;
+        i.status = "todo"; i.lifecycleDone = false; i.resumeFrom = "do";
+        this.addComment(i.id, "system", "system", "🔍 评审退回后没有实质修复。不再催促旧会话，改为全新开发会话，携带完整需求、当前代码和评审意见重做");
+        this.save(i);
+        const priorRun = this.store.lastIssueRun(i.id)?.id;
+        await this.syncStatusRemote(i).catch(() => []);
+        const next = this.getIssue(i.id);
+        if (next?.status === 'todo' && next.cycle === i.cycle && next.resumeFrom === 'do' && this.store.lastIssueRun(i.id)?.id === priorRun) void this.startRun(next, '独立评审无进展新会话');
+        return "returned";
+      }
+      // 全新会话仍无进展时可再按既有策略升级模型；仍无进展才设护栏，交负责人决定放行还是阻塞。
       if (noProgress && this.canBoost(i) && this.boost(i, `独立评审连续要求修改，退回后 ${sha?.slice(0,7) ?? "当前提交"} 没有新修复，升级模型重做`)) {
         this.addComment(i.id, "system", "system", `🔍 资深评审已经 ${reworkCount(i, "senior")} 次要求修改，退回后同一提交没有新修复。已升级模型重做一轮，不再重复派同一个模型`);
         delete pinned!.reviewTask; delete pinned!.reason; i.pr.guard = null; i.seniorSkipped = false;
@@ -561,12 +588,16 @@ export abstract class WorkDeliver extends WorkChecks {
       this.recordChecks(i, "review", (_c, k) => { const j = js.get(k + 1); return j && (i.checkResults?.[k]?.status !== "pass") ? { pass: j.pass, note: `独立评审：${j.why}` } : null; });
     }
     if (r.status === 'completed' && (pinned ? /^\s*结论[:：]\s*通过[。.]?\s*$/.test(last) : /结论[:：]\s*通过/.test(last))) {
+      const hadFeedback = !!i.reviewFeedback;
+      delete i.reviewFeedback;
       if(pinned) {pinned.reviewedSha=sha!;if(f) f.lane='delivered';delete pinned.reason;delete pinned.rejectedKey;delete pinned.attempts;i.pr.reviewed=true;this.save(i);}
+      else if (hadFeedback) this.save(i);
       this.addComment(i.id, R.agent, "lead", `🔍 资深评审通过\n\n${text.slice(-3000)}`);
       return "pass";
     }
     if (r.status === 'completed' && (pinned ? /^\s*结论[:：]\s*需要修改[。.]?\s*$/.test(last) && !!text.slice(0,-last.length).trim() : /结论[:：]\s*需要修改/.test(last)) && i.assignee) {
       if(pinned){pinned.rejectedKey=`${sha}:${requirements}`;delete pinned.attempts;delete pinned.reviewTask;delete pinned.reason;if(f) f.lane='execute';}
+      i.reviewFeedback = { sha, requirementKey: requirements, reviewer: R.agent, body: text, at: now() };
       addRework(i, "senior", R.agent);
       // 每轮都在改、评审却一直不过：换强模型重做，不让同一个模型继续磨到 6 轮上限
       if (reworkCount(i, "senior") >= 4 && this.canBoost(i)) this.boost(i, `资深评审已经 ${reworkCount(i, "senior")} 次要求修改，升级模型重做`);

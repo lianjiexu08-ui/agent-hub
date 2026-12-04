@@ -33,6 +33,7 @@ function setup(prepare: () => Promise<string>, noDiff: () => Promise<{ clean: bo
   const cli: CliExecutor = { async run(task) { seenAtStart.push(ready.size > 0); await sleep(5); return { result: `完成 ${task.id}` }; } };
   runtime.cli = cli;
   const work = new Work(store, runtime, { notify: new Notifier(store, () => settings.get().notify), settings, github: new GitHub(() => null), linear: new Linear(() => null), workspace, simulate: false });
+  work.memAvailable = () => null;
   const p = work.saveProject({ name: "WT", key: "WT" });
   const proj = work.proj(p.id)!;
   proj.repo = { fullName: "o/r", defaultBranch: "main" };
