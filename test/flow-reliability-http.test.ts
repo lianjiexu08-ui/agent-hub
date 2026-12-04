@@ -20,6 +20,8 @@ test('隔离 Hub 启动：中断评审回到等待重评，HTTP 手动扫描复�
   Object.assign(b,{multica:{identifier:'CR-13',status:'backlog'}});
   Object.assign(review,{status:'in_review',lifecycleDone:true,assignee:'developer',pr:{state:'open',local:'local',branch:'fix',checks:'passing'}});
   const seed=new Store(db);const id=randomUUID();seed.docPut('projects',p.id,p);
+  // 启动恢复测试不应被运行 CI 的宿主机实时内存波动拦截；生产内存保护由专项测试覆盖。
+  seed.docPut('settings','global',{id:'global',memoryPolicy:{maxUsedPercent:100,minAvailableMb:0}});
   seed.insertTask({id,rootId:id,parentId:null,agent:'code-reviewer',source:'api',status:'pending',input:'fixture',result:null,error:null,hops:0,depth:0,priority:1,issueId:null,collaboration:{issueId:review.id,activity:'独立评审'}});
   review.localReview={reason:'等待独立 Review',reviewTask:id,reviewKey:planKey(review),reviewHead:'old-head'};
   for(const i of [a,b,review]) seed.docPut('issues',i.id,i);seed.db.close();

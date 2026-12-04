@@ -4,6 +4,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { memoryState } from "../src/host-health.ts";
 import { setupWork } from "./helpers.ts";
 
+test("测试脚手架默认隔离宿主机内存，专项测试再显式设置", () => {
+  const { work } = setupWork();
+  assert.equal(work.memAvailable(), null);
+});
+
 test("内存规则：任一条件命中就阻止启动，恰好达到百分比也拦截；拒绝非法规则", () => {
   const { settings } = setupWork();
   const p = { maxUsedPercent: 90, minAvailableMb: 100 };
