@@ -70,8 +70,18 @@ export interface ReviewEvidence {
   reviewTask?:string; reviewHead?:string; reviewKey?:string; reviewedSha?:string;
   rejectedKey?:string; retryAt?:string; reason?:string; attempts?:number;
 }
+/** 一次独立评审退回的完整交接。正文不按评论展示长度截断，开发续跑必须读到同一版本。 */
+export interface ReviewFeedback {
+  sha: string | null;
+  requirementKey: string;
+  reviewer: string;
+  body: string;
+  at: string;
+}
 export interface Issue {
   localReview?:ReviewEvidence;
+  /** 最近一次独立评审的退回原因；通过时清除。 */
+  reviewFeedback?:ReviewFeedback;
   staged?: import('./staged-delivery.ts').StagedWork;
   id: number; projectId: string; number: number; title: string; description: string; status: string; priority: number;
   assignee: string | null; labels: string[]; parentId: number | null; createdBy: string; createdAt: string; updatedAt: string;
