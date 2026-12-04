@@ -375,14 +375,15 @@ export class CliRunner implements CliExecutor {
     // 会话：同一底座用主会话；兜底换了底座时，由 sessionFor 给出这张单在这个底座上的会话（没有就新开，并补上任务背景）
     const sess = this.sessionFor?.(task, agent) ?? null;
     const input = sess?.preamble ? `${sess.preamble}\n\n${task.input}` : task.input;
-    const finalPrompt = promptWithSystem(template, system, input);
+    let finalPrompt = promptWithSystem(template, system, input);
     const vars: Record<string, string> = { prompt: finalPrompt, system, model: agent.cliModel, mcp_config: mcpFile };
+    let systemDelivery: "system-param" | "prompt-inline" = /\{system\}/.test(template) ? "system-param" : "prompt-inline";
     // 记录这次运行把哪些上下文交给了 CLI、以什么方式（只存元数据）
     if (this.store && !adopted) {
       recordReceipt(this.store, cliReceipt({
         taskId: task.id, agent: agent.name, model: agent.cliModel || "（CLI 默认）", runtime: agent.runtime,
         system: ctx.system, input,
-        systemDelivery: /\{system\}/.test(template) ? "system-param" : "prompt-inline",
+        systemDelivery,
         skills: (agent.skills ?? []).map((id) => ({ id, delivery: (skillsDir ? "native-file" : "catalog-tool") as "native-file" | "catalog-tool" })),
         tools: ["hub（MCP 桥：report_phase、comment_issue、load_skill 等）"],
         workdir: this.cwdFor(task), promptSent: finalPrompt,
@@ -394,8 +395,20 @@ export class CliRunner implements CliExecutor {
     // Linux limits the bytes in each argv entry, independently of ARG_MAX. Pi print mode accepts
     // the same prompt on stdin. Do not reinterpret positional arguments of custom wrappers.
     const promptIndex=args.indexOf('{prompt}');
-    const viaStdin=agent.runtime==='pi' && basename(args[0]??'')==='pi' && (args.includes('-p') || args.includes('--print')) && promptIndex>0 && args.filter(a=>a.includes('{prompt}')).length===1 && Buffer.byteLength(finalPrompt)>96*1024;
-    if (viaStdin) args.splice(promptIndex,1);
+    const officialCli=basename(args[0]??'');
+    const canReadStdin=(agent.runtime==='pi' && officialCli==='pi') || (agent.runtime==='claude-code' && officialCli==='claude');
+    const printMode=(args.includes('-p') || args.includes('--print')) && promptIndex>0 && args.filter(a=>a.includes('{prompt}')).length===1;
+    const largeSystem=Buffer.byteLength(system)>96*1024;
+    if (agent.runtime==='claude-code' && officialCli==='claude' && printMode && largeSystem && args.includes('--append-system-prompt')) {
+      // claude -p 没有位置参数时从 stdin 读正文；超大 system 也不能继续留在 argv，并入同一份输入。
+      finalPrompt=`${system}\n\n---\n\n${input}`;
+      vars.prompt=finalPrompt;
+      const at=args.indexOf('--append-system-prompt');
+      if(args[at+1]==='{system}') args.splice(at,2);
+      systemDelivery='prompt-inline';
+    }
+    const viaStdin=canReadStdin && printMode && (Buffer.byteLength(finalPrompt)>96*1024 || largeSystem);
+    if (viaStdin) args.splice(args.indexOf('{prompt}'),1);
     args = args.map((a) => a.replace(/\{(prompt|system|model|mcp_config)\}/g, (_, k) => vars[k] ?? ""));
     // 会话：pi 用 --session-id（有就续、没有就建）；Claude Code 首次 --session-id、续跑 --resume
     // fresh：兜底换了底座，原会话属于另一个 CLI，不能续，开新会话
