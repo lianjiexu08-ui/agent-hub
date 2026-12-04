@@ -107,8 +107,17 @@ export abstract class WorkChecks extends WorkTools {
       return this.newRound(cur, task, `测试连续 ${fixes} 次未通过`);
   }
 
-  /** report_phase 的处理：校验顺序、门禁、测试、轮次 */
+  /** 同一运行的同一时刻只允许一个阶段汇报；并发重发共享结果，完成后才接受修复后的下一次汇报。 */
   protected async reportPhase(task: Task, input: { phase: Phase; result: "pass" | "fail" | "blocked"; note: string }, signal: AbortSignal): Promise<string> {
+    const pending = this.phaseReports.get(task.id);
+    if (pending) return pending;
+    const run = this.reportPhaseInner(task, input, signal);
+    this.phaseReports.set(task.id, run);
+    try { return await run; }
+    finally { if (this.phaseReports.get(task.id) === run) this.phaseReports.delete(task.id); }
+  }
+  /** report_phase 的处理：校验顺序、门禁、测试、轮次 */
+  private async reportPhaseInner(task: Task, input: { phase: Phase; result: "pass" | "fail" | "blocked"; note: string }, signal: AbortSignal): Promise<string> {
     const i = this.getIssue(task.issueId!);
     if (!i) throw new WorkError("工作项不存在");
     if (i.staged && (task.agent !== 'developer' || i.staged.lane !== 'execute')) throw new WorkError('只有交接后的执行运行可以汇报执行结果');
@@ -174,7 +183,7 @@ export abstract class WorkChecks extends WorkTools {
       rec.note = "验收前被中断（服务重启等），重新开始测试";
       this.enterPhase(i, "do");
       this.save(i);
-      return this.reportPhase(task, input, signal);
+      return this.reportPhaseInner(task, input, signal);
     }
     if (input.phase !== rec.phase && rec.phase === "test") throw new WorkError(`测试由 Hub 执行，你不需要也不能汇报它。验收结果会作为你上一次 report_phase(phase="do") 的返回值给你；如果那次调用已经超时或被取消，再调用一次 report_phase(phase="do")（单独调用、超时设 1 小时），Hub 会接上正在进行的验收。不要自己测，也不要汇报评审`);
     if (input.phase !== rec.phase) throw new WorkError(`当前阶段是「${PHASE_LABEL[rec.phase]}」，请先完成它再汇报（phase="${rec.phase}"）`);

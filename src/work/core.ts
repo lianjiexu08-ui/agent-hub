@@ -120,6 +120,8 @@ export abstract class WorkCore {
   protected preparing = new Set<number>();
   /** 续跑提醒次数（按任务） */
   protected nudges = new Map<string, number>();
+  /** 同一运行正在执行的 report_phase：桥重试 / 重复事件共享同一个 Promise，不能并行提交和排队。 */
+  protected phaseReports = new Map<string, Promise<string>>();
 
   constructor(store: Store, runtime: Runtime, deps: { notify: Notifier; settings: Settings; github: GitHub; linear: Linear; workspace: Workspace; simulate: boolean }) {
     this.store = store;

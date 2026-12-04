@@ -90,3 +90,39 @@ test("旧交付等待远端评论时新运行接管，旧快照不能覆盖新�
   assert.equal(after.lifecycleDone, false);
   assert.equal(after.phases.at(-1)?.result, "active");
 });
+
+test("同一运行并发重发执行完成汇报，只提交并排入一次检查", async () => {
+  // Arrange
+  const f = await fixture();
+  const task = finishedTask(f.store, f.i.id, "run-concurrent-report");
+  f.store.updateTask(task.id, { status: "running", result: null });
+  const i = f.work.find(f.i.id);
+  i.lifecycleDone = false;
+  i.phases = [{ cycle: 1, phase: "do", result: "active", note: "", startedAt: "", endedAt: null }];
+  f.work["save"](i);
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const submitting = new Promise<void>(resolve => { release = resolve; });
+  let submissions = 0;
+  let enqueued = 0;
+  f.work["afterDo"] = async () => { submissions++; entered(); await submitting; return null; };
+  f.work.qa = {
+    enqueue: () => { enqueued++; return "qr_once"; },
+    wait: async () => ({ passed: true, note: "验收 1/1 通过", cases: 1 }),
+    runsFor: () => [], run: () => null,
+  } as never;
+  const input = { phase: "do", result: "pass", note: "执行完成" } as const;
+
+  // Act
+  const first = f.work["reportPhase"](task, input, new AbortController().signal);
+  await started;
+  const second = f.work["reportPhase"](task, input, new AbortController().signal);
+  release();
+  const results = await Promise.all([first, second]);
+
+  // Assert
+  assert.equal(submissions, 1);
+  assert.equal(enqueued, 1);
+  assert.equal(results[0], results[1]);
+});
