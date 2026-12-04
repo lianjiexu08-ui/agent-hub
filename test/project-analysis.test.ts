@@ -81,3 +81,24 @@ test("分析失败保留错误，可重新发起，不写半成品目标树", as
   assert.deepEqual(failed.goals, []);
   assert.equal(f.work.find(f.a.id).status, "backlog");
 });
+
+test("父单已完成或已取消时，未完成子单仍能生成分析", async () => {
+  // Arrange：父单不进入本次未完成集合，但子单仍保留 parentId。
+  const f = await workFixture();
+  await f.work.update(f.b.id, { parent: f.a.key });
+  await f.work.update(f.a.id, { status: "done" });
+  f.runtime.callAgent = async () => ({
+    taskId: "analysis-with-done-parent", status: "completed", error: null, timedOut: false,
+    result: JSON.stringify({ summary: "只分析当前子单", goals: [{ id: "current", title: "当前子单", issue_keys: [f.work.key(f.b)], depends_on: [] }] }),
+  });
+
+  // Act
+  f.work.analyzeProject(f.p.id);
+  for (let n = 0; n < 100 && f.work.projectAnalysis(f.p.id)?.status === "running"; n++) await delay(5);
+
+  // Assert
+  const out = f.work.projectAnalysis(f.p.id)!;
+  assert.equal(out.status, "done", out.error ?? "");
+  assert.deepEqual(out.goals[0].issueIds, [f.b.id]);
+  assert.equal(out.unassigned.length, 0);
+});

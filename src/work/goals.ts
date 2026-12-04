@@ -121,10 +121,11 @@ export abstract class WorkGoals extends WorkFlowScan {
       const who = this.store.getAgent('planner') ? 'planner' : this.store.getAgent('architect') ? 'architect' : null;
       if (!who) throw new WorkError('没有项目分析智能体（需要 planner 或 architect）');
       const raw = this.issues().filter(i => i.projectId === projectId && !['done', 'canceled'].includes(i.status));
-      const byId = new Map(raw.map(i => [i.id, i]));
+      // 父单可能已完成或已取消，不会进入 raw，但子单仍要显示它；真实被删除的父单则安全落成 null。
+      const byId = new Map(this.issues().filter(i => i.projectId === projectId).map(i => [i.id, i]));
       const cards = raw.map(i => ({
         id: i.id, key: this.key(i), hubKey: this.hubKey(i), title: i.title, status: i.status,
-        description: i.description.slice(0, 800), labels: i.labels, parent: i.parentId ? this.key(byId.get(i.parentId)!) : null,
+        description: i.description.slice(0, 800), labels: i.labels, parent: i.parentId && byId.has(i.parentId) ? this.key(byId.get(i.parentId)!) : null,
         dependsOn: (i.dependsOn ?? []).map(id => byId.has(id) ? this.key(byId.get(id)!) : null).filter(Boolean),
         scope: i.scope, humanBlock: i.humanBlock ? presentHumanBlock(i)?.summary : null,
       }));
