@@ -97,10 +97,20 @@ export abstract class WorkSentinel extends WorkHandoff {
   /** 升级后用的底座和模型；没开、底座没配置、或智能体本来就在用它时返回 null */
   protected boostTarget(agent: string | null | undefined): { runtime: string; model: string } | null {
     const S = this.cfg(), E = S.escalation, a = agent ? this.store.getAgent(agent) : null;
-    if (!a || !E?.on || !E.runtime || !S.runtimes[E.runtime]?.template) return null;
-    if ((a.runtime ?? "builtin") === E.runtime && (a.cliModel ?? "") === (E.model ?? "")) return null;
-    if (!a.allowedModels?.some(c => c.runtime === E.runtime && c.model === (E.model ?? ""))) return null;
-    return { runtime: E.runtime, model: E.model ?? "" };
+    if (!a || !E?.on) return null;
+    const cur = { runtime: a.runtime ?? "builtin", model: a.cliModel ?? "" };
+    const same = (t: { runtime: string; model: string } | null | undefined) => !!t && t.runtime === cur.runtime && (t.model ?? "") === cur.model;
+    const usable = (t: { runtime: string; model: string }) => t.runtime === "builtin" || !!S.runtimes[t.runtime]?.template;
+    // 配置的升级目标：角色已经授权、且不是它现在用的那个
+    if (E.runtime && S.runtimes[E.runtime]?.template) {
+      const target = { runtime: E.runtime, model: E.model ?? "" };
+      if (same(target)) return null; // 本来就在用升级目标：不用动
+      if (a.allowedModels?.some((c) => c.runtime === target.runtime && c.model === target.model)) return target;
+    }
+    // 配置目标没授权给这个角色（比如升级模型只开给了别的角色）：退到它自己允许的模型里第一个和现在不同的，
+    // 而不是直接放弃升级——否则「先升级模型再重做」在没授权时会静默变成「什么都不做」
+    const alt = (a.allowedModels ?? []).find((c) => !same(c) && usable(c));
+    return alt ? { runtime: alt.runtime, model: alt.model } : null;
   }
   /** 运行开始时：已升级的工作项，负责它的智能体换用升级模型（只换底座和模型，角色、提示词、技能不变） */
   protected agentFor(task: Task, agent: Agent, explain?: (reason: string) => void): Agent | null {
