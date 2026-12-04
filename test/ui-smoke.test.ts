@@ -35,6 +35,19 @@ test("页面冒烟：每个页面都能打开，没有脚本报错", { skip: !ch
     const errors: string[] = [];
     page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
     page.on("console", (m) => { if (m.type() === "error" && !/Failed to load resource/.test(m.text())) errors.push(`console: ${m.text()}`); });
+    // 给目标页一份完成态的项目蓝图，覆盖目标顺序、统计和真实 Issue 父子树的浏览器渲染。
+    await page.route("**/api/state", async route => {
+      const st = await (await route.fetch()).json();
+      const its = st.issues.filter((i: { status: string }) => !["done", "canceled"].includes(i.status)).slice(0, 2);
+      if (its.length) {
+        if (its[1]) its[1].parentId = its[0].id;
+        st.projectAnalyses = [{ id: "pa-smoke", projectId: its[0].projectId, status: "done", summary: "先完成共享基础，再交付页面", startedAt: new Date().toISOString(), doneAt: new Date().toISOString(), agent: "planner", goals: [
+          { id: "base", title: "共享基础", reason: "统一底层口径", issueIds: [its[0].id], dependsOn: [], order: 1 },
+          ...(its[1] ? [{ id: "ui", title: "页面交付", reason: "复用共享基础", issueIds: [its[1].id], dependsOn: ["base"], order: 2 }] : []),
+        ], unassigned: [], duplicates: [], warnings: [] }];
+      }
+      await route.fulfill({ json: st });
+    });
     await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "networkidle" });
     await page.locator(".auth-field input:visible").first().fill("admin");
     await page.fill("input[type=password]", "smoke-test-pass");
@@ -52,6 +65,11 @@ test("页面冒烟：每个页面都能打开，没有脚本报错", { skip: !ch
         shown = await page.$eval(`#view-${v}`, (el) => el.classList.contains("active") && (el as HTMLElement).innerText.trim().length > 0).catch(() => false);
       }
       assert.ok(shown, `页面 ${v} 没有渲染出内容\n${errors.join("\n")}`);
+      if (v === "goals" && await page.locator(".blueprint-shell").count()) {
+        await page.locator(".blueprint-goal").first().waitFor();
+        await page.locator(".blueprint-issue").first().waitFor();
+        await page.getByText("先完成共享基础，再交付页面", { exact: true }).waitFor();
+      }
       if (v === "issues") await page.locator('#board > .bcol:last-child[data-status="human-block"]').getByText("待处置", { exact: true }).waitFor().catch(e=>{throw new Error(`${e.message}\n${errors.join('\n')}`);});
       assert.equal(await page.locator(".sidebar nav .active").getAttribute("data-view"), parent);
       if (["insights", "settings"].includes(parent)) assert.equal(await page.locator('#sectionNav [aria-current="page"]').getAttribute("data-section"), v);

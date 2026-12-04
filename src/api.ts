@@ -76,6 +76,7 @@ export function buildApi(s: Services) {
     /** 等你处理（交接记录里在等人的）与最近 7 天时间花在等谁上 */
     waiting: work.waiting(),
     goals: work.goals(),
+    projectAnalyses: work.projectAnalyses(),
     pendingPlans: work.pendingPlans(),
     /** 待规划扫描的进度（看板列头、首页项目行显示；明细走 work.backlogScan） */
     backlogScans: work.backlogScanProgress(),
@@ -154,6 +155,8 @@ export function buildApi(s: Services) {
     "work.createGoal": (input) => work.createGoal(input),
     "work.goals": (projectId, opts) => work.goals(projectId || undefined, opts ?? {}),
     "work.goal": (id) => work.goal(String(id)),
+    "work.projectAnalysis": (projectId) => work.projectAnalysis(String(projectId)),
+    "work.analyzeProject": (projectId) => work.analyzeProject(String(projectId)),
     "work.setGoalState": (id, state) => work.setGoalState(String(id), state),
     "work.comment": (ref, body) => work.comment(ref, body),
     "work.run": (ref) => work.run(ref),

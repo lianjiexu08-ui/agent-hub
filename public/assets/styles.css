@@ -1153,3 +1153,54 @@ details.handoffs[open] > summary::before { content: "▾ "; }
 .gh.mc { color: #7c5cd6; border-color: color-mix(in srgb, #7c5cd6 35%, var(--border)); }
 @media (prefers-color-scheme: dark) { .gh.mc { color: #b39cf5; } }
 :root[data-theme="dark"] .gh.mc { color: #b39cf5; }
+
+/* 项目蓝图：规划图纸式的有序目标树，只读分析不改变看板状态 */
+.blueprint-shell { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow: hidden; box-shadow: var(--shadow-sm); }
+.blueprint-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 20px 22px 17px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
+.blueprint-head h3 { margin: 2px 0 5px; font-size: 20px; letter-spacing: -.02em; }
+.blueprint-head p { margin: 0; color: var(--muted); max-width: 70ch; }
+.blueprint-head .eyebrow { color: var(--accent); font: 10px/1.4 var(--mono); letter-spacing: .15em; }
+.blueprint-head button { flex: none; min-height: 40px; }
+.blueprint-stats { display: flex; align-items: baseline; gap: 22px; padding: 14px 22px 0; font-variant-numeric: tabular-nums; }
+.blueprint-stats span { color: var(--muted); }
+.blueprint-stats b { color: var(--text); font-size: 18px; margin-right: 3px; }
+.blueprint-stats small { margin-left: auto; color: var(--muted); }
+.blueprint-summary { margin: 12px 22px 0; padding-inline-start: 12px; border-inline-start: 2px solid var(--accent); color: var(--muted); }
+.blueprint-goals { padding: 14px 22px 20px; }
+.blueprint-goal { display: grid; grid-template-columns: 40px minmax(0,1fr); gap: 14px; position: relative; padding: 15px 0; }
+.blueprint-goal:not(:last-child)::after { content: ""; position: absolute; left: 19px; top: 52px; bottom: -16px; width: 1px; background: var(--border-strong); }
+.blueprint-order { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--accent); background: var(--panel); color: var(--accent); font: 600 12px/1 var(--mono); position: relative; z-index: 1; }
+.blueprint-goal-body { min-width: 0; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; background: var(--panel); }
+.blueprint-goal-title { display: flex; align-items: center; gap: 10px; }
+.blueprint-goal-title h4 { margin: 0; font-size: 15px; }
+.blueprint-reason { color: var(--muted); margin: 5px 0 10px; }
+.blueprint-deps { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+.blueprint-tree { border-top: 1px solid var(--border); padding-top: 5px; }
+.blueprint-issue { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 40px; padding: 7px 8px; margin: 2px 0; padding-inline-start: calc(8px + var(--tree-depth) * 24px); border: 0; border-radius: 6px; background: transparent; box-shadow: none; text-align: left; }
+.blueprint-issue:hover { background: var(--hover); }
+.blueprint-issue:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.blueprint-issue .tree-state { color: var(--accent); width: 14px; text-align: center; }
+.blueprint-issue .tree-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.blueprint-issue .tree-status { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.blueprint-issue.done .tree-title { color: var(--muted); }
+.blueprint-state { margin: 18px 22px 22px; padding: 18px; border: 1px dashed var(--border-strong); border-radius: 8px; color: var(--muted); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.blueprint-state.error { border-color: color-mix(in srgb, var(--failed) 40%, var(--border)); }
+.blueprint-state.error p { flex-basis: 100%; margin: 0; color: var(--failed); overflow-wrap: anywhere; }
+.blueprint-notes { margin: 0 22px 18px; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.blueprint-notes summary { cursor: pointer; font-weight: 600; }
+.blueprint-note { padding: 7px 0; color: var(--muted); border-top: 1px solid var(--border); }
+@media (max-width: 640px) {
+  .blueprint-head { padding: 16px; flex-direction: column; }
+  .blueprint-head button { width: 100%; }
+  .blueprint-stats { padding-inline: 16px; gap: 12px; flex-wrap: wrap; }
+  .blueprint-stats small { margin-left: 0; flex-basis: 100%; }
+  .blueprint-goals { padding: 12px; }
+  .blueprint-goal { grid-template-columns: 30px minmax(0,1fr); gap: 8px; }
+  .blueprint-order { width: 30px; height: 30px; }
+  .blueprint-goal:not(:last-child)::after { left: 14px; top: 43px; }
+  .blueprint-goal-body { padding: 12px; }
+  .blueprint-issue { padding-inline-start: calc(4px + var(--tree-depth) * 14px); }
+  .blueprint-issue .tree-status { display: none; }
+  .blueprint-summary, .blueprint-notes { margin-inline: 16px; }
+}
+@media (prefers-reduced-motion: reduce) { .blueprint-issue { transition: none; } }

@@ -1,6 +1,7 @@
 // ======================= 目标：一次拆分计划建出来的一组工作项（docs/frontend-redesign.md） =======================
 /** 目标页的子选择：null = 列表，否则是正在看的目标 id */
 const gv = { id: null, detail: null, loading: false };
+const projectAnalysisTools = import('./analysis-tree.js');
 
 const fmtMins = (m) => (m >= 2880 ? `${(m / 1440).toFixed(1)} 天` : m >= 90 ? `${(m / 60).toFixed(1)} 小时` : `${Math.max(0, Math.round(m))} 分钟`);
 const GOAL_STATUS = { active: ["进行中", "run"], done: ["已完成", "ok"], paused: ["已暂停", "warn"], canceled: ["已取消", "muted"] };
@@ -45,12 +46,60 @@ function openGoal(id) {
   showView("goals");
 }
 
+/** 全项目只读分析：蓝图与正式 Goal 分离，确认前不改工作项。 */
+function projectBlueprint(tools) {
+  const projects = issuesApi.projects();
+  const project = projects.find(p => p.key === goalDraft.project) ?? (curProject()?.repo ? curProject() : projects.find(p => p.repo) ?? projects[0]);
+  if (!project) return null;
+  const analysis = (S.projectAnalyses ?? []).find(a => a.projectId === project.id);
+  const all = S.issues.filter(i => i.projectId === project.id && !["done", "canceled"].includes(i.status));
+  const byId = new Map(all.map(i => [i.id, i]));
+  const run = async () => {
+    try { await rpc("work.analyzeProject", project.id); await refreshState(); }
+    catch (e) { fail(e); }
+  };
+  const head = h("div", { class: "blueprint-head" },
+    h("div", {}, h("span", { class: "eyebrow" }, "PROJECT BLUEPRINT"), h("h3", {}, "项目蓝图"),
+      h("p", {}, `${project.name} · ${all.length} 张未完成工作项。分析目标、依赖与顺序，不会修改任何 Issue。`)),
+    h("button", { class: analysis?.status === "running" ? "secondary" : "primary", disabled: analysis?.status === "running", onclick: run }, analysis?.status === "running" ? "正在分析…" : analysis ? "重新分析" : "分析整个项目"));
+  if (!analysis) return h("section", { class: "center-block blueprint-shell" }, head);
+  if (analysis.status === "running") return h("section", { class: "center-block blueprint-shell" }, head,
+    h("div", { class: "blueprint-state", role: "status" }, h("span", { class: "spin" }), `正在让规划智能体阅读项目并梳理 ${all.length} 张工作项…`, h("small", {}, `开始于 ${ago(analysis.startedAt)}`)));
+  if (analysis.status === "failed") return h("section", { class: "center-block blueprint-shell" }, head,
+    h("div", { class: "blueprint-state error", role: "alert" }, h("b", {}, "本次分析未完成"), h("p", {}, analysis.error), "修正模型或项目配置后，可点右上角重新分析。"));
+  const stats = tools.analysisStats(analysis, all);
+  const goalById = new Map(analysis.goals.map(g => [g.id, g]));
+  return h("section", { class: "center-block blueprint-shell" }, head,
+    h("div", { class: "blueprint-stats" },
+      h("span", {}, h("b", {}, stats.goals), " 个目标"), h("span", {}, h("b", {}, stats.issues), " 张工作项"),
+      h("span", {}, h("b", {}, stats.done), " 已完成"), h("small", {}, `${analysis.agent ?? "planner"} · ${ago(analysis.doneAt)}`)),
+    analysis.summary ? h("p", { class: "blueprint-summary" }, analysis.summary) : null,
+    h("div", { class: "blueprint-goals" }, analysis.goals.map(g => h("article", { class: "blueprint-goal", "data-goal-id": g.id },
+      h("div", { class: "blueprint-order" }, String(g.order).padStart(2, "0")),
+      h("div", { class: "blueprint-goal-body" },
+        h("div", { class: "blueprint-goal-title" }, h("h4", {}, g.title), h("span", { class: "tag" }, `${g.issueIds.length} 项`)),
+        g.reason ? h("p", { class: "blueprint-reason" }, g.reason) : null,
+        g.dependsOn.length ? h("div", { class: "blueprint-deps" }, "前置：", g.dependsOn.map(id => h("span", { class: "tag" }, goalById.get(id)?.title ?? id))) : null,
+        h("div", { class: "blueprint-tree" }, tools.analysisTree(g, all).map(node => {
+          const i = node.issue;
+          const done = i.status === "done" || i.pr?.state === "merged" || i.leadAccepted;
+          return h("button", { class: `blueprint-issue${done ? " done" : ""}`, style: `--tree-depth:${node.depth}`, onclick: () => { location.hash = "#issue=" + i.key; } },
+            h("span", { class: "tree-state", "aria-label": statusOf(i.status).label }, done ? "✓" : i.status === "in_progress" ? "◐" : "○"),
+            h("span", { class: "ikey" }, i.key), h("span", { class: "tree-title" }, i.title), h("span", { class: "tree-status" }, statusOf(i.status).label));
+        })))))),
+    analysis.unassigned.length ? h("details", { class: "blueprint-notes" }, h("summary", {}, `未归组 ${analysis.unassigned.length} 张`),
+      analysis.unassigned.map(x => h("div", { class: "blueprint-note" }, h("a", { class: "link", onclick: () => { location.hash = "#issue=" + byId.get(x.issueId)?.key; } }, byId.get(x.issueId)?.key ?? x.issueId), " ", x.reason))) : null,
+    analysis.duplicates.length ? h("details", { class: "blueprint-notes warning" }, h("summary", {}, `疑似重复 ${analysis.duplicates.length} 组`),
+      analysis.duplicates.map(d => h("div", { class: "blueprint-note" }, d.issueIds.map(id => byId.get(id)?.key ?? id).join(" ↔ "), "：", d.reason))) : null);
+}
+
 async function renderGoals() {
   if (!viewActive("goals")) return;
   const page = $("#goalsPage");
   if (gv.id) return renderGoalDetail(page);
   const goals = await rpc("work.goals", "", { all: true }).catch(() => S.goals ?? []);
   if (gv.id || !viewActive("goals") || holdWhileEditing(page, renderGoals)) return;
+  const analysisTools = await projectAnalysisTools;
   const pending = S.pendingPlans ?? [];
   const failures = (S.butler ?? []).filter((m) => m.breakdownError).slice(-3).reverse();
   const group = (label, list, hint) => list.length ? h("div", { class: "center-block" }, h("div", { class: "bh" }, label, h("span", { class: "muted" }, hint ?? `${list.length} 个`)),
@@ -61,6 +110,7 @@ async function renderGoals() {
   fill(page,
     h("div", { class: "center-head" }, h("h2", {}, "目标"), h("span", { class: "muted" }, "一个目标拆成能并行的几张单，在这里看整体进度"), demoFlag()),
     newGoalBox(),
+    projectBlueprint(analysisTools),
     (S.breakdownProgress ?? []).map((p) => h("div", { class: "panel-box goal-notice", role: "status" }, h("b", {}, "正在生成计划"), ` ${issuesApi.project(p.projectId)?.key ?? ""} · ${p.goal}`)),
     pending.length ? h("section", { class: "center-block" }, h("div", { class: "bh" }, `待确认计划 · ${pending.length}`), pending.map((m) => h("div", { class: "goal-plan" }, h("strong", {}, m.card.breakdown?.goal || issuesApi.project(m.card.projectId)?.name || "工作项计划"), planCard(m)))) : null,
     failures.length ? h("details", { class: "goal-notice" }, h("summary", {}, "最近未成功的拆单"), failures.map((m) => h("p", {}, `${m.breakdownError.goal}：${m.text}`))) : null,
