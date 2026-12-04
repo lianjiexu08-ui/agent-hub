@@ -34,6 +34,13 @@ export function tightenTestCmd(oldCmd: string | undefined, nextCmd: string | und
   }
   return null;
 }
+/**
+ * 护栏是不是「同一提交没有新修复」：这句话本身就等价于「退回也产不出新提交」，
+ * 所以这种单不能再给「退回」，否则只是把同一份代码重新排一遍队列。
+ */
+export function guardNoNewFix(guard?: string | null): boolean {
+  return /同一提交和需求没有新的修复可复核/.test(String(guard ?? ""));
+}
 export function scanPolicy(p?: Partial<FlowScanPolicy>): FlowScanPolicy {
   const v = { ...DEFAULT_FLOW_SCAN, ...p };
   if (typeof v.on !== 'boolean' || [v.runLow,v.runTarget,v.todoMax,v.readyLow,v.readyTarget,v.backlogMax].some(n=>!Number.isSafeInteger(n) || n < 1 || n > 100)) throw Error('自动扫描的数量必须是 1–100 的整数');

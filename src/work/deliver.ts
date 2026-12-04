@@ -478,7 +478,8 @@ export abstract class WorkDeliver extends WorkChecks {
     }
     if (!R?.agent || !this.store.getAgent(R.agent)) return 'skip';
     // 次数只算「需要修改」交回的轮次；通过后因冲突 / CI 被交回、修好再交付时照常评审
-    if (reworkCount(i, "senior") >= 2 && (!pinned || pinned.rejectedKey===`${sha}:${requirements}`)) {
+    // 同一提交被反复退回，或者已经改了 6 轮还没过（每轮都有新提交也同样停）：都停下来交负责人
+    if (reworkCount(i, "senior") >= 2 && (!pinned || pinned.rejectedKey===`${sha}:${requirements}` || reworkCount(i, "senior") >= 6)) {
       // 退回后同一提交没有新修复：再退回一次只是把同一份代码重新排一遍队（OPS-778 退回 5 次产出 0 行修复）。
       // 先自动升级模型重做一轮；升级过仍无进展才设护栏，交负责人决定放行还是阻塞。
       const noProgress = !!pinned && pinned.rejectedKey===`${sha}:${requirements}`;
@@ -567,6 +568,8 @@ export abstract class WorkDeliver extends WorkChecks {
     if (r.status === 'completed' && (pinned ? /^\s*结论[:：]\s*需要修改[。.]?\s*$/.test(last) && !!text.slice(0,-last.length).trim() : /结论[:：]\s*需要修改/.test(last)) && i.assignee) {
       if(pinned){pinned.rejectedKey=`${sha}:${requirements}`;delete pinned.attempts;delete pinned.reviewTask;delete pinned.reason;if(f) f.lane='execute';}
       addRework(i, "senior", R.agent);
+      // 每轮都在改、评审却一直不过：换强模型重做，不让同一个模型继续磨到 6 轮上限
+      if (reworkCount(i, "senior") >= 4 && this.canBoost(i)) this.boost(i, `资深评审已经 ${reworkCount(i, "senior")} 次要求修改，升级模型重做`);
       this.addComment(i.id, R.agent, "lead", `🔍 资深评审：需要修改，已交回 ${i.assignee}\n\n${text.slice(-6000)}`);
       this.learn(i, "资深评审要求修改", text.slice(-6000));
       i.status = "todo";

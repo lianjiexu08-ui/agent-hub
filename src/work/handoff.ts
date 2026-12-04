@@ -6,6 +6,7 @@ import { classify, sameWait, type Facts, type Wait } from "../handoff.ts";
 import type { HandoffRow } from "../db.ts";
 import type { Task } from '../types.ts';
 import { sampleFlowWait } from './board-progress.ts';
+import { guardNoNewFix } from './scan-policy.ts';
 import { WorkRetro } from "./retro.ts";
 
 import { type Issue, MAX_CYCLES, PHASE_LABEL, TERMINAL, baseOf, deliveryOf, localDeliveryRule, needsLocalVerification, now, reworkCount } from "./core.ts";
@@ -247,7 +248,7 @@ export abstract class WorkHandoff extends WorkRetro {
     const mins = Math.round((Date.now() - Date.parse(h.at)) / 60000);
     const review=i.localReview ?? i.staged;
     // 护栏是「同一提交没有新修复」时，退回只是把同一份代码重排进队列：允许放行，不给退回，否则会无限循环
-    const noProgressGuard = h.code === "guard-other" && !!i.guardSha && i.pr?.state === "open";
+    const noProgressGuard = h.code === "guard-other" && guardNoNewFix(i.pr?.guard) && i.pr?.state === "open";
     const canMerge = (!(review && !review.reviewedSha) || noProgressGuard) && (h.code === "guard-size" || h.code === "guard-other" || h.code === "merge") && i.pr?.state === "open";
     const canReturn = h.code.startsWith("guard-") && !!i.assignee && !noProgressGuard;
     // 3 轮用完：重试会立刻再失败，能选的是「再给一轮」（最多追加 2 轮）

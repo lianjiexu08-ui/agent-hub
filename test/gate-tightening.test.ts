@@ -4,7 +4,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { tightenTestCmd, opsOnlyReason } from "../src/work/scan-policy.ts";
+import { tightenTestCmd, opsOnlyReason, guardNoNewFix } from "../src/work/scan-policy.ts";
 
 const OLD = "cd apps/opscenter && npx vitest run --changed origin/dev";
 
@@ -54,4 +54,15 @@ test("纯人工运维单能识别", () => {
 test("普通开发单不会被误判成运维单", () => {
   assert.equal(opsOnlyReason("[渠道质量] 新增检测方案管理", "超管定义方案、权重与现状判断规则"), null);
   assert.equal(opsOnlyReason("修复 401 提示文案", "网关拦截不再报密钥不对"), null);
+});
+
+test("护栏是「同一提交没有新修复」时不再给退回", () => {
+  assert.equal(guardNoNewFix("独立评审已退回，同一提交和需求没有新的修复可复核"), true);
+});
+
+test("别的护栏原因（受保护路径、CI 没过）照旧可以退回", () => {
+  assert.equal(guardNoNewFix("受保护路径，需要人工审核"), false);
+  assert.equal(guardNoNewFix("测试未通过"), false);
+  assert.equal(guardNoNewFix(null), false);
+  assert.equal(guardNoNewFix(undefined), false);
 });
